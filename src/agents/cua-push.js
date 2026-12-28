@@ -59,7 +59,7 @@ export const DESKTOP_WINDOW_SPECS = Object.freeze({
     newChatHotkeys: [PLATFORM === "darwin" ? ["cmd", "n"] : ["ctrl", "n"]],
   },
   workbuddy: {
-    appPatterns: [/^workbuddy$/i, /^codebuddy$/i],
+    appPatterns: [/^workbuddy(?:-app)?$/i, /^codebuddy(?:-app)?$/i],
     titlePatterns: [/workbuddy|codebuddy/i],
     projectWindowed: false,
     chatHotkeys: [],

@@ -10,7 +10,10 @@ import {
 import { pushViaCua, stopViaCua } from "../cua-push.js";
 import { resolveEngineDispatchDefaults } from "../model-catalog.js";
 import { resolveWorkBuddyPermissionMode } from "../permission-modes.js";
-import { findWorkBuddySessionCwd } from "../../ui/sessions/workbuddy.js";
+import {
+  findWorkBuddySessionContext,
+  normalizeWorkBuddyCliModel,
+} from "../../ui/sessions/workbuddy.js";
 import {
   createBinResolver,
   findBundledAppExecutable,
@@ -25,18 +28,70 @@ import {
   spawnAsyncCli,
 } from "./cli-runner.js";
 
+function extractCodeBuddyContentText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => {
+      if (typeof block === "string") return block;
+      if (block && typeof block === "object" && (block.type === "text" || block.type === "output_text")) {
+        return typeof block.text === "string" ? block.text : "";
+      }
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+function extractCodeBuddyErrorText(rawErr) {
+  if (typeof rawErr === "string") return rawErr.trim();
+  if (rawErr && typeof rawErr === "object") {
+    const msg = rawErr.message || rawErr.error || rawErr.detail || "";
+    if (typeof msg === "string" && msg.trim()) return msg.trim();
+  }
+  return "";
+}
+
 export function parseCodeBuddyLine(line, state) {
   try {
     const obj = JSON.parse(line);
     const sid = obj.session_id || obj.sessionId;
     if (typeof sid === "string" && sid.trim()) state.sessionId = sid.trim();
-    if (obj.type === "result" && typeof obj.result === "string") {
+    if (obj.type === "error") {
+      const errText = extractCodeBuddyErrorText(obj.error) || extractCodeBuddyErrorText(obj.message);
+      if (errText) state.abortError = errText;
+      return;
+    }
+    if (obj.type === "result") {
+      const isErr = Boolean(obj.is_error || obj.isError || /error/i.test(String(obj.subtype || "")));
+      if (isErr) {
+        const errText =
+          extractCodeBuddyErrorText(obj.error) ||
+          (typeof obj.result === "string" ? obj.result.trim() : "") ||
+          String(state.lastAssistantText || "").trim() ||
+          "CodeBuddy execution failed";
+        state.abortError = errText;
+        return;
+      }
+      if (typeof obj.result === "string") {
+        state.finalMessage = obj.result;
+      }
+      return;
+    }
+    if (typeof obj.result === "string" && obj.result) {
       state.finalMessage = obj.result;
-    } else if (typeof obj.result === "string" && obj.result) {
-      state.finalMessage = obj.result;
-    } else if (typeof obj.message?.content === "string" && obj.message.content) {
-      state.finalMessage = obj.message.content;
-    } else if (typeof obj.text === "string" && obj.text) {
+      return;
+    }
+    const msgText = extractCodeBuddyContentText(obj.message?.content);
+    if (msgText) {
+      state.lastAssistantText = msgText;
+      if (obj.type !== "assistant" || !obj.is_error) {
+        state.finalMessage = msgText;
+      }
+      return;
+    }
+    if (typeof obj.text === "string" && obj.text) {
+      state.lastAssistantText = obj.text;
       state.finalMessage = obj.text;
     }
   } catch {
@@ -70,8 +125,11 @@ export function createWorkBuddyAdapter({
     async refreshProbe(opts) {
       await winState.refresh(opts);
     },
+    resolveSessionContext(sessionId) {
+      return findWorkBuddySessionContext(effectiveHome, sessionId, { env: effectiveEnv });
+    },
     resolveSessionCwd(sessionId) {
-      return findWorkBuddySessionCwd(effectiveHome, sessionId);
+      return findWorkBuddySessionContext(effectiveHome, sessionId, { env: effectiveEnv })?.cwd || "";
     },
     probe() {
       const binRes = resolveWorkBuddyBin();
@@ -137,8 +195,19 @@ export function createWorkBuddyAdapter({
       });
       return applyAvailabilityToProbe(baseProbe, availability);
     },
-    async dispatch({ prompt, cwd, model, mode = "", title = "", foreground = false, taskId, store }) {
-      const bin = findBin();
+    async dispatch({
+      prompt,
+      cwd,
+      model,
+      mode = "",
+      title = "",
+      foreground = false,
+      taskId,
+      store,
+      bin: binOverride = "",
+      env: callEnvOverride = null,
+    }) {
+      const bin = binOverride || findBin();
       const targetCwd = resolveCwdPath(cwd);
       const cliAuthed = Boolean(bin && inspectWorkBuddyAuth({ home: effectiveHome, env: effectiveEnv }).loggedIn);
       if (foreground || !bin || !cliAuthed) {
@@ -150,23 +219,30 @@ export function createWorkBuddyAdapter({
       }
       if (!bin) throw new Error("CodeBuddy CLI is not installed on this machine.");
       await guardMacAppQuarantine({ engine: "workbuddy", bin, checkQuarantine, allowCuaFallback: false });
-      const { model: effectiveModel } = resolveEngineDispatchDefaults("workbuddy", {
+      const { model: resolvedModel } = resolveEngineDispatchDefaults("workbuddy", {
         model,
         homeDir: effectiveHome,
         env: effectiveEnv,
         allowNativeFallback: true,
       });
+      const effectiveModel = normalizeWorkBuddyCliModel(resolvedModel);
       const cleanPermMode = resolveWorkBuddyPermissionMode(mode);
       const args = ["-p", "--output-format", "stream-json"];
       if (targetCwd) args.push("--add-dir", targetCwd);
       if (effectiveModel) args.push("--model", effectiveModel);
       if (cleanPermMode) args.push("--permission-mode", cleanPermMode);
       args.push(prompt);
+      const hasCallEnv = Boolean(callEnvOverride && typeof callEnvOverride === "object" && Object.keys(callEnvOverride).length > 0);
+      const spawnEnv = hasCallEnv
+        ? { ...effectiveEnv, ...callEnvOverride }
+        : envOverride
+        ? effectiveEnv
+        : undefined;
       const child = runSpawnCli({
         bin,
         args,
         cwd: targetCwd || cwd,
-        ...(envOverride ? { env: effectiveEnv } : {}),
+        ...(spawnEnv ? { env: spawnEnv } : {}),
         taskId,
         store,
         parseLine: parseCodeBuddyLine,
@@ -190,11 +266,25 @@ export function createWorkBuddyAdapter({
       }
       return { supported: false, reason: "codebuddy_cli_oneshot_no_steer" };
     },
-    async pushMessage({ targetId = "", message, title = "", cwd, model, mode = "", deliveryMode = "auto", foreground = false, taskId, store }) {
-      const bin = findBin();
+    async pushMessage({
+      targetId = "",
+      message,
+      title = "",
+      cwd,
+      model,
+      mode = "",
+      deliveryMode = "auto",
+      foreground = false,
+      taskId,
+      store,
+      bin: binOverride = "",
+      env: callEnvOverride = null,
+    }) {
+      const bin = binOverride || findBin();
+      const sessionCtx = targetId ? findWorkBuddySessionContext(effectiveHome, targetId, { env: effectiveEnv }) : null;
       const effectiveCwd =
         resolveCwdPath(cwd) ||
-        resolveCwdPath(targetId ? findWorkBuddySessionCwd(effectiveHome, targetId) : "") ||
+        resolveCwdPath(sessionCtx?.cwd || "") ||
         cwd;
       if (foreground || !bin || !targetId) {
         await winState.refresh();
@@ -222,11 +312,30 @@ export function createWorkBuddyAdapter({
       });
       if (guard.cuaResult) return guard.cuaResult;
       const cleanPermMode = resolveWorkBuddyPermissionMode(mode);
+      const effectiveModel = model ? normalizeWorkBuddyCliModel(model, sessionCtx?.model || "") : "";
       const args = ["-p", "--resume", targetId, "--output-format", "stream-json"];
-      if (model) args.push("--model", model);
+      if (effectiveModel) args.push("--model", effectiveModel);
       if (cleanPermMode) args.push("--permission-mode", cleanPermMode);
       args.push(message);
-      const child = runSpawnCli({ bin, args, cwd: effectiveCwd, taskId, store, parseLine: parseCodeBuddyLine });
+      const mergedEnvOverrides = {
+        ...(sessionCtx?.env || {}),
+        ...(callEnvOverride && typeof callEnvOverride === "object" ? callEnvOverride : {}),
+      };
+      const hasEnvOverrides = Object.keys(mergedEnvOverrides).length > 0;
+      const spawnEnv = hasEnvOverrides
+        ? { ...effectiveEnv, ...mergedEnvOverrides }
+        : envOverride
+        ? effectiveEnv
+        : undefined;
+      const child = runSpawnCli({
+        bin,
+        args,
+        cwd: effectiveCwd,
+        ...(spawnEnv ? { env: spawnEnv } : {}),
+        taskId,
+        store,
+        parseLine: parseCodeBuddyLine,
+      });
       return {
         delivered: true,
         transport: "codebuddy_cli",

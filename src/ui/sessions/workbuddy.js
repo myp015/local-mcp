@@ -22,6 +22,55 @@ import {
 const BUDDY_RUNNING_RE = /\b(?:running|working|in_progress|executing|streaming|generating|pending)\b/i;
 const BUDDY_WAITING_RE = /(?:wait|await|input_required|needs?_input|approval|confirm|ask|paused)/i;
 const BUDDY_ERROR_RE = /\b(?:error|failed)\b/i;
+const WORKBUDDY_FREE_ROUTING_MODEL_RE =
+  /^(?:hy\d+(?:\.\d+)?|hunyuan|deepseek|glm|kimi|minimax|qwen|step|mimo|space-bunny)[a-z0-9._-]*-free$/i;
+const WORKBUDDY_NON_CLI_MODELS = new Set([
+  "unknown",
+  "auto",
+  "auto-chat",
+  "fast-model",
+  "balanced-model",
+  "deep-model",
+]);
+
+export function normalizeWorkBuddyModelId(rawModel = "", fallbackModel = "") {
+  const clean = String(rawModel || "").trim();
+  const cleanFallback = String(fallbackModel || "").trim();
+  if (!clean) return cleanFallback;
+  if (cleanFallback && clean.toLowerCase() === `${cleanFallback.toLowerCase()}-free`) {
+    return cleanFallback;
+  }
+  if (WORKBUDDY_FREE_ROUTING_MODEL_RE.test(clean)) {
+    return clean.slice(0, -"-free".length);
+  }
+  return clean;
+}
+
+export function normalizeWorkBuddyCliModel(rawModel = "", fallbackModel = "") {
+  const normalized = normalizeWorkBuddyModelId(rawModel, fallbackModel);
+  if (!normalized) return "";
+  if (WORKBUDDY_NON_CLI_MODELS.has(normalized.toLowerCase())) return "";
+  return normalized;
+}
+
+function resolveWorkBuddyConfigDirs(homeDir, env = {}) {
+  const dirs = [];
+  const seen = new Set();
+  const add = (dirPath, hostId) => {
+    const clean = String(dirPath || "").trim();
+    if (!clean) return;
+    const resolved = path.resolve(clean);
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) return;
+    seen.add(key);
+    dirs.push({ configDir: resolved, hostId });
+  };
+  if (env?.WORKBUDDY_CONFIG_DIR) add(env.WORKBUDDY_CONFIG_DIR, "workbuddy");
+  if (homeDir) add(path.join(homeDir, ".workbuddy"), "workbuddy");
+  if (env?.CODEBUDDY_CONFIG_DIR) add(env.CODEBUDDY_CONFIG_DIR, "codebuddy");
+  if (homeDir) add(path.join(homeDir, ".codebuddy"), "codebuddy");
+  return dirs;
+}
 
 function isBuddyAskToolName(rawName) {
   const low = String(rawName || "").trim().toLowerCase();
@@ -122,7 +171,7 @@ function parseBuddyJsonlFile(
       if (!cwd && obj.cwd) cwd = normalizeBuddyCwd(obj.cwd);
       const t = obj.timestamp ? new Date(Number(obj.timestamp) || obj.timestamp).toISOString() : "";
       const pModel = obj.providerData?.model || obj.model || "";
-      if (pModel) model = String(pModel);
+      if (pModel) model = normalizeWorkBuddyModelId(pModel, existingMeta?.usage?.model || model);
 
       if (obj.type === "message" && (obj.role === "user" || obj.role === "assistant")) {
         const clean = extractBuddyMessageText(obj.content);
@@ -320,13 +369,10 @@ function parseBuddyJsonlFile(
   return parsedBase;
 }
 
-function scanBuddyProjectFiles(homeDir) {
+function scanBuddyProjectFiles(homeDir, { env = {} } = {}) {
   const found = [];
-  for (const [dotDir, hostId] of [
-    [".workbuddy", "workbuddy"],
-    [".codebuddy", "codebuddy"],
-  ]) {
-    const projectsDir = path.join(homeDir, dotDir, "projects");
+  for (const { configDir, hostId } of resolveWorkBuddyConfigDirs(homeDir, env)) {
+    const projectsDir = path.join(configDir, "projects");
     if (!existsSync(projectsDir)) continue;
     let projDirs = [];
     try {
@@ -351,7 +397,15 @@ function scanBuddyProjectFiles(homeDir) {
           try {
             const fst = statSync(full);
             if (fst.size > 0) {
-              found.push({ sessionId: sid, filePath: full, mtimeMs: fst.mtimeMs, size: fst.size, hostId, parentSessionId: "" });
+              found.push({
+                sessionId: sid,
+                filePath: full,
+                mtimeMs: fst.mtimeMs,
+                size: fst.size,
+                hostId,
+                configDir,
+                parentSessionId: "",
+              });
             }
           } catch {}
         } else if (ent.isDirectory() && ent.name !== "memory") {
@@ -372,6 +426,7 @@ function scanBuddyProjectFiles(homeDir) {
                     mtimeMs: fst.mtimeMs,
                     size: fst.size,
                     hostId,
+                    configDir,
                     parentSessionId: `workbuddy:${ent.name}`,
                   });
                 }
@@ -386,37 +441,64 @@ function scanBuddyProjectFiles(homeDir) {
 }
 
 function queryWorkBuddyDbSessions(db, limit) {
-  try {
-    return db
-      .prepare(
-        `SELECT id, cwd, title, custom_title, status, updated_at, created_at, last_activity_at
-         FROM sessions
-         WHERE deleted_at IS NULL
-           AND cwd != ''
-           AND (visibility IS NULL OR LOWER(visibility) NOT IN ('hidden', 'private'))
-         ORDER BY updated_at DESC
-         LIMIT ?`
-      )
-      .all(limit);
-  } catch {
+  const queries = [
+    `SELECT id, cwd, title, custom_title, status, model, updated_at, created_at, last_activity_at
+     FROM sessions
+     WHERE deleted_at IS NULL
+       AND cwd != ''
+       AND (visibility IS NULL OR LOWER(visibility) NOT IN ('hidden', 'private'))
+     ORDER BY updated_at DESC
+     LIMIT ?`,
+    `SELECT id, cwd, title, custom_title, status, updated_at, created_at, last_activity_at
+     FROM sessions
+     WHERE deleted_at IS NULL
+       AND cwd != ''
+       AND (visibility IS NULL OR LOWER(visibility) NOT IN ('hidden', 'private'))
+     ORDER BY updated_at DESC
+     LIMIT ?`,
+    `SELECT id, cwd, title, custom_title, status, updated_at, created_at
+     FROM sessions
+     WHERE deleted_at IS NULL
+       AND cwd != ''
+       AND (visibility IS NULL OR LOWER(visibility) NOT IN ('hidden', 'private'))
+     ORDER BY updated_at DESC
+     LIMIT ?`,
+    "SELECT id, cwd, title, custom_title, status, updated_at, created_at FROM sessions WHERE deleted_at IS NULL AND cwd != '' ORDER BY updated_at DESC LIMIT ?",
+  ];
+  let lastErr = null;
+  for (const sql of queries) {
     try {
-      return db
-        .prepare(
-          `SELECT id, cwd, title, custom_title, status, updated_at, created_at
-           FROM sessions
-           WHERE deleted_at IS NULL
-             AND cwd != ''
-             AND (visibility IS NULL OR LOWER(visibility) NOT IN ('hidden', 'private'))
-           ORDER BY updated_at DESC
-           LIMIT ?`
-        )
-        .all(limit);
+      return db.prepare(sql).all(limit);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
+function readWorkBuddyDbSessionMeta(dbPath, sid) {
+  const sqlite = getSqliteSync();
+  if (!sqlite?.DatabaseSync || !dbPath || !existsSync(dbPath)) return null;
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    let row = null;
+    try {
+      row = db.prepare("SELECT cwd, model FROM sessions WHERE id = ? AND deleted_at IS NULL LIMIT 1").get(sid);
     } catch {
-      return db
-        .prepare(
-          "SELECT id, cwd, title, custom_title, status, updated_at, created_at FROM sessions WHERE deleted_at IS NULL AND cwd != '' ORDER BY updated_at DESC LIMIT ?"
-        )
-        .all(limit);
+      row = db.prepare("SELECT cwd FROM sessions WHERE id = ? AND deleted_at IS NULL LIMIT 1").get(sid);
+    }
+    if (!row) return null;
+    const model = normalizeWorkBuddyModelId(row.model || "");
+    return {
+      cwd: normalizeBuddyCwd(row.cwd || ""),
+      ...(model ? { model } : {}),
+    };
+  } catch {
+    return null;
+  } finally {
+    if (db) {
+      try { db.close(); } catch {}
     }
   }
 }
@@ -435,36 +517,55 @@ function queryWorkBuddyRunningAutomationIds(db) {
   return out;
 }
 
-export function findWorkBuddySessionCwd(homeDir, sessionId) {
+export function findWorkBuddySessionContext(homeDir, sessionId, { env = {} } = {}) {
   const sid = String(sessionId || "").trim();
-  if (!homeDir || !sid) return "";
-  const dbPath = path.join(homeDir, ".workbuddy", "workbuddy.db");
-  const sqlite = getSqliteSync();
-  if (sqlite?.DatabaseSync && existsSync(dbPath)) {
-    let db = null;
-    try {
-      db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-      const row = db.prepare("SELECT cwd FROM sessions WHERE id = ? AND deleted_at IS NULL LIMIT 1").get(sid);
-      if (row?.cwd) return normalizeBuddyCwd(row.cwd);
-    } catch {} finally {
-      if (db) {
-        try { db.close(); } catch {}
-      }
-    }
-  }
-  const hit = scanBuddyProjectFiles(homeDir).find((f) => f.sessionId === sid);
+  if (!sid || (!homeDir && !env?.WORKBUDDY_CONFIG_DIR && !env?.CODEBUDDY_CONFIG_DIR)) return null;
+  const configDirs = resolveWorkBuddyConfigDirs(homeDir, env);
+  const wbDirEntry = configDirs.find((d) => d.hostId === "workbuddy") || null;
+  const dbPath = wbDirEntry ? path.join(wbDirEntry.configDir, "workbuddy.db") : "";
+  const dbMeta = dbPath ? readWorkBuddyDbSessionMeta(dbPath, sid) : null;
+
+  const hit = scanBuddyProjectFiles(homeDir, { env }).find((f) => f.sessionId === sid) || null;
   if (hit) {
-    const parsed = parseBuddyJsonlFile(hit.filePath, {
-      sessionId: sid,
-      mtimeMs: hit.mtimeMs,
-      size: hit.size,
-      needFull: false,
+    let cwd = hit.hostId === "workbuddy" ? dbMeta?.cwd || "" : "";
+    let model = hit.hostId === "workbuddy" ? dbMeta?.model || "" : "";
+    if (!cwd || !model) {
+      const parsed = parseBuddyJsonlFile(hit.filePath, {
+        sessionId: sid,
+        mtimeMs: hit.mtimeMs,
+        size: hit.size,
+        needFull: false,
+        hostId: hit.hostId,
+        parentSessionId: hit.parentSessionId,
+      });
+      if (!cwd && parsed?.cwd) cwd = parsed.cwd;
+      if (!model && parsed?.usage?.model) model = normalizeWorkBuddyModelId(parsed.usage.model);
+    }
+    return {
+      cwd,
+      configDir: hit.configDir,
       hostId: hit.hostId,
-      parentSessionId: hit.parentSessionId,
-    });
-    if (parsed?.cwd) return parsed.cwd;
+      filePath: hit.filePath,
+      ...(model ? { model } : {}),
+      env: { CODEBUDDY_CONFIG_DIR: hit.configDir },
+    };
   }
-  return "";
+
+  if (dbMeta && wbDirEntry) {
+    return {
+      cwd: dbMeta.cwd || "",
+      configDir: wbDirEntry.configDir,
+      hostId: "workbuddy",
+      ...(dbMeta.model ? { model: dbMeta.model } : {}),
+      env: { CODEBUDDY_CONFIG_DIR: wbDirEntry.configDir },
+    };
+  }
+
+  return null;
+}
+
+export function findWorkBuddySessionCwd(homeDir, sessionId, opts = {}) {
+  return findWorkBuddySessionContext(homeDir, sessionId, opts)?.cwd || "";
 }
 
 export function loadWorkBuddySessionDetail(homeDir, sessionId, existingMeta = null, { collabCtx = null } = {}) {
@@ -569,6 +670,7 @@ export function scanWorkBuddySessions(homeDir, detailTargetId = "", { collabCtx 
         } else if (isErrorFlag && ageMs < 5 * 60_000) {
           wbStatus = "error";
         }
+        const dbModel = normalizeWorkBuddyModelId(row.model || "");
         bySid.set(
           sid,
           buildSessionSummary({
@@ -584,6 +686,7 @@ export function scanWorkBuddySessions(homeDir, detailTargetId = "", { collabCtx 
             sourcePath: dbPath,
             sourceMtimeMs: updatedMs,
             preview: summarizeTitle(row.title || "", ""),
+            usage: dbModel ? { model: dbModel } : undefined,
             canReply: true,
             canStop: wbStatus === "running" || wbStatus === "waiting",
             extra: {

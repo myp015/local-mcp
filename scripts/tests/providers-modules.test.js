@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import zlib from "node:zlib";
 import { AgentStore } from "../../src/agents/store.js";
@@ -59,7 +60,14 @@ import { getEngineModelCatalogSync } from "../../src/agents/model-catalog.js";
 import { inspectPiAuth } from "../../src/agents/availability.js";
 import { scanPiSessions } from "../../src/ui/sessions/pi.js";
 import { parseAntigravityEntries } from "../../src/ui/sessions/antigravity.js";
-import { parseCodeBuddyLine } from "../../src/agents/providers/workbuddy.js";
+import { matchDesktopWindow } from "../../src/agents/cua-push.js";
+import { createWorkBuddyAdapter, parseCodeBuddyLine } from "../../src/agents/providers/workbuddy.js";
+import {
+  findWorkBuddySessionContext,
+  normalizeWorkBuddyCliModel,
+  normalizeWorkBuddyModelId,
+  scanWorkBuddySessions,
+} from "../../src/ui/sessions/workbuddy.js";
 import {
   buildZCodeOverlayConfig,
   createZCodeAdapter,
@@ -4044,4 +4052,185 @@ test("Issue #141: DSH dsh_cli fallback rejects standard preset sessions with dsh
     );
   }
   assert.equal(spawns, 0, "must not spawn dsh_cli for Desktop-only preset sessions");
+});
+
+test("WorkBuddy pushMessage injects CODEBUDDY_CONFIG_DIR for .workbuddy and .codebuddy sessions and normalizes billing-routed models", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "lmcp-wb-delivery-"));
+  t.after(async () => {
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const wbCwd = path.join(home, "WorkBuddy", "2026-12-28-19-03-43");
+  const cbCwd = path.join(home, "repo-cb");
+  await mkdir(wbCwd, { recursive: true });
+  await mkdir(cbCwd, { recursive: true });
+
+  const wbDir = path.join(home, ".workbuddy");
+  const wbProjDir = path.join(wbDir, "projects", "C-Users-demo-WorkBuddy-2026-12-28-19-03-43");
+  await mkdir(wbProjDir, { recursive: true });
+
+  const wbDb = new DatabaseSync(path.join(wbDir, "workbuddy.db"));
+  wbDb.exec(
+    "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, custom_title TEXT, status TEXT, model TEXT, updated_at INTEGER, created_at INTEGER, last_activity_at INTEGER, deleted_at INTEGER, visibility TEXT)"
+  );
+  const now = Date.now();
+  wbDb
+    .prepare(
+      "INSERT INTO sessions (id, cwd, title, custom_title, status, model, updated_at, created_at, last_activity_at, deleted_at, visibility) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)"
+    )
+    .run("50c3f156-e0a4-4fd0-8f49-462f6d6135b7", wbCwd, "你好", null, "completed", "hy4.1-flash", now, now - 1000, now);
+  wbDb.close();
+
+  await writeFile(
+    path.join(wbProjDir, "50c3f156-e0a4-4fd0-8f49-462f6d6135b7.jsonl"),
+    [
+      JSON.stringify({ type: "message", role: "user", content: "你好", cwd: wbCwd, timestamp: now - 1000 }),
+      JSON.stringify({
+        type: "message",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "output_text", text: "你好，我在。" }],
+        providerData: { model: "hy4.1-flash-free" },
+        timestamp: now,
+      }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const cbDir = path.join(home, ".codebuddy");
+  const cbProjDir = path.join(cbDir, "projects", "repo-cb");
+  await mkdir(cbProjDir, { recursive: true });
+  await writeFile(
+    path.join(cbProjDir, "cb-sess-42.jsonl"),
+    [
+      JSON.stringify({ type: "message", role: "user", content: "hi", cwd: cbCwd, timestamp: now - 500 }),
+      JSON.stringify({
+        type: "message",
+        role: "assistant",
+        status: "completed",
+        content: "hello",
+        model: "deepseek-v4.1-flash-free",
+        timestamp: now,
+      }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const scanned = scanWorkBuddySessions(home);
+  const wbSession = scanned.find((s) => s.sessionId === "50c3f156-e0a4-4fd0-8f49-462f6d6135b7");
+  const cbSession = scanned.find((s) => s.sessionId === "cb-sess-42");
+  assert.equal(wbSession?.usage?.model, "hy4.1-flash");
+  assert.equal(cbSession?.usage?.model, "deepseek-v4.1-flash");
+
+  const wbCtx = findWorkBuddySessionContext(home, "50c3f156-e0a4-4fd0-8f49-462f6d6135b7");
+  assert.equal(wbCtx?.configDir, path.resolve(wbDir));
+  assert.equal(wbCtx?.env?.CODEBUDDY_CONFIG_DIR, path.resolve(wbDir));
+  assert.equal(wbCtx?.cwd, wbCwd);
+  assert.equal(wbCtx?.model, "hy4.1-flash");
+
+  const cbCtx = findWorkBuddySessionContext(home, "cb-sess-42");
+  assert.equal(cbCtx?.configDir, path.resolve(cbDir));
+  assert.equal(cbCtx?.env?.CODEBUDDY_CONFIG_DIR, path.resolve(cbDir));
+
+  const spawnCalls = [];
+  const adapter = createWorkBuddyAdapter({
+    findBin: () => "codebuddy.exe",
+    homeDir: home,
+    env: { CODEBUDDY_API_KEY: "sk-test-wb" },
+    spawnCli: (opts) => {
+      spawnCalls.push(opts);
+      return { pid: process.pid };
+    },
+  });
+
+  assert.equal(
+    adapter.resolveSessionContext("50c3f156-e0a4-4fd0-8f49-462f6d6135b7")?.env?.CODEBUDDY_CONFIG_DIR,
+    path.resolve(wbDir)
+  );
+
+  await adapter.pushMessage({
+    targetId: "50c3f156-e0a4-4fd0-8f49-462f6d6135b7",
+    message: "你能干啥",
+    model: "hy4.1-flash-free",
+  });
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(spawnCalls[0].cwd, await realpath(wbCwd));
+  assert.equal(spawnCalls[0].env?.CODEBUDDY_CONFIG_DIR, path.resolve(wbDir));
+  assert.deepEqual(spawnCalls[0].args, [
+    "-p",
+    "--resume",
+    "50c3f156-e0a4-4fd0-8f49-462f6d6135b7",
+    "--output-format",
+    "stream-json",
+    "--model",
+    "hy4.1-flash",
+    "你能干啥",
+  ]);
+
+  await adapter.pushMessage({
+    targetId: "cb-sess-42",
+    message: "ping",
+    model: "fast-model",
+  });
+  assert.equal(spawnCalls.length, 2);
+  assert.equal(spawnCalls[1].env?.CODEBUDDY_CONFIG_DIR, path.resolve(cbDir));
+  assert.deepEqual(spawnCalls[1].args, ["-p", "--resume", "cb-sess-42", "--output-format", "stream-json", "ping"]);
+
+  assert.equal(normalizeWorkBuddyModelId("hy4.1-flash-free"), "hy4.1-flash");
+  assert.equal(normalizeWorkBuddyModelId("hy4.1-flash-paid"), "hy4.1-flash-paid");
+  assert.equal(normalizeWorkBuddyCliModel("auto"), "");
+  assert.equal(normalizeWorkBuddyCliModel("fast-model"), "");
+});
+
+test("parseCodeBuddyLine captures stream-json error events, array assistant content, and error_during_execution results", () => {
+  const errState = { sessionId: "", finalMessage: "", abortError: "" };
+  parseCodeBuddyLine(
+    JSON.stringify({ type: "error", error: "No conversation found with session ID: 50c3f156-e0a4-4fd0-8f49-462f6d6135b7" }),
+    errState
+  );
+  assert.match(errState.abortError, /No conversation found with session ID/);
+
+  const execErrState = { sessionId: "", finalMessage: "", abortError: "" };
+  parseCodeBuddyLine(
+    JSON.stringify({
+      type: "assistant",
+      session_id: "50c3f156-e0a4-4fd0-8f49-462f6d6135b7",
+      message: { content: [{ type: "text", text: "400 model [hy4.1-flash-free] service info not found" }] },
+    }),
+    execErrState
+  );
+  parseCodeBuddyLine(
+    JSON.stringify({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      session_id: "50c3f156-e0a4-4fd0-8f49-462f6d6135b7",
+    }),
+    execErrState
+  );
+  assert.equal(execErrState.sessionId, "50c3f156-e0a4-4fd0-8f49-462f6d6135b7");
+  assert.equal(execErrState.abortError, "400 model [hy4.1-flash-free] service info not found");
+
+  const okState = { sessionId: "", finalMessage: "", abortError: "" };
+  parseCodeBuddyLine(
+    JSON.stringify({
+      type: "assistant",
+      session_id: "s-1",
+      message: { content: [{ type: "thinking", thinking: "hmm" }, { type: "text", text: "OK" }] },
+    }),
+    okState
+  );
+  parseCodeBuddyLine(
+    JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "OK", session_id: "s-1" }),
+    okState
+  );
+  assert.equal(okState.abortError, "");
+  assert.equal(okState.finalMessage, "OK");
+});
+
+test("matchDesktopWindow recognizes Windows WorkBuddy-app process name", () => {
+  const matched = matchDesktopWindow("workbuddy", [
+    { window_id: 101, pid: 22012, app_name: "WorkBuddy-app.exe", title: "WorkBuddy", bounds: { width: 1200, height: 800 }, is_on_screen: true },
+  ]);
+  assert.equal(matched?.pid, 22012);
 });
