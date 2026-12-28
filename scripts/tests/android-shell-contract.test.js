@@ -243,8 +243,8 @@ test("Android manifest, network security config, and Gradle build satisfy ultra-
   assert.match(previewReleaseWf, /ANDROID_APP_SHA256_CERT_FINGERPRINTS/);
   assert.match(previewReleaseWf, /rm -f "\$\{RUNNER_TEMP\}\/localmcp-release\.jks"/);
   assert.match(previewReleaseWf, /testReleaseUnitTest\s+assembleRelease/);
-  assert.match(previewReleaseWf, /sync-android-assets\.mjs --ui unified/);
-  assert.match(previewReleaseWf, /npm --prefix packages\/unified-ui run typecheck/);
+  assert.match(previewReleaseWf, /npm run ui:web/);
+  assert.match(previewReleaseWf, /sync-android-assets\.mjs --no-build/);
   assert.match(previewReleaseWf, /assets\/web\/index\.html/);
   assert.match(previewReleaseWf, /assets\/web\/connect\.html/);
   assert.match(previewReleaseWf, /80 \* 1024 \* 1024/);

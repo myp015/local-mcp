@@ -353,7 +353,7 @@ jobs:
   build-android:
     needs: [prepare, build-ui]
     if: ${{ needs.prepare.outputs.run_android == 'true' }}
-    name: Build & Verify Android Preview APK (Unified UI)
+    name: Build & Verify Android Preview APK (Kotlin Web UI)
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -367,14 +367,13 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
 
-      - name: Build client-core, typecheck & test unified-ui, and sync Android web assets
+      - name: Build client-core, web UI, and sync Android web assets
         run: |
           set -euo pipefail
           npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
           npm run client-core:build
-          npm --prefix packages/unified-ui run typecheck
-          npm --prefix packages/unified-ui test
-          node scripts/sync-android-assets.mjs --ui unified
+          npm run ui:web
+          node scripts/sync-android-assets.mjs --no-build
           node --test scripts/tests/client-core.test.js scripts/tests/preview-release-pipeline.test.js scripts/tests/mobile-rn-contract.test.js
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

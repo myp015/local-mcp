@@ -260,9 +260,8 @@ test("preview-release.yml & release.yml cover all 4 platforms, lock npm --tag pr
 
   assert.doesNotMatch(previewWf, /subosito\/flutter-action@v2/);
   assert.match(previewWf, /npm run client-core:build/);
-  assert.match(previewWf, /npm --prefix packages\/unified-ui run typecheck/);
-  assert.match(previewWf, /npm --prefix packages\/unified-ui test/);
-  assert.match(previewWf, /node scripts\/sync-android-assets\.mjs --ui unified/);
+  assert.match(previewWf, /npm run ui:web/);
+  assert.match(previewWf, /node scripts\/sync-android-assets\.mjs --no-build/);
   assert.match(previewWf, /java-version:\s*"17"/);
   assert.match(previewWf, /gradle-version:\s*"8\.10\.2"/);
   assert.match(previewWf, /:app:verifyReleaseSigningConfig/);
