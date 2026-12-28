@@ -2571,6 +2571,10 @@ function isAbortedLoadError(err) {
   return /\bERR_ABORTED\b/i.test(msg);
 }
 
+function shouldWatchRendererFiles({ isSmokeTest = IS_SMOKE_TEST, isDevRepo = IS_DEV_REPO } = {}) {
+  return !isSmokeTest && Boolean(isDevRepo);
+}
+
 class McpDesktopApplication {
   constructor({ protocolRouter = null } = {}) {
     this.protocolRouter = protocolRouter;
@@ -2926,7 +2930,7 @@ class McpDesktopApplication {
       isSmokeTest: IS_SMOKE_TEST,
       isMultiInstance: Boolean(MULTI_INSTANCE_ARGS.explicitMulti),
     });
-    if (!IS_SMOKE_TEST) {
+    if (shouldWatchRendererFiles()) {
       this.watchRendererFiles();
     }
     try {
@@ -3424,6 +3428,7 @@ class McpDesktopApplication {
   }
 
   watchRendererFiles() {
+    if (!shouldWatchRendererFiles()) return;
     const watchDir = path.join(__dirname, "renderer-dist");
     if (!fs.existsSync(watchDir)) return;
     let reloadDebounce = null;
@@ -6632,6 +6637,7 @@ if (!IS_ELECTRON_MAIN) {
     performZeroDepForceReinstall,
     resolveSafeAppDataDir,
     isAbortedLoadError,
+    shouldWatchRendererFiles,
     isZoomShortcutInput,
     lockWebContentsZoom,
   };

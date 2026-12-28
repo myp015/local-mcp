@@ -834,3 +834,16 @@ test("isAbortedLoadError ignores ERR_ABORTED (-3) navigation interruptions in lo
   const mainSrc = await readFile(path.join(REPO_ROOT, "desktop", "main.cjs"), "utf8");
   assert.match(mainSrc, /loadPromise\.catch\(\(err\) => \{\s*if \(this\.quitting \|\| win\.isDestroyed\(\) \|\| isAbortedLoadError\(err\)\) return;/);
 });
+
+test("shouldWatchRendererFiles only enables fs.watch in non-smoke dev repo runs (#146)", async () => {
+  const { shouldWatchRendererFiles } = require("../../desktop/main.cjs");
+  assert.equal(shouldWatchRendererFiles({ isSmokeTest: false, isDevRepo: true }), true);
+  assert.equal(shouldWatchRendererFiles({ isSmokeTest: false, isDevRepo: false }), false);
+  assert.equal(shouldWatchRendererFiles({ isSmokeTest: true, isDevRepo: true }), false);
+  assert.equal(shouldWatchRendererFiles({ isSmokeTest: true, isDevRepo: false }), false);
+
+  const mainSrc = await readFile(path.join(REPO_ROOT, "desktop", "main.cjs"), "utf8");
+  assert.match(mainSrc, /const IS_DEV_REPO = fs\.existsSync\(path\.join\(APP_DIR, "\.git"\)\) && !IS_PORTABLE_MODE;/);
+  assert.match(mainSrc, /if \(shouldWatchRendererFiles\(\)\) \{\s*this\.watchRendererFiles\(\);\s*\}/);
+  assert.match(mainSrc, /watchRendererFiles\(\) \{\s*if \(!shouldWatchRendererFiles\(\)\) return;/);
+});
