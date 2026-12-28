@@ -1,96 +1,78 @@
 {
-  "version": "0.3.0",
-  "releasedAt": "2026-12-19",
+  "version": "0.3.1",
+  "releasedAt": "2026-12-28",
   "releasePage": "https://github.com/ssesweb/local-mcp/releases/latest",
   "notes": [
-    "三端统一极简 4-Tab 架构与视觉升级：桌面端、Web 远程工作台（/remote/chat）与 Android 统一收敛为「接入 / 消息 / 通讯录 / 设置」四入口，全面覆盖 7 视口响应式、统一暖金品牌标识、离线内嵌 70 款官方引擎品牌图标、双指捏合图片灯箱、GitHub 风格 Markdown 与移动端下拉刷新",
-    "原生 Kotlin Android 客户端正式随版齐发：提供签名正式版 APK 与桌面/网页 9 语扫码下载入口，支持后台保活、弱网发送幂等对账、相机拍照与 1MB+ 自适应视频压缩上传、双渠道去重通知与 3 档免打扰开关及应用内自更新",
-    "多设备 P2P 直连、单链接文件分享与多智能体协同：支持局域网与 WebRTC P2P 直连热切换、单链接 P2P 优先临时文件分享（/f/<token> 与设置→临时文件管理）、跨会话群聊与对话内真实 AI 互聊回执，以及 agent_notify(action=session_read) / mesh read 深链与跨设备快速读取干净会话上下文",
-    "全 9 语体系与 4 步首次上手引导：客户端界面、三端更新说明、GitHub Releases、官网版本页与 9 份精简 README 全面覆盖 9 种语言；全新 4 步新手引导与 9 语固定域名（Cloudflare / Tailscale Funnel / FRP）交互动图教程",
-    "67+ 引擎深度兼容与关键修复：支持全引擎动态模型发现与元信息展示、Codex Desktop 原生标题同步/队列引导与空草稿过滤（#63）、DSH 审批 RPC 与 Cookie 缓存及非默认盘符识别（#61/#62，PR #64）、Windows .cmd 模型探测修复（#65）与子代理列表钻取",
-    "公网安全加固与高速镜像下载：升级 @modelcontextprotocol/sdk 至 1.32.3 与 zod 至 4.6.7（生产依赖审计 0 漏洞）、收紧公网代理可信来源边界防止转发头伪造，并接入 EdgeOne 国内源 + Cloudflare R2 国际源 + GitHub 三源 SHA-256 校验下载"
+    "安全与权限边界全面加固：加固 Android 安全存储防解密覆写、禁重定向流式下载、严格同源与反代隔离校验，修复多处权限收紧与外链/SSRF 边界；桌面端新增可选可信客户端注解放宽开关（默认关闭）",
+    "Bot 外部协作与自动化升级：支持本地 Bot 对外受控分享、外部 Bot 直连收件箱（Webhook / 轮询信号）与联系人管理、独立 git worktree 编码工人与定时记忆整理",
+    "多引擎稳定与跨端体验修复：修复 Codex 跨端续聊写入权收尾、VS Code 独立续聊、DSH 长任务回执核验、Cursor 无头流解析、Pi 并发派发竞态与 OpenCode 残留清理，修复 Windows 冷启动渲染目录误监听导致误入恢复救生艇问题（#146）",
+    "Linux 桌面正式包与 Android Kotlin 经典版：新增 Linux 桌面版正式构建（AppImage / DEB），Android 正式版回归轻快稳定的 Kotlin 原生薄壳 + 经典 Web 界面并保持配对数据无损升级，新增可选客户端中立云端连续性技能包"
   ],
   "notesI18n": {
     "zh": [
-      "三端统一极简 4-Tab 架构与视觉升级：桌面端、Web 远程工作台（/remote/chat）与 Android 统一收敛为「接入 / 消息 / 通讯录 / 设置」四入口，全面覆盖 7 视口响应式、统一暖金品牌标识、离线内嵌 70 款官方引擎品牌图标、双指捏合图片灯箱、GitHub 风格 Markdown 与移动端下拉刷新",
-      "原生 Kotlin Android 客户端正式随版齐发：提供签名正式版 APK 与桌面/网页 9 语扫码下载入口，支持后台保活、弱网发送幂等对账、相机拍照与 1MB+ 自适应视频压缩上传、双渠道去重通知与 3 档免打扰开关及应用内自更新",
-      "多设备 P2P 直连、单链接文件分享与多智能体协同：支持局域网与 WebRTC P2P 直连热切换、单链接 P2P 优先临时文件分享（/f/<token> 与设置→临时文件管理）、跨会话群聊与对话内真实 AI 互聊回执，以及 agent_notify(action=session_read) / mesh read 深链与跨设备快速读取干净会话上下文",
-      "全 9 语体系与 4 步首次上手引导：客户端界面、三端更新说明、GitHub Releases、官网版本页与 9 份精简 README 全面覆盖 9 种语言；全新 4 步新手引导与 9 语固定域名（Cloudflare / Tailscale Funnel / FRP）交互动图教程",
-      "67+ 引擎深度兼容与关键修复：支持全引擎动态模型发现与元信息展示、Codex Desktop 原生标题同步/队列引导与空草稿过滤（#63）、DSH 审批 RPC 与 Cookie 缓存及非默认盘符识别（#61/#62，PR #64）、Windows .cmd 模型探测修复（#65）与子代理列表钻取",
-      "公网安全加固与高速镜像下载：升级 @modelcontextprotocol/sdk 至 1.32.3 与 zod 至 4.6.7（生产依赖审计 0 漏洞）、收紧公网代理可信来源边界防止转发头伪造，并接入 EdgeOne 国内源 + Cloudflare R2 国际源 + GitHub 三源 SHA-256 校验下载"
+      "安全与权限边界全面加固：加固 Android 安全存储防解密覆写、禁重定向流式下载、严格同源与反代隔离校验，修复多处权限收紧与外链/SSRF 边界；桌面端新增可选可信客户端注解放宽开关（默认关闭）",
+      "Bot 外部协作与自动化升级：支持本地 Bot 对外受控分享、外部 Bot 直连收件箱（Webhook / 轮询信号）与联系人管理、独立 git worktree 编码工人与定时记忆整理",
+      "多引擎稳定与跨端体验修复：修复 Codex 跨端续聊写入权收尾、VS Code 独立续聊、DSH 长任务回执核验、Cursor 无头流解析、Pi 并发派发竞态与 OpenCode 残留清理，修复 Windows 冷启动渲染目录误监听导致误入恢复救生艇问题（#146）",
+      "Linux 桌面正式包与 Android Kotlin 经典版：新增 Linux 桌面版正式构建（AppImage / DEB），Android 正式版回归轻快稳定的 Kotlin 原生薄壳 + 经典 Web 界面并保持配对数据无损升级，新增可选客户端中立云端连续性技能包"
     ],
     "zh-Hant": [
-      "三端統一極簡 4-Tab 架構與視覺升級：桌面端、Web 遠端工作台（/remote/chat）與 Android 統一收斂為「接入 / 訊息 / 通訊錄 / 設定」四入口，全面涵蓋 7 視口響應式、統一暖金品牌識別、離線內嵌 70 款官方引擎品牌圖示、雙指縮放燈箱、GitHub 風格 Markdown 與行動端下拉重新整理",
-      "原生 Kotlin Android 用戶端正式隨版齊發：提供簽章正式版 APK 與桌面/網頁 9 語掃碼下載入口，支援背景保活、弱網傳送冪等對帳、相機拍照與 1MB+ 自適應影片壓縮上傳、雙渠道去重通知與 3 檔免打擾開關及應用內自動更新",
-      "多裝置 P2P 直連、單連結檔案分享與多智能體協同：支援區域網路與 WebRTC P2P 直連熱切換、單連結 P2P 優先暫存檔案分享（/f/<token> 與設定→暫存檔案管理）、跨會話群聊與對話內真實 AI 互聊回執，以及 agent_notify(action=session_read) / mesh read 深鏈與跨裝置快速讀取乾淨會話脈絡",
-      "全 9 語體系與 4 步首次上手引導：用戶端介面、三端更新說明、GitHub Releases、官網版本頁與 9 份精簡 README 全面支援 9 種語言；全新 4 步新手引導與 9 語固定網域（Cloudflare / Tailscale Funnel / FRP）互動動圖教學",
-      "67+ 引擎深度相容與關鍵修復：支援全引擎動態模型發現與中繼資訊展示、Codex Desktop 原生標題同步/佇列引導與空白草稿過濾（#63）、DSH 審批 RPC 與 Cookie 快取及非預設磁碟路徑辨識（#61/#62，PR #64）、Windows .cmd 模型探測修復（#65）與子代理列表鑽取",
-      "公網安全加固與高速鏡像下載：升級 @modelcontextprotocol/sdk 至 1.32.3 與 zod 至 4.6.7（生產依賴稽核 0 漏洞）、收緊公網代理可信來源邊界防範偽造轉發標頭，並接入 EdgeOne 國內源 + Cloudflare R2 國際源 + GitHub 三源 SHA-256 校驗下載"
+      "安全與權限邊界全面加固：加固 Android 安全儲存防解密覆寫、禁重新導向串流下載、嚴格同源與反代隔離校驗，修復多處權限收緊與外鏈/SSRF 邊界；桌面端新增可選可信用戶端註解放寬開關（預設關閉）",
+      "Bot 外部協作與自動化升級：支援本機 Bot 對外受控分享、外部 Bot 直連收件匣（Webhook / 輪詢訊號）與聯絡人管理、獨立 git worktree 編碼工人與定時記憶整理",
+      "多引擎穩定與跨端體驗修復：修復 Codex 跨端續聊寫入權收尾、VS Code 獨立續聊、DSH 長任務回執核驗、Cursor 無頭串流解析、Pi 並發派發競態與 OpenCode 殘留清理，修復 Windows 冷啟動渲染目錄誤監聽導致誤入恢復救生艇問題（#146）",
+      "Linux 桌面正式版與 Android Kotlin 經典版：新增 Linux 桌面版正式建置（AppImage / DEB），Android 正式版回歸輕快穩定的 Kotlin 原生薄殼 + 經典 Web 介面並保持配對資料無損升級，新增可選用戶端中立雲端連續性技能包"
     ],
     "en": [
-      "Unified 4-Tab Architecture & Visual Refresh: Aligned Desktop, Web Workbench (/remote/chat), and Android around 4 core tabs (Connect / Messages / Contacts / Settings), with 7-viewport responsiveness, unified warm-gold brand icon, 70 embedded offline official engine brand icons, pinch-zoom image lightbox, GitHub-style Markdown, and mobile pull-to-refresh",
-      "Native Kotlin Android App Ships with Stable: Signed stable APK with 9-locale QR download entry in Desktop and Web, foreground keep-alive, idempotent weak-network message reconciliation, camera & 1MB+ adaptive video compression, dual-channel deduplicated notifications with 3-mode toggle, and in-app self-updates",
-      "Multi-Device P2P, Single-Link File Sharing & Agent Mesh: Seamless LAN and WebRTC P2P direct switching, single-link P2P-first temporary file sharing (/f/<token> with Settings -> Temporary Files), cross-session group chats with inline agent-to-agent receipts, plus agent_notify(action=session_read) and mesh read for clean session context via deep links or across devices",
-      "Full 9-Language Experience & 4-Step Onboarding: Client UI, multi-surface release notes, GitHub Releases, localmcp.net changelogs, and 9 slimmed READMEs all natively support 9 languages; brand-new 4-step onboarding and 9-locale interactive demos for fixed domains (Cloudflare / Tailscale Funnel / FRP)",
-      "67+ Engine Compatibility & Key Fixes: Cross-engine dynamic model discovery with badges/descriptions, Codex Desktop native title sync, queue steering & empty draft filtering (#63), DSH approval RPC, auth cookie caching & non-default drive discovery (#61/#62, PR #64), Windows .cmd model probe fix (#65), and subagent list drill-down",
-      "Public-Network Hardening & Multi-Mirror Downloads: Upgraded @modelcontextprotocol/sdk to 1.32.3 and zod to 4.6.7 (0 production audit vulnerabilities), locked trusted origin boundaries against forged forwarded headers, and added SHA-256 verified downloads across EdgeOne, Cloudflare R2, and GitHub"
+      "Comprehensive security & permission hardening: hardened Android Keystore anti-overwrite protection, redirect-free streaming downloads, strict same-origin and reverse-proxy isolation, tighter SSRF/external-link boundaries, and an opt-in desktop trusted-client annotation toggle (off by default)",
+      "Bot external collaboration & automation upgrades: added scoped local Bot sharing, external Bot direct inbox (Webhook / signal polling) and contacts management, isolated git worktree coding workers, and scheduled memory consolidation",
+      "Multi-engine stability & cross-device fixes: fixed Codex cross-device handoff write-lease cleanup, standalone VS Code resume, DSH long-task verification, Cursor headless stream parsing, Pi concurrent dispatch races, and OpenCode orphan cleanup, and fixed Windows cold-start renderer-watch reload triggering the recovery lifeboat (#146)",
+      "Linux desktop & Android Kotlin classic release: added official Linux desktop packages (AppImage / DEB), restored Android stable to the fast Kotlin shell + classic Web UI with lossless paired-device preservation, and added an opt-in client-neutral cloud-continuity skill pack"
     ],
     "ja": [
-      "3プラットフォーム統一4タブ設計とビジュアル刷新：デスクトップ・Webワークベンチ（/remote/chat）・Androidを「接続 / メッセージ / 連絡先 / 設定」の4タブに統一し、7ビューポート対応、暖金ブランドアイコン、70種のオフライン公式エンジンアイコン、ピンチズーム画像ライトボックス、GitHub風Markdown、引っ張って更新を搭載",
-      "純Kotlin製Androidクライアントを安定版として同時リリース：署名済み正式APKと9言語QRダウンロード導線を提供し、バックグラウンド維持、弱電波時の冪等送信、カメラ撮影と1MB超動画の適応圧縮、重複排除付き2系統通知・3段階設定、アプリ内自動更新に対応",
-      "マルチデバイスP2P・単一リンクファイル共有・マルチエージェント連携：LAN/WebRTC P2P高速切替、単一リンクP2P優先の一時ファイル共有（/f/<token>）、会話内エージェント間メッセージ表示、ディープリンクや他端末から整理済み履歴を取得できる agent_notify(action=session_read) / mesh read を実装",
-      "全9言語対応と4ステップ初回ガイド：クライアントUI、各端末の更新案内、GitHub Releases、公式サイト更新履歴、9言語READMEを完全9言語化；Cloudflare / Tailscale Funnel / FRP固定ドメインを含む9言語操作デモ付き4ステップガイドを刷新",
-      "67+エンジン互換性強化と主要修正：全エンジン動的モデル検出、Codex Desktopネイティブタイトル同期・キュー誘導・空下書き除外（#63）、DSH承認RPC・Cookieキャッシュ・別ドライブ検出（#61/#62・PR #64）、Windows .cmdモデル取得修正（#65）、サブエージェント一覧ドリルダウンを追加",
-      "公開ネットワーク保護と高速ミラー配信：@modelcontextprotocol/sdk 1.32.3およびzod 4.6.7へ更新（本番監査脆弱性ゼロ）、転送ヘッダー偽装を防ぐ信頼オリジン境界を強化し、EdgeOne・Cloudflare R2・GitHubの3系統SHA-256検証ダウンロードに対応"
+      "セキュリティと権限境界の全面強化：Android 安全ストレージの復号失敗時上書き防止、リダイレクト禁止ストリーミングダウンロード、厳格な同一オリジン・リバースプロキシ隔離、SSRF/外部リンク境界を強化し、デスクトップに任意のアノテーション緩和設定（既定無効）を追加",
+      "Bot 外部連携と自動化の強化：制御付きローカル Bot 共有、外部 Bot 直接受信箱（Webhook / シグナルポーリング）と連絡先管理、独立 git worktree コーディングワーカー、定期メモリ整理に対応",
+      "マルチエンジン安定性とクロスデバイス修正：Codex クロスデバイス引継ぎの書込権終了処理、VS Code 単独再開、DSH 長時間タスク検証、Cursor ヘッドレスストリーム解析、Pi 並列ディスパッチ競合、OpenCode 残骸クリーンアップを修正、Windows コールドスタート時のレンダラー監視による誤再読込・復旧画面遷移（#146）を修正",
+      "Linux デスクトップ正式版と Android Kotlin クラシック版：Linux デスクトップ公式ビルド（AppImage / DEB）を追加し、Android 正式版はペアリング済み端末を無損失維持したまま軽快な Kotlin シェル＋クラシック Web UI を採用。任意のクライアント中立クラウド継続スキルパックも追加"
     ],
     "es": [
-      "Arquitectura unificada de 4 pestañas y renovación visual: Escritorio, Workbench Web (/remote/chat) y Android convergen en 4 pestañas (Conectar / Mensajes / Contactos / Ajustes), con diseño adaptable de 7 vistas, icono dorado unificado, 70 iconos oficiales de motores sin conexión, visor de imágenes con zoom táctil, Markdown estilo GitHub y deslizar para actualizar",
-      "App nativa Kotlin para Android incluida en versión estable: APK estable firmado con descarga QR en 9 idiomas desde escritorio y web, servicio silencioso en segundo plano, envío idempotente en red débil, cámara y compresión adaptable de vídeo >1 MB, notificaciones deduplicadas de doble canal y autoactualización",
-      "P2P multidispositivo, compartición en un enlace y malla de agentes: Cambio fluido entre LAN y WebRTC P2P, compartición temporal P2P con un enlace (/f/<token>), chats grupales con recibos reales entre agentes en línea y agent_notify(action=session_read) / mesh read para leer historial limpio mediante enlaces profundos o entre dispositivos",
-      "Experiencia completa en 9 idiomas y guía inicial de 4 pasos: Interfaz, notas de versión en clientes, GitHub Releases, localmcp.net y los 9 README disponibles en 9 idiomas; nueva guía de 4 pasos con demos interactivas para dominios fijos (Cloudflare / Tailscale Funnel / FRP)",
-      "Compatibilidad con 67+ motores y correcciones clave: Descubrimiento dinámico de modelos multi-motor, sincronización de títulos, guiado por cola y filtrado de borradores vacíos de Codex (#63), RPC de aprobación DSH con caché de cookies y detección en otros discos (#61/#62, PR #64), corrección de sonda .cmd en Windows (#65) y lista de subagentes",
-      "Refuerzo de seguridad pública y descargas con espejos rápidos: Actualización de @modelcontextprotocol/sdk a 1.32.3 y zod a 4.6.7 (0 vulnerabilidades de producción), origen confiable estricto contra cabeceras falsificadas y descargas verificadas por SHA-256 en EdgeOne, Cloudflare R2 y GitHub"
+      "Refuerzo integral de seguridad y permisos: protección antisoobrescritura en almacenamiento Android, descargas sin redirección, aislamiento estricto de mismo origen/proxy, límites SSRF reforzados y conmutador opcional de anotaciones en escritorio (desactivado por defecto)",
+      "Colaboración externa de Bots y automatización: compartición controlada de Bots locales, bandeja directa de Bots externos (Webhook / sondeo) y gestión de contactos, trabajadores git worktree aislados y consolidación programada de memoria",
+      "Estabilidad multimotor y correcciones entre dispositivos: cierre de escritura en relevo de Codex, reanudación independiente en VS Code, verificación de tareas largas DSH, análisis stream de Cursor, carreras en Pi y limpieza en OpenCode, y corrección del recargado en frío en Windows que disparaba la pantalla de recuperación (#146)",
+      "Paquetes oficiales Linux y Android Kotlin clásico: nuevas compilaciones Linux (AppImage / DEB), Android estable en shell Kotlin ligero + interfaz Web clásica preservando dispositivos vinculados, y paquete opcional de continuidad en la nube"
     ],
     "ko": [
-      "3단말 통합 4-Tab 아키텍처 및 UI 전면 개편: 데스크톱·웹 워크벤치(/remote/chat)·Android를 연결/메시지/연락처/설정 4개 탭으로 통일하고, 7종 뷰포트 반응형, 웜골드 브랜드 아이콘, 70종 오프라인 공식 엔진 아이콘, 핀치 줌 이미지 라이트박스, GitHub 스타일 Markdown, 당겨서 새로고침을 제공",
-      "네이티브 Kotlin Android 앱 정식 동시 출시: 서명된 정식 APK와 9개 언어 QR 다운로드 진입점을 제공하며 백그라운드 유지, 약한 네트워크 멱등 전송, 카메라 및 1MB+ 동영상 적응형 압축, 이중 채널 중복 제거 알림과 3단계 설정, 앱 내 자체 업데이트를 지원",
-      "멀티 디바이스 P2P·단일 링크 파일 공유·에이전트 협업: LAN/WebRTC P2P 직접 전환, 단일 링크 P2P 우선 임시 파일 공유(/f/<token>), 대화 내 에이전트 간 실제 메시지/회신 표시, 딥링크·원격 기기에서 깔끔한 대화 맥락을 읽는 agent_notify(action=session_read) 및 mesh read 추가",
-      "전면 9개 언어 지원 및 4단계 초기 가이드: 앱 UI, 클라이언트 업데이트 안내, GitHub Releases, 공식 사이트 변경 이력, 9개 언어 README를 모두 9개 언어로 정렬하고 Cloudflare/Tailscale Funnel/FRP 고정 도메인 4단계 인터랙티브 가이드를 전면 개편",
-      "67+ 엔진 호환성 및 핵심 버그 수정: 전 엔진 동적 모델 탐지, Codex Desktop 기본 제목 동기화·큐 유도·빈 초안 필터링(#63), DSH 승인 RPC·쿠키 캐시·비기본 드라이브 탐지(#61/#62, PR #64), Windows .cmd 모델 조회 수정(#65) 및 서브에이전트 목록 탐색 반영",
-      "공용 네트워크 보안 강화 및 고속 미러 다운로드: @modelcontextprotocol/sdk 1.32.3 및 zod 4.6.7 업그레이드(운영 의존성 취약점 0건), 위조 프록시 헤더 차단을 위한 신뢰 출처 경계 강화, EdgeOne·Cloudflare R2·GitHub 3중 SHA-256 검증 다운로드 적용"
+      "보안 및 권한 경계 전면 강화: Android 보안 저장소 덮어쓰기 방지, 리다이렉트 차단 스트리밍 다운로드, 엄격한 동일 출처/리버스 프록시 격리, SSRF/외부 링크 보호 및 데스크톱 선택형 주석 완화 토글(기본 비활성) 추가",
+      "Bot 외부 협업 및 자동화 업그레이드: 제어된 로컬 Bot 공유, 외부 Bot 직통 수신함(Webhook/신호 폴링) 및 연락처 관리, 독립 git worktree 코딩 워커와 정기 메모리 정리 지원",
+      "멀티 엔진 안정성 및 크로스 디바이스 수정: Codex 크로스 디바이스 이어하기 쓰기 권한 정리, VS Code 단독 재개, DSH 장기 작업 검증, Cursor 헤드리스 스트림 파싱, Pi 동시 디스패치 경합 및 OpenCode 잔여 정리 수정, Windows 콜드 스타트 시 렌더러 감시 오동작으로 복구 화면에 진입하던 문제(#146) 수정",
+      "Linux 데스크톱 정식 패키지 및 Android Kotlin 클래식 버전: 공식 Linux 데스크톱 빌드(AppImage / DEB) 추가, 페어링 기기를 무손실 유지한 경량 Kotlin 셸 + 클래식 Web UI 정식 출시, 선택형 클라우드 연속성 스킬 팩 추가"
     ],
     "fr": [
-      "Architecture unifiée à 4 onglets et refonte visuelle : Bureau, Workbench Web (/remote/chat) et Android convergent vers 4 onglets (Connexion / Messages / Contacts / Paramètres) avec mise en page 7 formats, icône dorée unifiée, 70 icônes officielles de moteurs hors ligne, visionneuse zoom pincement, Markdown GitHub et glisser-pour-actualiser",
-      "Application Android Kotlin native livrée en version stable : APK signé avec téléchargement QR en 9 langues depuis le bureau et le web, maintien en arrière-plan, envoi idempotent sur réseau instable, caméra et compression vidéo adaptative >1 Mo, notifications dédupliquées à double canal et mise à jour intégrée",
-      "P2P multi-appareils, partage en un lien et maillage d'agents : Bascule directe LAN et WebRTC P2P, partage temporaire P2P en un lien (/f/<token>), discussions de groupe avec échanges inter-agents en direct et agent_notify(action=session_read) / mesh read pour lire un historique propre via lien profond ou à distance",
-      "Expérience complète en 9 langues et guide en 4 étapes : Interface, notes de version clients, GitHub Releases, localmcp.net et les 9 README traduits en 9 langues ; nouveau guide initial en 4 étapes avec démos interactives pour les domaines fixes (Cloudflare / Tailscale Funnel / FRP)",
-      "Compatibilité 67+ moteurs et correctifs clés : Découverte dynamique des modèles multi-moteurs, synchronisation des titres, guidage par file et filtrage des brouillons vides Codex (#63), RPC d'approbation DSH avec cache de cookies et lecteurs secondaires (#61/#62, PR #64), correctif .cmd Windows (#65) et liste des sous-agents",
-      "Durcissement réseau public et miroirs rapides : Mise à jour de @modelcontextprotocol/sdk 1.32.3 et zod 4.6.7 (0 vulnérabilité en production), origine de confiance stricte contre les en-têtes falsifiés et téléchargements vérifiés SHA-256 via EdgeOne, Cloudflare R2 et GitHub"
+      "Renforcement complet de la sécurité et des permissions : protection anti-écrasement du stockage Android, téléchargements sans redirection, isolation stricte même-origine/proxy, garde-fous SSRF renforcés et option d'annotations sur bureau (désactivée par défaut)",
+      "Collaboration externe des Bots et automatisation : partage contrôlé de Bots locaux, boîte directe pour Bots externes (Webhook / signal) et contacts, workers git worktree isolés et consolidation planifiée de mémoire",
+      "Stabilité multi-moteurs et correctifs multi-appareils : reprise Codex multi-appareils, reprise autonome VS Code, vérification des tâches longues DSH, flux headless Cursor, concurrence Pi et nettoyage OpenCode, ainsi que le rechargement parasite au démarrage à froid Windows déclenchant l'écran de récupération (#146)",
+      "Paquets Linux officiels et Android Kotlin classique : paquets bureau Linux (AppImage / DEB), version stable Android sur coque Kotlin légère + interface Web classique avec préservation sans perte des appareils appairés, et pack optionnel de continuité cloud"
     ],
     "de": [
-      "Einheitliche 4-Tab-Architektur & visuelles Upgrade: Desktop, Web-Workbench (/remote/chat) und Android nutzen dieselben 4 Tabs (Verbinden / Nachrichten / Kontakte / Einstellungen) mit 7-Viewport-Layout, warmgoldenem Markenicon, 70 offiziellen Offline-Engine-Icons, Pinch-Zoom-Lightbox, GitHub-Markdown und Pull-to-Refresh",
-      "Native Kotlin-Android-App jetzt regulär enthalten: Signierte Stable-APK mit 9-sprachigem QR-Download in Desktop und Web, Hintergrund-Keep-Alive, idempotenter Nachrichtenübermittlung bei schwachem Netz, Kamera & adaptiver Videokompression ab 1 MB, deduplizierten Doppelkanal-Benachrichtigungen und In-App-Updates",
-      "Multi-Geräte-P2P, Ein-Link-Dateifreigabe & Agent-Mesh: Nahtloser Wechsel zwischen LAN und WebRTC P2P, P2P-priorisierte temporäre Ein-Link-Freigabe (/f/<token>), Gruppenchats mit direkten Agent-zu-Agent-Quittungen sowie agent_notify(action=session_read) / mesh read für bereinigte Sitzungsverläufe per Deep-Link oder geräteübergreifend",
-      "Vollständig in 9 Sprachen & 4-Schritte-Einrichtung: Client-UI, Versionshinweise, GitHub Releases, localmcp.net und alle 9 kompakten READMEs in 9 Sprachen; überarbeitete 4-Schritte-Anleitung mit 9-sprachigen Demos für feste Domains (Cloudflare / Tailscale Funnel / FRP)",
-      "67+ Engines & zentrale Bugfixes: Dynamische Modellsuche über alle Engines, Codex-Desktop-Titelsynchronisation, Queue-Steuerung & Filterung leerer Entwürfe (#63), DSH-Freigabe-RPC, Cookie-Cache & Erkennung alternativer Laufwerke (#61/#62, PR #64), Windows-.cmd-Modellabfrage-Fix (#65) und Subagent-Listenansicht",
-      "Härtung für öffentliche Netze & schnelle Spiegel: Update auf @modelcontextprotocol/sdk 1.32.3 und zod 4.6.7 (0 Produktions-Sicherheitslücken), strikte Trusted-Origin-Grenze gegen gefälschte Proxy-Header sowie SHA-256-geprüfte Downloads über EdgeOne, Cloudflare R2 und GitHub"
+      "Umfassende Sicherheits- und Berechtigungshärtung: Android-Schlüsselspeicher-Überschreibschutz, weiterleitungsfreie Downloads, strikte Same-Origin-/Proxy-Isolation, SSRF-/Link-Grenzen sowie optionale Desktop-Annotationslockerung (standardmäßig aus)",
+      "Externe Bot-Kollaboration und Automatisierung: kontrolliertes Teilen lokaler Bots, Direkt-Posteingang für externe Bots (Webhook / Signal-Polling), Kontaktverwaltung, isolierte git-worktree-Worker und geplante Speicherkonsolidierung",
+      "Multi-Engine-Stabilität und Geräte-Fixes: Codex-Schreibfreigabe bei geräteübergreifender Fortsetzung, eigenständiges VS-Code-Fortsetzen, DSH-Langläuferprüfung, Cursor-Stream-Parsing, Pi-Dispatch-Races und OpenCode-Bereinigung sowie Behebung des Windows-Kaltstart-Fehlneuladens mit Recovery-Seite (#146)",
+      "Offizielle Linux-Pakete & Android Kotlin Classic: neue Linux-Desktop-Builds (AppImage / DEB), stabiles Android auf schlanker Kotlin-Shell + klassischer Web-UI mit verlustfreier Geräteübernahme sowie optionales Cloud-Kontinuitäts-Skill-Paket"
     ],
     "pt": [
-      "Arquitetura unificada de 4 abas e renovação visual: Desktop, Workbench Web (/remote/chat) e Android unificados em 4 abas (Conectar / Mensagens / Contatos / Configurações), com layout responsivo em 7 viewports, ícone dourado unificado, 70 ícones oficiais de motores offline, lightbox com zoom por pinça, Markdown estilo GitHub e puxar para atualizar",
-      "App nativo Kotlin para Android incluído na versão estável: APK estável assinado com download via QR em 9 idiomas no desktop e na web, serviço silencioso em segundo plano, envio idempotente em rede instável, câmera e compressão adaptativa de vídeo >1 MB, notificações deduplicadas de canal duplo e autoatualização",
-      "P2P multidispositivo, compartilhamento em um link e malha de agentes: Troca direta entre LAN e WebRTC P2P, compartilhamento temporário P2P por link único (/f/<token>), grupos com recibos reais entre agentes na conversa e agent_notify(action=session_read) / mesh read para contexto limpo via deep link ou entre dispositivos",
-      "Experiência completa em 9 idiomas e guia inicial em 4 etapas: Interface, notas de versão nos clientes, GitHub Releases, localmcp.net e os 9 READMEs enxutos em 9 idiomas; novo guia de 4 etapas com demos interativas para domínios fixos (Cloudflare / Tailscale Funnel / FRP)",
-      "Compatibilidade com 67+ motores e correções-chave: Descoberta dinâmica de modelos multimotor, sincronização de títulos, guia por fila e filtro de rascunhos vazios do Codex (#63), RPC de aprovação DSH com cache de cookies e detecção em outros discos (#61/#62, PR #64), correção de sonda .cmd no Windows (#65) e lista de subagentes",
-      "Reforço de segurança pública e espelhos rápidos: Atualização de @modelcontextprotocol/sdk para 1.32.3 e zod para 4.6.7 (0 vulnerabilidades em produção), fronteira de origem confiável contra cabeçalhos forjados e downloads verificados por SHA-256 via EdgeOne, Cloudflare R2 e GitHub"
+      "Reforço completo de segurança e permissões: proteção contra sobrescrita no armazenamento Android, downloads sem redirecionamento, isolamento estrito de mesma origem/proxy, limites SSRF reforçados e opção de anotações no desktop (desativada por padrão)",
+      "Colaboração externa de Bots e automação: compartilhamento controlado de Bots locais, caixa direta para Bots externos (Webhook / sinal) e contatos, workers git worktree isolados e consolidação agendada de memória",
+      "Estabilidade multimotor e correções entre dispositivos: liberação de escrita na retomada Codex entre dispositivos, retomada isolada no VS Code, verificação de tarefas longas DSH, stream headless Cursor, concorrência Pi e limpeza OpenCode e correção do recarregamento a frio no Windows que acionava a tela de recuperação (#146)",
+      "Pacotes Linux oficiais e Android Kotlin clássico: novos pacotes desktop Linux (AppImage / DEB), Android estável em shell Kotlin leve + Web UI clássica preservando dispositivos pareados sem perdas, e pacote opcional de continuidade na nuvem"
     ]
   },
   "downloads": {
-    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/LocalMCP-0.3.0-win-x64.msi",
-    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/LocalMCP-0.3.0-win-x64-portable.zip",
-    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/LocalMCP-0.3.0-mac-arm64.zip",
-    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/LocalMCP-0.3.0-mac-arm64.dmg",
-    "appDeltaZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/LocalMCP-0.3.0-app.zip",
-    "appManifest": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/LocalMCP-app-manifest.json",
-    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.0/SHA256SUMS.txt"
+    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-win-x64.msi",
+    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-win-x64-portable.zip",
+    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-mac-arm64.zip",
+    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-mac-arm64.dmg",
+    "linuxAppImage": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-linux-x64.AppImage",
+    "linuxDeb": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-linux-x64.deb",
+    "appDeltaZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-app.zip",
+    "appManifest": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-app-manifest.json",
+    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/SHA256SUMS.txt"
   }
 }

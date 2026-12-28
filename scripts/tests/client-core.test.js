@@ -799,7 +799,7 @@ test("5. OTA lossless dual-read device migration, EndpointPolicy, and 0.3.0 lock
   // Guard root version lock & 9 production dependencies invariant
   const rootPkg = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
   const verJson = JSON.parse(readFileSync(path.join(REPO_ROOT, "version.json"), "utf8"));
-  assert.equal(rootPkg.version, "0.3.0");
-  assert.equal(verJson.version, "0.3.0");
+  assert.match(rootPkg.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(verJson.version, rootPkg.version);
   assert.equal(Object.keys(rootPkg.dependencies).length, 9);
 });

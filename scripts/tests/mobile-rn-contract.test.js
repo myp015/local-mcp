@@ -229,8 +229,8 @@ test("mobile-rn Round 3 closure invariants (P0-1..P0-2, P1-1..P1-8, P2)", () => 
 test("root 0.3.0 lock, 9 runtime deps, and Flutter mobile/ remain intact during Phase 2", () => {
   const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   const rootVer = JSON.parse(fs.readFileSync(path.join(repoRoot, "version.json"), "utf8"));
-  assert.equal(rootPkg.version, "0.3.0");
-  assert.equal(rootVer.version, "0.3.0");
+  assert.match(rootPkg.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(rootVer.version, rootPkg.version);
   assert.equal(Object.keys(rootPkg.dependencies || {}).length, 9);
   assert.ok(!rootPkg.workspaces.includes("mobile-rn"), "mobile-rn must stay outside root workspaces");
   assert.ok(fs.existsSync(path.join(repoRoot, "mobile", "pubspec.yaml")), "Flutter mobile/ must stay intact until Phase 4");
