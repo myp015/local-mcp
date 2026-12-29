@@ -6,6 +6,9 @@
 import { getTechnicalDetailsLabel, pickTechnicalDetails, renderReleaseNotesHtml } from "./release-notes.js";
 import { escHtml } from "./html-escape.js";
 
+export const UPDATE_SNOOZE_MS = 24 * 60 * 60 * 1000;
+export const UPDATE_SUPPRESSION_STORAGE_KEY = "lmcp_update_suppression_v2";
+
 function parseSemverParts(raw) {
   const clean = String(raw || "0.0.0")
     .trim()
@@ -184,11 +187,194 @@ export function resolveHostUpdateStepIndex(phase) {
   }
 }
 
+export function normalizeUpdateTargetKey(kind = "host", deviceId = "") {
+  const cleanKind = String(kind || "host").trim().toLowerCase();
+  if (cleanKind === "android-app" || cleanKind === "app") return "app:android";
+  if (cleanKind === "desktop-self" || cleanKind === "desktop") return "desktop:self";
+  const cleanDev = String(deviceId || "self").trim() || "self";
+  return `host:${cleanDev}`;
+}
+
+export function readUpdateSuppressionMap(storage) {
+  try {
+    const raw = storage?.getItem?.(UPDATE_SUPPRESSION_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed;
+  } catch {
+    return {};
+  }
+}
+
+export function writeUpdateSuppressionMap(storage, map) {
+  try {
+    if (!storage?.setItem) return;
+    const entries = Object.entries(map && typeof map === "object" ? map : {}).slice(-48);
+    storage.setItem(UPDATE_SUPPRESSION_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {}
+}
+
+export function getUpdateSuppression(map, targetKey, version, nowMs = Date.now()) {
+  const cleanTarget = String(targetKey || "").trim();
+  const cleanVer = cleanVersionString(version);
+  if (!cleanTarget || !cleanVer || !map || typeof map !== "object") {
+    return { suppressed: false, mode: "", untilMs: 0 };
+  }
+  const entry = map[cleanTarget];
+  if (!entry || typeof entry !== "object") {
+    return { suppressed: false, mode: "", untilMs: 0 };
+  }
+  if (cleanVersionString(entry.version) !== cleanVer) {
+    return { suppressed: false, mode: "", untilMs: 0 };
+  }
+  const mode = String(entry.mode || "").trim().toLowerCase();
+  if (mode === "skip") {
+    return { suppressed: true, mode: "skip", untilMs: 0 };
+  }
+  if (mode === "snooze") {
+    const untilMs = Number(entry.untilMs || 0);
+    if (Number.isFinite(untilMs) && nowMs < untilMs) {
+      return { suppressed: true, mode: "snooze", untilMs };
+    }
+  }
+  return { suppressed: false, mode: "", untilMs: 0 };
+}
+
+export function setUpdateSnooze(map, targetKey, version, nowMs = Date.now(), ttlMs = UPDATE_SNOOZE_MS) {
+  const cleanTarget = String(targetKey || "").trim();
+  const cleanVer = cleanVersionString(version);
+  const next = { ...(map && typeof map === "object" ? map : {}) };
+  if (!cleanTarget || !cleanVer) return next;
+  next[cleanTarget] = {
+    version: cleanVer,
+    mode: "snooze",
+    untilMs: Number(nowMs || Date.now()) + Math.max(1000, Number(ttlMs) || UPDATE_SNOOZE_MS),
+  };
+  return next;
+}
+
+export function setUpdateSkip(map, targetKey, version) {
+  const cleanTarget = String(targetKey || "").trim();
+  const cleanVer = cleanVersionString(version);
+  const next = { ...(map && typeof map === "object" ? map : {}) };
+  if (!cleanTarget || !cleanVer) return next;
+  next[cleanTarget] = {
+    version: cleanVer,
+    mode: "skip",
+    untilMs: 0,
+  };
+  return next;
+}
+
+export function clearUpdateSuppression(map, targetKey) {
+  const cleanTarget = String(targetKey || "").trim();
+  const next = { ...(map && typeof map === "object" ? map : {}) };
+  if (cleanTarget) {
+    delete next[cleanTarget];
+  }
+  return next;
+}
+
+export function formatUpdateBannerSummary({
+  targetLabel = "",
+  fromVersion = "",
+  toVersion = "",
+  sizeBytes = 0,
+  fallbackTitle = "Update available",
+} = {}) {
+  const cleanTarget = String(targetLabel || "").trim();
+  const fromVer = cleanVersionString(fromVersion);
+  const toVer = cleanVersionString(toVersion);
+  const sizeText = formatBytesCompact(sizeBytes);
+  const verSpan =
+    fromVer && toVer && fromVer !== toVer
+      ? `v${fromVer} → v${toVer}`
+      : toVer
+        ? `v${toVer}`
+        : "";
+  const body = verSpan || String(fallbackTitle || "Update available").trim();
+  const prefix = cleanTarget ? `${cleanTarget} · ` : "";
+  return `${prefix}${body}${sizeText ? ` (${sizeText})` : ""}`;
+}
+
+export function isAndroidAppUpdateInProgress(appUpdateState) {
+  if (!appUpdateState || typeof appUpdateState !== "object") return false;
+  const st = String(appUpdateState.status || "idle").trim().toLowerCase();
+  if (st === "downloading" || st === "verifying" || st === "permission_required" || st === "installing") {
+    return true;
+  }
+  if (st === "error") {
+    const code = String(appUpdateState.errorCode || "").trim().toLowerCase();
+    return code === "sha256_mismatch" || code === "download_failed";
+  }
+  return false;
+}
+
+export function hasAndroidAppUpdateAvailable(appUpdateState) {
+  if (!appUpdateState || typeof appUpdateState !== "object") return false;
+  const st = String(appUpdateState.status || "idle").trim().toLowerCase();
+  const latestCode = Number(appUpdateState.latestVersionCode || 0);
+  const curCode = Number(appUpdateState.currentVersionCode || 0);
+  if (latestCode > 0 && curCode > 0 && latestCode <= curCode) return false;
+  if (st === "available" || st === "installing" || st === "permission_required") {
+    return latestCode > curCode || Boolean(cleanVersionString(appUpdateState.latestVersionName));
+  }
+  if (st === "error" && latestCode > curCode) return true;
+  return false;
+}
+
+export function selectActiveTopUpdateBanner({
+  isAndroid = false,
+  isDesktopEmbed = false,
+  appUpdateState = null,
+  hostUpdateStatus = null,
+  hostCurrentVersion = "",
+  hostDeviceKey = "self",
+  hostUpdateFlow = null,
+  suppressionMap = null,
+  nowMs = Date.now(),
+} = {}) {
+  if (hostUpdateFlow?.active) return null;
+  if (isAndroid && appUpdateState && typeof appUpdateState === "object") {
+    if (isAndroidAppUpdateInProgress(appUpdateState)) {
+      return "android-app";
+    }
+    const st = String(appUpdateState.status || "idle").trim().toLowerCase();
+    if (st === "available") {
+      const nativeSuppressed = Boolean(appUpdateState.dismissed || appUpdateState.skipped || appUpdateState.snoozed);
+      const jsSuppressed = getUpdateSuppression(
+        suppressionMap,
+        normalizeUpdateTargetKey("android-app"),
+        appUpdateState.latestVersionName || String(appUpdateState.latestVersionCode || ""),
+        nowMs
+      ).suppressed;
+      if (!nativeSuppressed && !jsSuppressed) {
+        return "android-app";
+      }
+    }
+  }
+  if (!isDesktopEmbed && hasHostUpdateAvailable(hostUpdateStatus, hostCurrentVersion)) {
+    const { latestVersion } = getHostUpdateVersions(hostUpdateStatus, hostCurrentVersion);
+    const hostSuppressed = getUpdateSuppression(
+      suppressionMap,
+      normalizeUpdateTargetKey("host", hostDeviceKey),
+      latestVersion,
+      nowMs
+    ).suppressed;
+    if (!hostSuppressed) {
+      return "host";
+    }
+  }
+  return null;
+}
+
 export function renderHostUpdateBannerMarkup({
   updateStatus = null,
   currentVersion = "",
   deviceName = "",
-  dismissedModal = false,
+  deviceId = "",
+  suppressed = false,
   flow = null,
   isDesktopEmbed = false,
   copy = {},
@@ -196,22 +382,44 @@ export function renderHostUpdateBannerMarkup({
 } = {}) {
   if (isDesktopEmbed) return "";
   if (flow?.active) return "";
-  if (!dismissedModal) return "";
+  if (suppressed) return "";
   if (!hasHostUpdateAvailable(updateStatus, currentVersion)) return "";
   const { currentVersion: fromVer, latestVersion: toVer } = getHostUpdateVersions(updateStatus, currentVersion);
-  const textTpl = copy.hostUpdateBannerText || "Update available v{from} → v{to}";
-  const baseText = textTpl.replace("{from}", fromVer).replace("{to}", toVer);
-  const label = deviceName ? `${deviceName} · ${baseText}` : baseText;
+  const info = updateStatus?.updateInfo || updateStatus || {};
+  const label = formatUpdateBannerSummary({
+    targetLabel: deviceName,
+    fromVersion: fromVer,
+    toVersion: toVer,
+    sizeBytes: info.expectedBytes,
+    fallbackTitle: copy.hostUpdatePromptTitle || "Update Available",
+  });
   return `
     <div class="host-update-bar" data-host-update-banner="true" role="status" aria-live="polite">
-      <div class="host-update-bar-main">
+      <button
+        type="button"
+        class="host-update-bar-main"
+        data-action="open-host-update-prompt"
+        ${deviceId ? `data-device-id="${escHtml(deviceId)}"` : ""}
+      >
         ${icons.download || ""}
         <span class="host-update-bar-text">${escHtml(label)}</span>
-      </div>
+      </button>
       <div class="host-update-bar-ops">
-        <button type="button" class="btn btn-gold host-update-bar-cta" data-action="start-host-update">
+        <button
+          type="button"
+          class="btn btn-gold host-update-bar-cta"
+          data-action="start-host-update"
+          ${deviceId ? `data-device-id="${escHtml(deviceId)}"` : ""}
+        >
           ${escHtml(copy.hostUpdateNowBtn || "Update Now")}
         </button>
+        <button
+          type="button"
+          class="btn btn-icon host-update-bar-close"
+          data-action="dismiss-host-update-banner"
+          ${deviceId ? `data-device-id="${escHtml(deviceId)}"` : ""}
+          aria-label="${escHtml(copy.hostUpdateLaterBtn || "Later")}"
+        >${icons.close || ""}</button>
       </div>
     </div>
   `;
@@ -219,18 +427,68 @@ export function renderHostUpdateBannerMarkup({
 
 export function renderHostUpdatePromptModalMarkup({
   open = false,
+  targetKind = "host",
+  deviceId = "",
   updateStatus = null,
+  appUpdateState = null,
   currentVersion = "",
   deviceName = "",
   locale = "zh",
   copy = {},
   icons = {},
 } = {}) {
-  if (!open || !hasHostUpdateAvailable(updateStatus, currentVersion)) return "";
-  const { currentVersion: fromVer, latestVersion: toVer } = getHostUpdateVersions(updateStatus, currentVersion);
-  const info = updateStatus?.updateInfo || updateStatus || {};
-  const sizeText = formatBytesCompact(info.expectedBytes);
-  const { summary, notes, technicalDetails } = pickLocalizedHostReleaseNotes(updateStatus, locale);
+  if (!open) return "";
+  const isAppTarget = String(targetKind || "host").trim().toLowerCase() === "android-app";
+  let fromVer = "";
+  let toVer = "";
+  let sizeText = "";
+  let channelLabel = "";
+  let subText = "";
+  let summary = "";
+  let notes = [];
+  let technicalDetails = [];
+  let primaryAction = "start-host-update";
+
+  if (isAppTarget) {
+    if (!hasAndroidAppUpdateAvailable(appUpdateState)) return "";
+    fromVer = cleanVersionString(appUpdateState?.currentVersionName || currentVersion);
+    toVer = cleanVersionString(appUpdateState?.latestVersionName || "");
+    sizeText = formatBytesCompact(appUpdateState?.sizeBytes);
+    const ch = String(appUpdateState?.channel || "").trim().toLowerCase();
+    channelLabel =
+      ch === "stable"
+        ? copy.appUpdateChannelStable || "Stable"
+        : ch === "preview"
+          ? copy.appUpdateChannelPreview || "Preview"
+          : "";
+    subText = copy.appUpdatePromptSub || "A verified update package is ready to download and install on this phone.";
+    const picked = pickLocalizedHostReleaseNotes(appUpdateState, locale);
+    summary = picked.summary;
+    notes = picked.notes;
+    technicalDetails = picked.technicalDetails;
+    primaryAction = "start-app-update";
+  } else {
+    if (!hasHostUpdateAvailable(updateStatus, currentVersion)) return "";
+    const versions = getHostUpdateVersions(updateStatus, currentVersion);
+    fromVer = versions.currentVersion;
+    toVer = versions.latestVersion;
+    const info = updateStatus?.updateInfo || updateStatus || {};
+    sizeText = formatBytesCompact(info.expectedBytes);
+    const ch = String(updateStatus?.channel || info.channel || "").trim().toLowerCase();
+    channelLabel =
+      ch === "stable"
+        ? copy.appUpdateChannelStable || "Stable"
+        : ch === "preview"
+          ? copy.appUpdateChannelPreview || "Preview"
+          : "";
+    subText = copy.hostUpdatePromptSub || "A newer version is ready on this host. Reconnects automatically after update.";
+    const picked = pickLocalizedHostReleaseNotes(updateStatus, locale);
+    summary = picked.summary;
+    notes = picked.notes;
+    technicalDetails = picked.technicalDetails;
+    primaryAction = "start-host-update";
+  }
+
   const notesBodyHtml =
     notes.length > 0 || technicalDetails.length > 0
       ? renderReleaseNotesHtml(notes, {
@@ -247,8 +505,16 @@ export function renderHostUpdatePromptModalMarkup({
           ${notesBodyHtml}
         </div>`
       : "";
+  const pillIcon = isAppTarget ? icons.smartphone || icons.laptop || "" : icons.laptop || "";
+  const resolvedDeviceName =
+    String(deviceName || "").trim() || (isAppTarget ? copy.appUpdateTargetLabel || "This App" : "");
   return `
-    <div class="modal-backdrop is-host-update-backdrop" data-host-update-prompt="true" data-action="dismiss-host-update-prompt-backdrop">
+    <div
+      class="modal-backdrop is-host-update-backdrop"
+      data-host-update-prompt="true"
+      data-update-target-kind="${escHtml(isAppTarget ? "android-app" : "host")}"
+      data-action="dismiss-host-update-prompt-backdrop"
+    >
       <div class="modal-card host-update-prompt-card" role="dialog" aria-modal="true" aria-labelledby="host-update-prompt-title">
         <div class="modal-head">
           <div class="modal-head-left">
@@ -263,24 +529,44 @@ export function renderHostUpdatePromptModalMarkup({
           >${icons.close || ""}</button>
         </div>
         <div class="modal-body host-update-prompt-body">
-          ${deviceName ? `<div class="host-update-device-pill">${icons.laptop || ""}<span class="host-update-device-name">${escHtml(deviceName)}</span></div>` : ""}
+          ${
+            resolvedDeviceName
+              ? `<div class="host-update-device-pill">${pillIcon}<span class="host-update-device-name">${escHtml(resolvedDeviceName)}</span>${channelLabel ? `<span class="host-update-channel-tag">${escHtml(channelLabel)}</span>` : ""}</div>`
+              : ""
+          }
           <div class="host-update-ver-row" data-host-update-versions="true">
-            <span class="host-update-ver-chip is-old">v${escHtml(fromVer)}</span>
-            <span class="host-update-ver-arrow" aria-hidden="true">→</span>
+            ${fromVer ? `<span class="host-update-ver-chip is-old">v${escHtml(fromVer)}</span><span class="host-update-ver-arrow" aria-hidden="true">→</span>` : ""}
             <span class="host-update-ver-chip is-new">v${escHtml(toVer)}</span>
             ${sizeText ? `<span class="host-update-size-chip">${escHtml(sizeText)}</span>` : ""}
           </div>
-          <p class="host-update-prompt-sub">${escHtml(copy.hostUpdatePromptSub || "A newer version is ready on this host. Reconnects automatically after update.")}</p>
+          <p class="host-update-prompt-sub">${escHtml(subText)}</p>
           ${notesHtml}
         </div>
         <div class="modal-foot host-update-prompt-foot">
-          <button type="button" class="btn host-update-later-btn" data-action="dismiss-host-update-prompt">
-            ${escHtml(copy.hostUpdateLaterBtn || "Later")}
+          <button
+            type="button"
+            class="btn host-update-skip-btn"
+            data-action="skip-update-version"
+            data-target-kind="${escHtml(isAppTarget ? "android-app" : "host")}"
+            data-device-id="${escHtml(deviceId)}"
+            data-version="${escHtml(toVer)}"
+          >
+            ${escHtml(copy.hostUpdateSkipBtn || "Skip Version")}
           </button>
-          <button type="button" class="btn btn-gold host-update-now-btn" data-action="start-host-update">
-            ${icons.download || ""}
-            <span>${escHtml(copy.hostUpdateNowBtn || "Update Now")}</span>
-          </button>
+          <div class="host-update-prompt-foot-right">
+            <button type="button" class="btn host-update-later-btn" data-action="dismiss-host-update-prompt">
+              ${escHtml(copy.hostUpdateLaterBtn || "Later")}
+            </button>
+            <button
+              type="button"
+              class="btn btn-gold host-update-now-btn"
+              data-action="${escHtml(primaryAction)}"
+              ${!isAppTarget && deviceId ? `data-device-id="${escHtml(deviceId)}"` : ""}
+            >
+              ${icons.download || ""}
+              <span>${escHtml(copy.hostUpdateNowBtn || "Update Now")}</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>

@@ -8,6 +8,14 @@ import { externalBotAvatarUrl } from "./external-bot-create.js";
 import { resolveSharedContactStatusMeta } from "./shared-bot-contacts-ui.js";
 import { getTechnicalDetailsLabel, pickTechnicalDetails, renderReleaseNotesHtml } from "./release-notes.js";
 import {
+  cleanVersionString,
+  formatBytesCompact,
+  getHostUpdateVersions,
+  hasAndroidAppUpdateAvailable,
+  hasHostUpdateAvailable,
+  isHostUpdateInProgress,
+} from "./host-update-module.js";
+import {
   DEVICE_OS_ORDER,
   DEVICE_TYPE_ORDER,
   VALID_DEVICE_ICON_KINDS,
@@ -578,6 +586,12 @@ export function renderMobileConnectTabMarkup({
   nodeCfHostnameDraft = null,
   nodeCfTokenDraft = "",
   nodeCfTokenOpen = false,
+  serverVersion = "",
+  updateStatus = null,
+  hostUpdateChecking = false,
+  deviceUpdateCache = null,
+  appVersionName = "",
+  appUpdateState = null,
   copy = {},
   wbCopy = {},
   icons = {},
@@ -730,6 +744,7 @@ export function renderMobileConnectTabMarkup({
     const switchAction = detailDev.savedMobile ? "connect-switch-saved-device" : "select-peer-device";
     const switchTargetId = detailDev.savedMobile ? dRowId : dPeerId;
     const isMobileNodeDev = String(detailDev?.role || "").trim().toLowerCase() === "mobile-node";
+    const isRemoteAndroidDev = !detailIsLocalNode && (isMobileNodeDev || String(detailDev?.platform || "").trim().toLowerCase() === "android");
     const canManageTrust = isDevManagedPeer(detailDev) && !isMobileNodeDev && detailDev.contactType !== "contact" && detailDev.permission !== "readonly";
     const canRemovePeer = isDevManagedPeer(detailDev);
     const canRemoveSaved = isDevRemovableSaved(detailDev);
@@ -739,6 +754,211 @@ export function renderMobileConnectTabMarkup({
     const backIcon = icons.back || "";
     const chev = icons.chevronRight || "";
     const rootLabel = c.tabConnect || "Connect";
+    const detailVersionSectionHtml = (() => {
+      const targetDevId = dPeerId || dRowId;
+      const secHead = `
+        <div class="mobile-tab-sec-head">
+          <span class="connect-sec-kicker">${esc(c.connectVersionSectionTag || "Version & Updates")}</span>
+        </div>`;
+      if (detailIsLocalNode) {
+        const upd = appUpdateState && typeof appUpdateState === "object" ? appUpdateState : {};
+        const st = String(upd.status || "idle").trim().toLowerCase();
+        const curVer = cleanVersionString(upd.currentVersionName || appVersionName || "");
+        const latestVer = cleanVersionString(upd.latestVersionName || "");
+        const hasUpd = hasAndroidAppUpdateAvailable(upd);
+        const isBusy = st === "checking" || st === "downloading" || st === "verifying";
+        const sizeText = formatBytesCompact(upd.sizeBytes);
+        const pct = Math.max(0, Math.min(100, Number(upd.progress || 0)));
+        const ch = String(upd.channel || "preview").trim().toLowerCase() === "stable" ? "stable" : "preview";
+        const chLabel = ch === "stable" ? wbCopy.appUpdateChannelStable || "Stable" : wbCopy.appUpdateChannelPreview || "Preview";
+        let stateText = c.connectVersionUpToDate || "Up to date";
+        let stateTone = "muted";
+        if (hasUpd && latestVer) {
+          stateText = `${curVer ? `v${curVer} → ` : ""}v${latestVer}${sizeText ? ` (${sizeText})` : ""}`;
+          stateTone = "gold";
+        } else if (st === "downloading") {
+          stateText = `${wbCopy.appUpdateDownloading || "Downloading"} ${pct}%`;
+          stateTone = "gold";
+        } else if (st === "verifying") {
+          stateText = wbCopy.appUpdateVerifying || "Verifying SHA-256...";
+          stateTone = "gold";
+        } else if (st === "checking") {
+          stateText = wbCopy.appUpdateChecking || "Checking...";
+        } else if (st === "error") {
+          stateText = upd.errorCode === "sha256_mismatch"
+            ? wbCopy.appUpdateShaMismatch || "SHA-256 mismatch"
+            : wbCopy.appUpdateFailed || "Update failed";
+          stateTone = "err";
+        }
+        return `
+          <section class="mobile-tab-section" data-connect-device-version-section="true">
+            ${secHead}
+            <div class="connect-version-card">
+              <div class="connect-version-row">
+                <span class="connect-version-label">${esc(c.connectVersionCurrentLabel || "Current version")}</span>
+                <span class="connect-version-val">
+                  <span>${esc(curVer ? `v${curVer}` : "—")}</span>
+                  <span class="connect-version-chip">${esc(chLabel)}</span>
+                </span>
+              </div>
+              <div class="connect-version-status is-${stateTone}">
+                ${stateTone === "gold" ? `<span class="status-dot tone-gold" aria-hidden="true"></span>` : ""}
+                <span>${esc(stateText)}</span>
+              </div>
+              <div class="connect-version-actions">
+                <button type="button" class="btn connect-version-btn" data-action="check-app-update"${isBusy ? " disabled" : ""}>
+                  ${icons.refresh || ""}<span>${esc(st === "checking" ? wbCopy.appUpdateChecking || "Checking..." : c.connectVersionCheckBtn || "Check for Updates")}</span>
+                </button>
+                ${
+                  hasUpd
+                    ? `<button type="button" class="btn connect-version-btn" data-action="open-app-update-prompt">
+                        <span>${esc(c.connectVersionViewBtn || "View Update")}</span>
+                      </button>
+                      <button type="button" class="btn btn-gold connect-version-btn" data-action="start-app-update"${isBusy ? " disabled" : ""}>
+                        ${icons.download || ""}<span>${esc(c.connectVersionUpdateBtn || "Update Now")}</span>
+                      </button>`
+                    : ""
+                }
+              </div>
+            </div>
+            <div class="tg-settings-list" style="margin-top:8px;">
+              <button type="button" class="tg-settings-row" data-action="toggle-app-update-channel"${isBusy ? " disabled" : ""}>
+                <span class="tg-settings-row-icon">${icons.gitBranch || ""}</span>
+                <span class="tg-settings-row-label">${esc(wbCopy.appUpdateChannelLabel || "Update Channel")}</span>
+                <span class="tg-settings-row-val">${esc(chLabel)}</span>
+                <span class="tg-settings-row-chev">${chev}</span>
+              </button>
+            </div>
+          </section>
+        `;
+      }
+      if (isRemoteAndroidDev) {
+        const knownVer = cleanVersionString(detailDev.version || "");
+        return `
+          <section class="mobile-tab-section" data-connect-device-version-section="true">
+            ${secHead}
+            <div class="connect-version-card">
+              <div class="connect-version-row">
+                <span class="connect-version-label">${esc(c.connectVersionCurrentLabel || "Current version")}</span>
+                <span class="connect-version-val"><span>${esc(knownVer ? `v${knownVer}` : "—")}</span></span>
+              </div>
+              <div class="connect-version-status is-muted">${esc(c.connectVersionAndroidRemoteHint || "Check and install updates directly on that phone.")}</div>
+            </div>
+          </section>
+        `;
+      }
+      const cacheMap = deviceUpdateCache && typeof deviceUpdateCache === "object" ? deviceUpdateCache : {};
+      const cacheEntry = cacheMap[dPeerId] || cacheMap[dRowId] || null;
+      const isHostSelf = Boolean(detailDev.isSelf);
+      const statusObj = cacheEntry?.status || (isHostSelf ? updateStatus : null);
+      const infoObj = statusObj?.updateInfo || statusObj || {};
+      const { currentVersion: liveCurVer, latestVersion: liveLatestVer } = getHostUpdateVersions(
+        statusObj,
+        detailDev.version || (isHostSelf ? serverVersion : "")
+      );
+      const curVer = cleanVersionString(liveCurVer || detailDev.version || (isHostSelf ? serverVersion : ""));
+      const hasUpd = dOnline && hasHostUpdateAvailable(statusObj, curVer);
+      const inProg = dOnline && isHostUpdateInProgress(statusObj);
+      const policyDisabled = String(statusObj?.policy || infoObj?.policy || "").trim().toLowerCase() === "disabled";
+      const unsupported = Boolean(cacheEntry?.unsupported);
+      const isLoading = Boolean(dOnline && cacheEntry?.loading && !statusObj);
+      const isChecking = Boolean(cacheEntry?.checking || (isHostSelf && hostUpdateChecking));
+      const canApply = statusObj?.canApply !== false;
+      const upgradeCmd = String(statusObj?.upgradeCommand || infoObj?.upgradeCommand || "").trim();
+      const sizeText = formatBytesCompact(infoObj?.expectedBytes);
+      const chRaw = String(statusObj?.channel || infoObj?.channel || "").trim().toLowerCase();
+      const chLabel =
+        chRaw === "stable"
+          ? wbCopy.appUpdateChannelStable || "Stable"
+          : chRaw === "preview"
+            ? wbCopy.appUpdateChannelPreview || "Preview"
+            : "";
+
+      let stateText = "";
+      let stateTone = "muted";
+      if (!dOnline) {
+        stateText = c.connectVersionOfflineHint || "Device offline. Check for updates when online.";
+      } else if (unsupported) {
+        stateText = c.connectVersionUnavailableHint || "Remote update is unavailable on this version. Upgrade on the device.";
+      } else if (policyDisabled) {
+        stateText = c.connectVersionDisabledHint || "Updates are disabled on this device.";
+      } else if (inProg) {
+        stateText = wbCopy.hostUpdateStageDownloading || "Downloading update...";
+        stateTone = "gold";
+      } else if (hasUpd && liveLatestVer) {
+        stateText = `${curVer ? `v${curVer} → ` : ""}v${liveLatestVer}${sizeText ? ` (${sizeText})` : ""}`;
+        stateTone = "gold";
+      } else if (isLoading || isChecking) {
+        stateText = c.connectVersionChecking || "Checking status...";
+      } else if (cacheEntry?.error) {
+        stateText = String(cacheEntry.error);
+        stateTone = "err";
+      } else if (statusObj) {
+        stateText = c.connectVersionUpToDate || "Up to date";
+        stateTone = "ok";
+      } else {
+        stateText = c.connectVersionChecking || "Checking status...";
+      }
+
+      return `
+        <section class="mobile-tab-section" data-connect-device-version-section="true">
+          ${secHead}
+          <div class="connect-version-card">
+            <div class="connect-version-row">
+              <span class="connect-version-label">${esc(c.connectVersionCurrentLabel || "Current version")}</span>
+              <span class="connect-version-val">
+                <span>${esc(curVer ? `v${curVer}` : "—")}</span>
+                ${chLabel ? `<span class="connect-version-chip">${esc(chLabel)}</span>` : ""}
+              </span>
+            </div>
+            ${
+              stateText
+                ? `<div class="connect-version-status is-${stateTone}">
+                    ${stateTone === "gold" ? `<span class="status-dot tone-gold" aria-hidden="true"></span>` : ""}
+                    <span>${esc(stateText)}</span>
+                  </div>`
+                : ""
+            }
+            ${hasUpd && !canApply && upgradeCmd ? `<code class="connect-version-cmd">${esc(upgradeCmd)}</code>` : ""}
+            <div class="connect-version-actions">
+              <button
+                type="button"
+                class="btn connect-version-btn"
+                data-action="check-device-update"
+                data-device-id="${esc(targetDevId)}"
+                ${!dOnline || isChecking || policyDisabled || unsupported ? " disabled" : ""}
+              >
+                ${icons.refresh || ""}<span>${esc(isChecking ? wbCopy.hostUpdateCheckingBtn || "Checking..." : c.connectVersionCheckBtn || "Check for Updates")}</span>
+              </button>
+              ${
+                hasUpd
+                  ? `<button
+                      type="button"
+                      class="btn connect-version-btn"
+                      data-action="open-device-update-prompt"
+                      data-device-id="${esc(targetDevId)}"
+                    >
+                      <span>${esc(c.connectVersionViewBtn || "View Update")}</span>
+                    </button>`
+                  : ""
+              }
+              ${
+                hasUpd && canApply
+                  ? `<button
+                      type="button"
+                      class="btn btn-gold connect-version-btn"
+                      data-action="start-device-update"
+                      data-device-id="${esc(targetDevId)}"
+                    >
+                      ${icons.download || ""}<span>${esc(c.connectVersionUpdateBtn || "Update Now")}</span>
+                    </button>`
+                  : ""
+              }
+            </div>
+          </div>
+        </section>
+      `;
+    })();
     return `
       <div class="mobile-tab-panel connect-tab-panel tg-settings-panel" data-tab-panel="connect" data-connect-subview="device" data-device-id="${esc(dRowId || dPeerId)}">
         <div class="tg-settings-header">
@@ -880,6 +1100,8 @@ export function renderMobileConnectTabMarkup({
             }
           </div>
         </section>
+
+        ${detailVersionSectionHtml}
 
         ${
           isDevManagedPeer(detailDev) || canManageTrust || canRemovePeer || canRemoveSaved
@@ -1307,6 +1529,26 @@ export function renderMobileConnectTabMarkup({
               <span class="tg-settings-row-chev">${icons.chevronRight || ""}</span>
             </span>
           </button>
+          ${(() => {
+            const upd = appUpdateState && typeof appUpdateState === "object" ? appUpdateState : {};
+            const curAppVer = cleanVersionString(upd.currentVersionName || appVersionName || "");
+            const hasAppUpd = hasAndroidAppUpdateAvailable(upd);
+            const latestAppVer = cleanVersionString(upd.latestVersionName || "");
+            const verSummary =
+              hasAppUpd && latestAppVer
+                ? `${curAppVer ? `v${curAppVer} → ` : ""}v${latestAppVer}`
+                : curAppVer
+                  ? `v${curAppVer}`
+                  : c.connectVersionCheckBtn || "Check for Updates";
+            return `<button type="button" class="connect-node-link-row" data-action="connect-open-app-update" data-connect-app-version-row="true">
+              <span class="connect-node-link-label">${esc(c.connectVersionSectionTag || "Version & Updates")}</span>
+              <span class="connect-node-link-meta${hasAppUpd ? " is-gold" : ""}">
+                ${hasAppUpd ? `<span class="status-dot tone-gold" aria-hidden="true"></span>` : ""}
+                <span class="connect-node-ver-mono">${esc(verSummary)}</span>
+                <span class="tg-settings-row-chev">${icons.chevronRight || ""}</span>
+              </span>
+            </button>`;
+          })()}
         </div>
       </section>`
     : `<section class="connect-hero-card">
@@ -1400,14 +1642,36 @@ export function renderMobileConnectTabMarkup({
                 copy: c,
               });
               const isLocalSelfRow = isAndroid && isDevLocalNode(dev);
+              const rowVer = cleanVersionString(
+                isLocalSelfRow
+                  ? appUpdateState?.currentVersionName || appVersionName || dev?.version || ""
+                  : dev?.version || (dev?.isSelf ? serverVersion : "")
+              );
+              const cachedRowUpd =
+                deviceUpdateCache && typeof deviceUpdateCache === "object"
+                  ? deviceUpdateCache[dev?.deviceId] || deviceUpdateCache[rowId] || null
+                  : null;
+              const rowHasUpdate = isLocalSelfRow
+                ? hasAndroidAppUpdateAvailable(appUpdateState)
+                : Boolean(
+                    (dev?.isSelf && hasHostUpdateAvailable(updateStatus, serverVersion)) ||
+                      (cachedRowUpd?.status && hasHostUpdateAvailable(cachedRowUpd.status, rowVer))
+                  );
               const subText = isLocalSelfRow
-                ? note || (online ? effLat.label || c.latencyLocalLan || c.contactsOnlineTag || "Online" : c.contactsOfflineTag || pCopy.statusReconnecting || "Offline")
+                ? [
+                    note ||
+                      (online
+                        ? effLat.label || c.latencyLocalLan || c.contactsOnlineTag || "Online"
+                        : c.contactsOfflineTag || pCopy.statusReconnecting || "Offline"),
+                    ...(rowVer ? [`v${rowVer}`] : []),
+                  ].join(" · ")
                 : (() => {
                     const statusText = online
                       ? effLat.label || c.contactsOnlineTag || pCopy.statusOnline || "Online"
                       : c.contactsOfflineTag || pCopy.statusReconnecting || "Offline";
                     const typeText = !showTypeHeaders ? getDeviceOsLabel(dev) : "";
                     const subParts = note ? [note, ...(online && effLat.label ? [effLat.label] : [])] : [statusText];
+                    if (rowVer) subParts.push(`v${rowVer}`);
                     if (!note && typeText) subParts.push(typeText);
                     if (!note && host) subParts.push(host);
                     return subParts.join(" · ");
@@ -1424,6 +1688,7 @@ export function renderMobileConnectTabMarkup({
                     <span class="tg-settings-row-label">${esc(name)}</span>
                     <span class="tg-settings-row-sub">${esc(subText)}</span>
                   </span>
+                  ${rowHasUpdate ? `<span class="connect-device-upd-dot" aria-hidden="true"></span>` : ""}
                   ${
                     active
                       ? `<span class="connect-device-active-badge">${esc(c.connectActiveBadge || "Active")}</span>`
@@ -2995,7 +3260,7 @@ export function renderMobileMeTabMarkup({
               ? `<div id="me-app-update-slot" class="me-app-update-slot">${appUpdateSlotHtml || ""}</div>
                  ${
                    hasDesktopUpdate && desktopLatestVer
-                     ? `<button type="button" class="tg-settings-row is-highlight" data-action="start-host-update" data-host-update-settings-row="true">
+                     ? `<button type="button" class="tg-settings-row is-highlight" data-action="open-host-update-prompt" data-host-update-settings-row="true">
                           <span class="tg-settings-row-icon">${icons.download || ""}</span>
                           <span class="tg-settings-row-label">${esc(wbCopy.hostUpdateNowBtn || "Update Now")}</span>
                           <span class="tg-settings-row-val is-gold">${esc(cleanCurrentVer ? `v${cleanCurrentVer} → v${desktopLatestVer}` : `v${desktopLatestVer}`)}</span>
@@ -3003,7 +3268,7 @@ export function renderMobileMeTabMarkup({
                         </button>`
                      : ""
                  }`
-              : `<button type="button" class="tg-settings-row${hasDesktopUpdate ? " is-highlight" : ""}" data-action="${hasDesktopUpdate ? "start-host-update" : "check-host-update"}" data-host-update-settings-row="true"${hostUpdateChecking ? " disabled" : ""}>
+              : `<button type="button" class="tg-settings-row${hasDesktopUpdate ? " is-highlight" : ""}" data-action="${hasDesktopUpdate ? "open-host-update-prompt" : "check-host-update"}" data-host-update-settings-row="true"${hostUpdateChecking ? " disabled" : ""}>
                   <span class="tg-settings-row-icon">${icons.download || ""}</span>
                   <span class="tg-settings-row-label">${esc(c.meVersionRow || c.meUpdateTag || "Updates")}</span>
                   <span class="tg-settings-row-val${hasDesktopUpdate ? " is-gold" : ""}">${esc(updateValueText)}</span>

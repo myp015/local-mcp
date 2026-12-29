@@ -2304,6 +2304,10 @@ class MainActivity : ComponentActivity(), MobileBridge.HostActions {
         appUpdater.dismissCurrentUpdate()
     }
 
+    override fun skipAppUpdate() {
+        appUpdater.skipCurrentUpdate()
+    }
+
     override fun onActiveDeviceChanged() {
         runOnUiThread {
             syncKeepAliveServiceState()

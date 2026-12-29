@@ -1956,7 +1956,15 @@
         var showCls = false;
         var showProg = false;
         if (st === "available") {
-          appUpdateBarText.textContent = T.updAvailable + (sizeText ? " (" + sizeText + ")" : "");
+          var latestVer = String(appUpdateState.latestVersionName || "").replace(/^v/i, "");
+          var curClean = String(curVer || "").replace(/^v/i, "");
+          var verSpan = latestVer
+            ? (curClean && curClean !== latestVer ? "v" + curClean + " → v" + latestVer : "v" + latestVer)
+            : "";
+          appUpdateBarText.textContent =
+            T.updAvailable +
+            (verSpan ? " " + verSpan : "") +
+            (sizeText ? " (" + sizeText + ")" : "");
           showAct = true;
           showCls = true;
         } else if (st === "downloading") {

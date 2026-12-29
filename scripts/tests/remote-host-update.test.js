@@ -18,13 +18,21 @@ import { createRuntimeConfig } from "../../src/core/config.js";
 import { createUiRouter } from "../../src/ui/api.js";
 import { UI_LOCALES } from "../../src/ui/copy.js";
 import {
+  UPDATE_SNOOZE_MS,
+  clearUpdateSuppression,
   compareSemverSimple,
+  formatUpdateBannerSummary,
+  getUpdateSuppression,
   hasHostUpdateAvailable,
   isHostUpdateInProgress,
   isUpdateCheckStale,
+  normalizeUpdateTargetKey,
   renderHostUpdateBannerMarkup,
   renderHostUpdateLoadingOverlayMarkup,
   renderHostUpdatePromptModalMarkup,
+  selectActiveTopUpdateBanner,
+  setUpdateSkip,
+  setUpdateSnooze,
 } from "../../src/ui/public/host-update-module.js";
 
 const require = createRequire(import.meta.url);
@@ -179,16 +187,105 @@ test("host-update-module version comparison, suppression when up-to-date, and ov
   assert.match(promptHtml, /v0\.3\.1/);
   assert.match(promptHtml, /data-action="start-host-update"/);
   assert.match(promptHtml, /data-action="dismiss-host-update-prompt"/);
+  assert.match(promptHtml, /data-action="skip-update-version"/);
+
+  // Unified modal also renders Android App update cleanly
+  const appPromptHtml = renderHostUpdatePromptModalMarkup({
+    open: true,
+    targetKind: "android-app",
+    deviceId: "android-app",
+    appUpdateState: {
+      status: "available",
+      channel: "preview",
+      currentVersionName: "0.3.1",
+      currentVersionCode: 30101,
+      latestVersionName: "0.3.2",
+      latestVersionCode: 30102,
+      sizeBytes: 37_077_647,
+      summaryI18n: { zh: "安卓端性能与设备详情优化" },
+      notesI18n: { zh: ["新增设备详情版本与更新区块"] },
+    },
+    locale: "zh",
+    copy: wbZh,
+  });
+  assert.match(appPromptHtml, /data-update-target-kind="android-app"/);
+  assert.match(appPromptHtml, /v0\.3\.1/);
+  assert.match(appPromptHtml, /v0\.3\.2/);
+  assert.match(appPromptHtml, /35\.4 MB/);
+  assert.match(appPromptHtml, /data-action="start-app-update"/);
+  assert.match(appPromptHtml, /data-action="skip-update-version"/);
+
+  // Banner summary always preserves target + version transition + size (never swallows version when size is present)
+  assert.equal(
+    formatUpdateBannerSummary({
+      targetLabel: "本机 App",
+      fromVersion: "0.3.1",
+      toVersion: "0.3.2",
+      sizeBytes: 37_077_647,
+    }),
+    "本机 App · v0.3.1 → v0.3.2 (35.4 MB)"
+  );
+
+  // Single-banner arbitration: in-progress > Android App > Active Host (never stacked)
+  const appAvail = {
+    status: "available",
+    currentVersionName: "0.3.1",
+    currentVersionCode: 30101,
+    latestVersionName: "0.3.2",
+    latestVersionCode: 30102,
+    dismissed: false,
+  };
+  assert.equal(
+    selectActiveTopUpdateBanner({
+      isAndroid: true,
+      appUpdateState: appAvail,
+      hostUpdateStatus: available,
+      hostCurrentVersion: "0.3.0",
+      hostDeviceKey: "host-1",
+      suppressionMap: {},
+    }),
+    "android-app"
+  );
+  // Once Android App update is snoozed, active Host banner surfaces cleanly as the single banner
+  let supMap = setUpdateSnooze({}, normalizeUpdateTargetKey("android-app"), "0.3.2", 1000, UPDATE_SNOOZE_MS);
+  assert.equal(
+    selectActiveTopUpdateBanner({
+      isAndroid: true,
+      appUpdateState: appAvail,
+      hostUpdateStatus: available,
+      hostCurrentVersion: "0.3.0",
+      hostDeviceKey: "host-1",
+      suppressionMap: supMap,
+      nowMs: 2000,
+    }),
+    "host"
+  );
+  // Snoozing expires after 24h; skipping stays suppressed until a newer version arrives
+  assert.equal(getUpdateSuppression(supMap, "app:android", "0.3.2", 1000 + UPDATE_SNOOZE_MS - 1).suppressed, true);
+  assert.equal(getUpdateSuppression(supMap, "app:android", "0.3.2", 1000 + UPDATE_SNOOZE_MS + 1).suppressed, false);
+  supMap = setUpdateSkip({}, normalizeUpdateTargetKey("host", "host-1"), "0.3.1");
+  assert.equal(getUpdateSuppression(supMap, "host:host-1", "0.3.1", 1000 + 30 * UPDATE_SNOOZE_MS).suppressed, true);
+  assert.equal(getUpdateSuppression(supMap, "host:host-1", "0.3.2", 1000).suppressed, false);
+  supMap = clearUpdateSuppression(supMap, "host:host-1");
+  assert.equal(getUpdateSuppression(supMap, "host:host-1", "0.3.1", 1000).suppressed, false);
 
   const bannerHtml = renderHostUpdateBannerMarkup({
     updateStatus: available,
     currentVersion: "0.3.0",
-    dismissedModal: true,
+    deviceName: "Workstation-A",
+    deviceId: "host-1",
     copy: wbZh,
   });
+  assert.match(bannerHtml, /Workstation-A/);
   assert.match(bannerHtml, /v0\.3\.0 → v0\.3\.1/);
+  assert.match(bannerHtml, /data-action="open-host-update-prompt"/);
+  assert.match(bannerHtml, /data-action="dismiss-host-update-banner"/);
   assert.equal(
-    renderHostUpdateBannerMarkup({ updateStatus: upToDate, currentVersion: "0.3.1", dismissedModal: true, copy: wbZh }),
+    renderHostUpdateBannerMarkup({ updateStatus: upToDate, currentVersion: "0.3.1", copy: wbZh }),
+    ""
+  );
+  assert.equal(
+    renderHostUpdateBannerMarkup({ updateStatus: available, currentVersion: "0.3.0", suppressed: true, copy: wbZh }),
     ""
   );
 
@@ -961,7 +1058,7 @@ with sync_playwright() as p:
     assert p1.locator("[data-host-update-overlay]").count() == 0, "Up-to-date host must not show overlay"
     ctx1.close()
 
-    # 2. Happy path: detect -> prompt (v0.3.0 -> v0.3.1) -> click -> downloading -> installing -> restarting/reconnecting -> completed -> auto back to workbench showing v0.3.1
+    # 2. Happy path: passive detect -> single dismissible banner (NO auto blocking modal!) -> click banner -> modal -> Later (24h snooze hides banner) -> Connect device detail shows version & manual check -> click Update -> overlay -> v0.3.1
     set_scenario("happy")
     ctx2, p2 = open_authenticated_remote(
         browser,
@@ -970,9 +1067,19 @@ with sync_playwright() as p:
     )
     attach_error_hook(p2)
 
-    p2.wait_for_selector("[data-host-update-prompt]", timeout=10000)
+    p2.wait_for_selector("[data-host-update-banner]", timeout=10000)
+    p2.wait_for_timeout(250)
+    assert p2.locator("[data-host-update-prompt]").count() == 0, "Passive detection must NOT auto-pop blocking update modal"
+    banner_txt = p2.locator("[data-host-update-banner]").inner_text()
+    assert "v0.3.0" in banner_txt and "v0.3.1" in banner_txt, f"Banner missing versions: {banner_txt}"
+    assert p2.locator('[data-host-update-banner] [data-action="dismiss-host-update-banner"]').is_visible()
+
+    # Click banner body to open unified update detail modal
+    p2.click('[data-host-update-banner] [data-action="open-host-update-prompt"]')
+    p2.wait_for_selector("[data-host-update-prompt]", timeout=5000)
     prompt_text = p2.locator("[data-host-update-prompt]").inner_text()
     assert "v0.3.0" in prompt_text and "v0.3.1" in prompt_text, f"Prompt missing version diff: {prompt_text}"
+    assert p2.locator('[data-host-update-prompt] [data-action="skip-update-version"]').is_visible()
     layout_prompt = p2.evaluate("""() => {
       const ov = document.documentElement.scrollWidth <= window.innerWidth;
       const card = document.querySelector('.host-update-prompt-card');
@@ -982,13 +1089,24 @@ with sync_playwright() as p:
     assert layout_prompt["ov"] and layout_prompt["inView"], f"Prompt layout failed: {layout_prompt}"
     snap(p2, "01-update-prompt-v030-to-v031")
 
-    # Click Later -> banner appears, clicking Update Now launches overlay directly
+    # Click Later -> 24h snooze closes modal AND hides top banner
     p2.click('[data-action="dismiss-host-update-prompt"]')
-    p2.wait_for_selector("[data-host-update-banner]", timeout=5000)
-    banner_txt = p2.locator("[data-host-update-banner]").inner_text()
-    assert "v0.3.0" in banner_txt and "v0.3.1" in banner_txt, f"Banner missing versions: {banner_txt}"
+    p2.wait_for_timeout(150)
+    assert p2.locator("[data-host-update-prompt]").count() == 0, "Later must close modal"
+    assert p2.locator("[data-host-update-banner]").count() == 0, "Later (24h snooze) must also hide banner"
 
-    p2.click('[data-host-update-banner] [data-action="start-host-update"]')
+    # Navigate to Connect -> Device Detail -> verify version info & manual update buttons exist
+    p2.click('#desktop-left-rail [data-mobile-tab="connect"]')
+    p2.wait_for_selector('[data-action="connect-open-device-detail"]', timeout=5000)
+    p2.locator('[data-action="connect-open-device-detail"]').first.click()
+    p2.wait_for_selector('[data-connect-device-version-section="true"]', timeout=5000)
+    dev_ver_txt = p2.locator('[data-connect-device-version-section="true"]').inner_text()
+    assert "v0.3.0" in dev_ver_txt and "v0.3.1" in dev_ver_txt, f"Device detail version section missing versions: {dev_ver_txt}"
+
+    # Manual Check for Updates from device detail resets snooze & opens unified detail modal
+    p2.click('[data-connect-device-version-section="true"] [data-action="check-device-update"]')
+    p2.wait_for_selector("[data-host-update-prompt]", timeout=5000)
+    p2.click('[data-host-update-prompt] [data-action="start-host-update"]')
     p2.wait_for_selector("[data-host-update-overlay]", timeout=5000)
 
     seen_phases = []
@@ -1043,7 +1161,9 @@ with sync_playwright() as p:
         "window.__LMCP_UPDATE_TIMINGS = { pollIntervalMs: 140, reconnectPollIntervalMs: 140, completeHoldMs: 350 };",
     )
     attach_error_hook(p3)
-    p3.wait_for_selector("[data-host-update-prompt]", timeout=10000)
+    p3.wait_for_selector("[data-host-update-banner]", timeout=10000)
+    p3.click('[data-host-update-banner] [data-action="open-host-update-prompt"]')
+    p3.wait_for_selector("[data-host-update-prompt]", timeout=5000)
     p3.click('[data-host-update-prompt] [data-action="start-host-update"]')
     p3.wait_for_selector('[data-host-update-overlay][data-host-update-phase="error"]', timeout=10000)
     err_reason = p3.locator("[data-host-update-error-reason]").inner_text()
@@ -1076,7 +1196,11 @@ with sync_playwright() as p:
         "window.__LMCP_UPDATE_TIMINGS = { pollIntervalMs: 100, reconnectPollIntervalMs: 100, reconnectTimeoutMs: 650 };",
     )
     attach_error_hook(p4)
-    p4.wait_for_selector("[data-host-update-prompt]", timeout=10000)
+    p4.wait_for_selector("[data-host-update-banner]", timeout=10000)
+    mob_ov_banner = p4.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+    assert mob_ov_banner, "Mobile banner caused horizontal overflow"
+    p4.click('[data-host-update-banner] [data-action="open-host-update-prompt"]')
+    p4.wait_for_selector("[data-host-update-prompt]", timeout=5000)
     mob_ov_prompt = p4.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
     assert mob_ov_prompt, "Mobile prompt caused horizontal overflow"
     p4.click('[data-host-update-prompt] [data-action="start-host-update"]')
@@ -1450,6 +1574,13 @@ test("startHostUpdateFlow attaches to live progress on inProgress/active respons
       }),
       getCurrentHostUpdateDeviceKey: () => "host-1",
       getCurrentHostUpdateDeviceName: () => "Host 1",
+      isActiveHostDeviceKey: () => true,
+      resolveDeviceUpdateStatusForTarget: () => ({
+        deviceId: "host-1",
+        deviceName: "Host 1",
+        updateStatus: state.updateStatus,
+        currentVersion: state.serverVersion,
+      }),
       compareSemverSimple,
       cleanVersionString: (v) => String(v || "").replace(/^v/i, "").trim(),
       isHostUpdateInProgress,

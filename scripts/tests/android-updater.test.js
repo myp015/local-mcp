@@ -906,11 +906,19 @@ with sync_playwright() as p:
     assert page.locator(".mobile-app-update-bar").is_visible()
     chat_bar_text = page.locator(".mobile-app-update-text").inner_text()
     assert "490 KB" in chat_bar_text, f"Unexpected chat bar text: {chat_bar_text}"
+    assert "v0.3.0-preview.100" in chat_bar_text and "v0.3.0-preview.102" in chat_bar_text, f"Banner missing versions: {chat_bar_text}"
+
+    # Clicking banner body opens unified update detail modal for Android App
+    page.click(".mobile-app-update-main")
+    page.wait_for_selector('[data-host-update-prompt="true"][data-update-target-kind="android-app"]', timeout=5000)
+    assert page.locator('[data-host-update-prompt="true"] [data-action="skip-update-version"]').is_visible()
+    page.click('[data-host-update-prompt="true"] [data-action="start-app-update"]')
+    page.wait_for_timeout(80)
+    assert page.locator('[data-host-update-prompt="true"]').count() == 0
 
     overflow_chat = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
     assert overflow_chat <= 1, f"/remote/chat horizontal overflow: {overflow_chat}px"
 
-    page.click(".mobile-app-update-cta")
     page.click(".mobile-app-update-close")
     assert not page.locator(".mobile-app-update-bar").is_visible()
 

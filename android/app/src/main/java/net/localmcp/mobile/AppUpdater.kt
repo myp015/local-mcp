@@ -65,6 +65,8 @@ class AppUpdater(
     private var progress: Int = 0
     private var viaProxy: Boolean = false
     private var dismissedVersionCode: Long = 0L
+    private var snoozedVersionCode: Long = 0L
+    private var snoozeUntilMs: Long = 0L
     private var lastManualCheck: Boolean = false
     private var errorCode: String = ""
     private var errorMessage: String = ""
@@ -91,6 +93,8 @@ class AppUpdater(
         )
         channel = normalizeChannel(prefs.getString(KEY_CHANNEL, buildChannel) ?: buildChannel)
         dismissedVersionCode = prefs.getLong(KEY_DISMISSED_CODE, 0L)
+        snoozedVersionCode = prefs.getLong(KEY_SNOOZED_CODE, 0L)
+        snoozeUntilMs = prefs.getLong(KEY_SNOOZE_UNTIL_MS, 0L)
 
         executor.execute {
             cleanupUpdatesDir()
@@ -110,8 +114,12 @@ class AppUpdater(
                     .putString(KEY_CHANNEL, normalized)
                     .putLong(KEY_LAST_CHECK_MS, 0L)
                     .putLong(KEY_DISMISSED_CODE, 0L)
+                    .putLong(KEY_SNOOZED_CODE, 0L)
+                    .putLong(KEY_SNOOZE_UNTIL_MS, 0L)
                     .apply()
                 dismissedVersionCode = 0L
+                snoozedVersionCode = 0L
+                snoozeUntilMs = 0L
                 latestManifest = null
                 verifiedApkPath = ""
                 verifiedApkSha256 = ""
@@ -139,8 +147,30 @@ class AppUpdater(
         synchronized(stateLock) {
             val latestCode = latestManifest?.versionCode ?: 0L
             if (latestCode > 0L) {
+                val until = System.currentTimeMillis() + SNOOZE_DURATION_MS
+                snoozedVersionCode = latestCode
+                snoozeUntilMs = until
+                prefs.edit()
+                    .putLong(KEY_SNOOZED_CODE, latestCode)
+                    .putLong(KEY_SNOOZE_UNTIL_MS, until)
+                    .apply()
+            }
+        }
+        emitState()
+    }
+
+    fun skipCurrentUpdate() {
+        synchronized(stateLock) {
+            val latestCode = latestManifest?.versionCode ?: 0L
+            if (latestCode > 0L) {
                 dismissedVersionCode = latestCode
-                prefs.edit().putLong(KEY_DISMISSED_CODE, latestCode).apply()
+                snoozedVersionCode = 0L
+                snoozeUntilMs = 0L
+                prefs.edit()
+                    .putLong(KEY_DISMISSED_CODE, latestCode)
+                    .putLong(KEY_SNOOZED_CODE, 0L)
+                    .putLong(KEY_SNOOZE_UNTIL_MS, 0L)
+                    .apply()
             }
         }
         emitState()
@@ -179,7 +209,13 @@ class AppUpdater(
             errorMessage = ""
             if (manual) {
                 dismissedVersionCode = 0L
-                prefs.edit().putLong(KEY_DISMISSED_CODE, 0L).apply()
+                snoozedVersionCode = 0L
+                snoozeUntilMs = 0L
+                prefs.edit()
+                    .putLong(KEY_DISMISSED_CODE, 0L)
+                    .putLong(KEY_SNOOZED_CODE, 0L)
+                    .putLong(KEY_SNOOZE_UNTIL_MS, 0L)
+                    .apply()
             }
             channel
         }
@@ -926,7 +962,10 @@ class AppUpdater(
 
     private fun buildStateJsonLocked(): String {
         val m = latestManifest
-        val dismissed = m != null && dismissedVersionCode > 0L && dismissedVersionCode == m.versionCode
+        val nowMs = System.currentTimeMillis()
+        val skipped = m != null && dismissedVersionCode > 0L && dismissedVersionCode == m.versionCode
+        val snoozed = m != null && snoozedVersionCode > 0L && snoozedVersionCode == m.versionCode && nowMs < snoozeUntilMs
+        val dismissed = skipped || snoozed
         return JSONObject().apply {
             put("status", status)
             put("channel", channel)
@@ -941,6 +980,9 @@ class AppUpdater(
             put("progress", progress)
             put("viaProxy", viaProxy)
             put("dismissed", dismissed)
+            put("skipped", skipped)
+            put("snoozed", snoozed)
+            put("snoozeUntilMs", if (snoozed) snoozeUntilMs else 0L)
             put("manual", lastManualCheck)
             put("errorCode", errorCode)
             put("errorMessage", errorMessage)
@@ -985,8 +1027,11 @@ class AppUpdater(
         private const val KEY_CHANNEL = "channel"
         private const val KEY_LAST_CHECK_MS = "last_check_ms"
         private const val KEY_DISMISSED_CODE = "dismissed_version_code"
+        private const val KEY_SNOOZED_CODE = "snoozed_version_code"
+        private const val KEY_SNOOZE_UNTIL_MS = "snooze_until_ms"
 
         private const val UPDATES_SUBDIR = "updates"
+        private const val SNOOZE_DURATION_MS = 24L * 60L * 60L * 1000L
         private const val AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
         private const val AUTO_RETRY_BACKOFF_MS = 5L * 60L * 1000L
         private const val MAX_MANIFEST_BYTES = 128 * 1024

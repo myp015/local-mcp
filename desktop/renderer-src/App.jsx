@@ -72,6 +72,21 @@ const PeerManagerModal = lazy(() =>
 const DeviceDetailModal = lazy(() =>
   import("./DeviceDetailModal.jsx").then((m) => ({ default: m.DeviceDetailModal }))
 );
+const UpdatePromptModal = lazy(() =>
+  import("./UpdatePromptModal.jsx").then((m) => ({ default: m.UpdatePromptModal }))
+);
+import {
+  UPDATE_SNOOZE_MS,
+  cleanVersionString,
+  clearUpdateSuppression,
+  formatUpdateBannerSummary,
+  getUpdateSuppression,
+  normalizeUpdateTargetKey,
+  readUpdateSuppressionMap,
+  setUpdateSkip,
+  setUpdateSnooze,
+  writeUpdateSuppressionMap,
+} from "../../src/ui/public/host-update-module.js";
 import {
   dispatchProtocolJoinRequest,
   installProtocolPasteInterceptor,
@@ -2466,6 +2481,9 @@ export default function App() {
   const [sessionCopyAcked, setSessionCopyAcked] = useState(false);
   const [peerModalOpen, setPeerModalOpen] = useState(false);
   const [detailDeviceId, setDetailDeviceId] = useState("");
+  const [updateModalTarget, setUpdateModalTarget] = useState(null);
+  const [updateModalBusy, setUpdateModalBusy] = useState(false);
+  const [updateSuppressionRev, setUpdateSuppressionRev] = useState(0);
   const [releaseNotesExpanded, setReleaseNotesExpanded] = useState(false);
   const [peerTelemetryOpen, setPeerTelemetryOpen] = useState(false);
   const [peerTelemetryTargetId, setPeerTelemetryTargetId] = useState("");
@@ -5731,6 +5749,87 @@ export default function App() {
           <span ref={crosshairXRef} className="hg-crosshair-x" aria-hidden="true" />
           <span ref={crosshairYRef} className="hg-crosshair-y" aria-hidden="true" />
 
+          {(() => {
+            void updateSuppressionRev;
+            const policy = state.settings?.updatePolicy || "auto_hot_notify_restart";
+            if (isWorkbenchView || view === "about" || policy === "disabled") return null;
+            const upd = state.updateInfo;
+            if (!upd?.hasUpdate || !upd?.latestVersion) return null;
+            if (upd.downloading || upd.retrying || upd.verifying) return null;
+            const supMap = readUpdateSuppressionMap(typeof localStorage !== "undefined" ? localStorage : null);
+            const targetKey = normalizeUpdateTargetKey("desktop-self");
+            if (getUpdateSuppression(supMap, targetKey, upd.latestVersion).suppressed) return null;
+            const bannerText = formatUpdateBannerSummary({
+              targetLabel: dCopy.peers?.updateBannerTargetSelf || "This Desktop",
+              fromVersion: upd.currentVersion || "",
+              toVersion: upd.latestVersion || "",
+              sizeBytes: upd.expectedBytes || 0,
+              fallbackTitle: UI_COPY.workbench?.hostUpdatePromptTitle || "Update Available",
+            });
+            return (
+              <div
+                data-desktop-update-banner="true"
+                role="status"
+                aria-live="polite"
+                className="relative z-20 flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--hg-accent)]/60 bg-card/95 px-3.5 text-[13px] text-foreground"
+              >
+                <button
+                  type="button"
+                  data-desktop-update-banner-open="true"
+                  onClick={() =>
+                    setUpdateModalTarget({
+                      kind: "self",
+                      deviceId: "self",
+                      deviceName: dCopy.peers?.updateBannerTargetSelf || "This Desktop",
+                      updateInfo: state.updateInfo,
+                      currentVersion: state.updateInfo?.currentVersion || "",
+                      channel: state.settings?.updateChannel || state.updateChannel || "stable",
+                    })
+                  }
+                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[2px] px-1 py-0.5 text-left transition-colors hover:bg-[var(--hg-accent)]/10"
+                >
+                  <Download
+                    size={ICON_SIZE.sm}
+                    strokeWidth={ICON_STROKE}
+                    className="shrink-0 text-[var(--hg-accent-text)]"
+                  />
+                  <span className="truncate font-mono text-[13px] tabular-nums">{bannerText}</span>
+                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    data-desktop-update-banner-cta="true"
+                    onClick={() => void runUpdateInstallFlow({ forceFull: false })}
+                    className="hg-accent-btn h-7 rounded-[2px] border border-foreground/15 px-2.5 text-[13px] font-semibold"
+                  >
+                    {dCopy.about?.updateNowBtn || "Update Now"}
+                  </Button>
+                  <button
+                    type="button"
+                    data-desktop-update-banner-close="true"
+                    aria-label={dCopy.peers?.updateLaterBtn || "Later"}
+                    onClick={() => {
+                      const next = setUpdateSnooze(
+                        readUpdateSuppressionMap(typeof localStorage !== "undefined" ? localStorage : null),
+                        normalizeUpdateTargetKey("desktop-self"),
+                        upd.latestVersion,
+                        Date.now(),
+                        UPDATE_SNOOZE_MS
+                      );
+                      writeUpdateSuppressionMap(typeof localStorage !== "undefined" ? localStorage : null, next);
+                      setUpdateSuppressionRev((n) => n + 1);
+                      pushToast(dCopy.peers?.updateSnoozedToast || "Reminder snoozed for 24 hours.");
+                    }}
+                    className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  >
+                    <X size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} />
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
           <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
             {(isWorkbenchView || workbenchIframeSrc) && (
               <section
@@ -6953,8 +7052,12 @@ export default function App() {
                                     ? peerCopy.linkDirect || "Direct"
                                     : peerCopy.linkRelay || "Relay";
                                   const subParts = [];
+                                  const devVer = cleanVersionString(
+                                    isSelf ? state.updateInfo?.currentVersion || dev.version || "" : dev.version || ""
+                                  );
                                   if (isSelf) {
                                     subParts.push(peerCopy.statusOnline || "Online");
+                                    if (devVer) subParts.push(`v${devVer}`);
                                   } else {
                                     subParts.push(
                                       isOnline
@@ -6966,6 +7069,7 @@ export default function App() {
                                     if (isOnline) {
                                       subParts.push(linkTag);
                                     }
+                                    if (devVer) subParts.push(`v${devVer}`);
                                     if (dev.permission === "readonly") {
                                       subParts.push(peerCopy.permReadonly || "Read-only");
                                     }
@@ -9533,11 +9637,24 @@ export default function App() {
                               (state.settings?.updatePolicy || "auto_hot_notify_restart") === "disabled"
                             }
                             onClick={async () => {
+                              const nextSup = clearUpdateSuppression(
+                                readUpdateSuppressionMap(typeof localStorage !== "undefined" ? localStorage : null),
+                                normalizeUpdateTargetKey("desktop-self")
+                              );
+                              writeUpdateSuppressionMap(typeof localStorage !== "undefined" ? localStorage : null, nextSup);
+                              setUpdateSuppressionRev((n) => n + 1);
                               const info = await api.invoke("checkUpdates");
                               if (info?.error) {
                                 pushToast(info.error, true);
                               } else if (info?.hasUpdate) {
-                                pushToast(dCopy.about.foundUpdateToast.replace("{ver}", info.latestVersion));
+                                setUpdateModalTarget({
+                                  kind: "self",
+                                  deviceId: "self",
+                                  deviceName: dCopy.peers?.updateBannerTargetSelf || "This Desktop",
+                                  updateInfo: info,
+                                  currentVersion: info.currentVersion || state.updateInfo?.currentVersion || "",
+                                  channel: state.settings?.updateChannel || state.updateChannel || "stable",
+                                });
                               } else {
                                 pushToast(dCopy.about.upToDateToast);
                               }
@@ -10705,7 +10822,20 @@ export default function App() {
                   <button
                     type="button"
                     data-footer-update-badge={badge.kind}
-                    onClick={() => setView("about")}
+                    onClick={() => {
+                      if (badge.kind === "ready" && state.updateInfo?.hasUpdate) {
+                        setUpdateModalTarget({
+                          kind: "self",
+                          deviceId: "self",
+                          deviceName: dCopy.peers?.updateBannerTargetSelf || "This Desktop",
+                          updateInfo: state.updateInfo,
+                          currentVersion: state.updateInfo?.currentVersion || "",
+                          channel: state.settings?.updateChannel || state.updateChannel || "stable",
+                        });
+                      } else {
+                        setView("about");
+                      }
+                    }}
                     title={dCopy.nav.about}
                     className="inline-flex h-5 cursor-pointer items-center gap-1.5 rounded-[2px] border border-[var(--hg-accent)]/45 bg-[var(--hg-accent)]/12 px-2 font-sans text-[13px] leading-none font-medium text-[var(--hg-accent-text)] transition-colors hover:bg-[var(--hg-accent)]/20"
                   >
@@ -11126,14 +11256,98 @@ export default function App() {
               }}
               selfConnected={state.phase === "connected"}
               selfPermissions={state.permissions || null}
+              selfUpdateInfo={state.updateInfo || null}
+              selfUpdatePolicy={state.settings?.updatePolicy || "auto_hot_notify_restart"}
+              selfUpdateChannel={state.settings?.updateChannel || state.updateChannel || "stable"}
               permDefs={permDefs}
               isReadOnlyTier={isReadOnlyTier}
               isFullControlTier={isFullControlTier}
               canOpenSelfWorkbench={hasAvailableRemoteEndpoint}
               dCopy={dCopy}
+              wbCopy={UI_COPY.workbench || {}}
               roomsCopy={UI_COPY.workbench?.rooms || null}
               pushToast={pushToast}
               onClose={() => setDetailDeviceId("")}
+              onCheckSelfUpdate={async () => {
+                const nextSup = clearUpdateSuppression(
+                  readUpdateSuppressionMap(typeof localStorage !== "undefined" ? localStorage : null),
+                  normalizeUpdateTargetKey("desktop-self")
+                );
+                writeUpdateSuppressionMap(typeof localStorage !== "undefined" ? localStorage : null, nextSup);
+                setUpdateSuppressionRev((n) => n + 1);
+                const info = await api.invoke("checkUpdates");
+                if (info?.error) {
+                  pushToast(info.error, true);
+                } else if (info?.hasUpdate) {
+                  setUpdateModalTarget({
+                    kind: "self",
+                    deviceId: "self",
+                    deviceName: dCopy.peers?.updateBannerTargetSelf || "This Desktop",
+                    updateInfo: info,
+                    currentVersion: info.currentVersion || state.updateInfo?.currentVersion || "",
+                    channel: state.settings?.updateChannel || state.updateChannel || "stable",
+                  });
+                } else {
+                  pushToast(dCopy.about.upToDateToast);
+                }
+              }}
+              onOpenSelfUpdateModal={() => {
+                if (!state.updateInfo?.hasUpdate) return;
+                setUpdateModalTarget({
+                  kind: "self",
+                  deviceId: "self",
+                  deviceName: dCopy.peers?.updateBannerTargetSelf || "This Desktop",
+                  updateInfo: state.updateInfo,
+                  currentVersion: state.updateInfo?.currentVersion || "",
+                  channel: state.settings?.updateChannel || state.updateChannel || "stable",
+                });
+              }}
+              onStartSelfUpdate={async () => {
+                await runUpdateInstallFlow({ forceFull: false });
+              }}
+              onFetchPeerUpdateStatus={async (deviceId) => {
+                return await api?.invoke("workbenchApi", {
+                  method: "GET",
+                  pathname: `/api/peers/${encodeURIComponent(deviceId)}/ui/update-status`,
+                });
+              }}
+              onCheckPeerUpdate={async (deviceId) => {
+                const nextSup = clearUpdateSuppression(
+                  readUpdateSuppressionMap(typeof localStorage !== "undefined" ? localStorage : null),
+                  normalizeUpdateTargetKey("host", deviceId)
+                );
+                writeUpdateSuppressionMap(typeof localStorage !== "undefined" ? localStorage : null, nextSup);
+                return await api?.invoke("workbenchApi", {
+                  method: "POST",
+                  pathname: `/api/peers/${encodeURIComponent(deviceId)}/ui/update/check`,
+                  body: { silent: false, force: true },
+                });
+              }}
+              onOpenPeerUpdateModal={(deviceId, devName, statusObj) => {
+                setUpdateModalTarget({
+                  kind: "peer",
+                  deviceId,
+                  deviceName: devName,
+                  updateInfo: statusObj,
+                  currentVersion: statusObj?.currentVersion || "",
+                  channel: statusObj?.channel || statusObj?.updateInfo?.channel || "",
+                });
+              }}
+              onStartPeerUpdate={async (deviceId, devName) => {
+                const res = await api?.invoke("workbenchApi", {
+                  method: "POST",
+                  pathname: `/api/peers/${encodeURIComponent(deviceId)}/ui/update/apply`,
+                  body: { force: true },
+                });
+                if (res && res.ok !== false && !res.blocked && res.started !== false) {
+                  pushToast(
+                    (dCopy.peers?.updatePeerStartedToast || "Update started on {name}").replace("{name}", devName || deviceId)
+                  );
+                } else {
+                  pushToast(res?.error || dCopy.peers?.infoUnavailableToast || "Failed", true);
+                }
+                return res;
+              }}
               onSaveSelfMeta={async ({ alias }) => {
                 const ok = await updateSetting({ deviceName: alias });
                 await refreshPeersState();
@@ -11241,6 +11455,84 @@ export default function App() {
           </Suspense>
         );
       })()}
+
+      {updateModalTarget && (
+        <Suspense fallback={null}>
+          <UpdatePromptModal
+            open={true}
+            target={updateModalTarget}
+            langPref={langPref}
+            dCopy={dCopy}
+            wbCopy={UI_COPY.workbench || {}}
+            busy={updateModalBusy}
+            onClose={() => setUpdateModalTarget(null)}
+            onLater={(target, ver) => {
+              const targetKey =
+                target.kind === "self"
+                  ? normalizeUpdateTargetKey("desktop-self")
+                  : normalizeUpdateTargetKey("host", target.deviceId);
+              const next = setUpdateSnooze(
+                readUpdateSuppressionMap(typeof localStorage !== "undefined" ? localStorage : null),
+                targetKey,
+                ver,
+                Date.now(),
+                UPDATE_SNOOZE_MS
+              );
+              writeUpdateSuppressionMap(typeof localStorage !== "undefined" ? localStorage : null, next);
+              setUpdateSuppressionRev((n) => n + 1);
+              setUpdateModalTarget(null);
+              pushToast(dCopy.peers?.updateSnoozedToast || "Reminder snoozed for 24 hours.");
+            }}
+            onSkip={(target, ver) => {
+              const targetKey =
+                target.kind === "self"
+                  ? normalizeUpdateTargetKey("desktop-self")
+                  : normalizeUpdateTargetKey("host", target.deviceId);
+              const next = setUpdateSkip(
+                readUpdateSuppressionMap(typeof localStorage !== "undefined" ? localStorage : null),
+                targetKey,
+                ver
+              );
+              writeUpdateSuppressionMap(typeof localStorage !== "undefined" ? localStorage : null, next);
+              setUpdateSuppressionRev((n) => n + 1);
+              setUpdateModalTarget(null);
+              if (ver) {
+                pushToast((dCopy.peers?.updateSkippedToast || "Skipped v{ver}.").replace("{ver}", ver));
+              }
+            }}
+            onUpdateNow={async (target) => {
+              if (target.kind === "self") {
+                setUpdateModalTarget(null);
+                await runUpdateInstallFlow({ forceFull: false });
+                return;
+              }
+              setUpdateModalBusy(true);
+              try {
+                const res = await api?.invoke("workbenchApi", {
+                  method: "POST",
+                  pathname: `/api/peers/${encodeURIComponent(target.deviceId)}/ui/update/apply`,
+                  body: { force: true },
+                });
+                if (res && res.ok !== false && !res.blocked && res.started !== false) {
+                  setUpdateModalTarget(null);
+                  pushToast(
+                    (dCopy.peers?.updatePeerStartedToast || "Update started on {name}").replace(
+                      "{name}",
+                      target.deviceName || target.deviceId
+                    )
+                  );
+                } else {
+                  pushToast(res?.error || dCopy.peers?.infoUnavailableToast || "Failed", true);
+                }
+              } catch (err) {
+                pushToast(err?.message || String(err), true);
+              } finally {
+                setUpdateModalBusy(false);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {protocolJoinState?.parsed && (
         <div

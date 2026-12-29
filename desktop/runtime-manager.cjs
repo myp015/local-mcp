@@ -12411,29 +12411,46 @@ class RuntimeManager extends EventEmitter {
     const cleanMethod = ["GET", "POST", "PUT"].includes(String(method || "GET").toUpperCase())
       ? String(method || "GET").toUpperCase()
       : "GET";
-    const peerConnInfoMatch = /^\/api\/peers\/([^/?#\\]+)\/ui\/connection-info$/.exec(cleanPath);
-    let isAllowedPeerConnInfo = false;
-    if (peerConnInfoMatch && cleanMethod === "GET") {
-      try {
-        const decodedPeerId = decodeURIComponent(peerConnInfoMatch[1]);
-        isAllowedPeerConnInfo = Boolean(
-          decodedPeerId &&
-            decodedPeerId !== "." &&
-            decodedPeerId !== ".." &&
-            !/[\/\\?#\x00-\x1f\x7f]/.test(decodedPeerId)
-        );
-      } catch {
-        isAllowedPeerConnInfo = false;
+    const peerUiProxyMatch =
+      /^\/api\/peers\/([^/?#\\]+)\/ui\/(connection-info|update-status|update\/check|update\/apply)$/.exec(cleanPath);
+    let isAllowedPeerUiProxy = false;
+    let peerProxyEndpoint = "";
+    if (peerUiProxyMatch) {
+      peerProxyEndpoint = peerUiProxyMatch[2];
+      const methodOk =
+        (peerProxyEndpoint === "connection-info" && cleanMethod === "GET") ||
+        (peerProxyEndpoint === "update-status" && cleanMethod === "GET") ||
+        (peerProxyEndpoint === "update/check" && cleanMethod === "POST") ||
+        (peerProxyEndpoint === "update/apply" && cleanMethod === "POST");
+      if (methodOk) {
+        try {
+          const decodedPeerId = decodeURIComponent(peerUiProxyMatch[1]);
+          isAllowedPeerUiProxy = Boolean(
+            decodedPeerId &&
+              decodedPeerId !== "." &&
+              decodedPeerId !== ".." &&
+              !/[\/\\?#\x00-\x1f\x7f]/.test(decodedPeerId)
+          );
+        } catch {
+          isAllowedPeerUiProxy = false;
+        }
       }
     }
-    if (!allowedPaths.has(cleanPath) && !isAllowedPeerConnInfo) {
+    if (!allowedPaths.has(cleanPath) && !isAllowedPeerUiProxy) {
       return { ok: false, error: "Unsupported workbench API path" };
     }
     const wb = await this.ensureDesktopWorkbench();
     if (!wb?.ready || !wb.port || !wb.uiToken) {
       return { ok: false, error: "Desktop workbench backend is unavailable" };
     }
-    const timeoutMs = isAllowedPeerConnInfo ? 15000 : 5000;
+    const timeoutMs =
+      peerProxyEndpoint === "update/apply"
+        ? 30000
+        : peerProxyEndpoint === "update/check"
+          ? 25000
+          : isAllowedPeerUiProxy
+            ? 15000
+            : 5000;
     try {
       const res = await fetch(`http://127.0.0.1:${wb.port}${cleanPath}`, {
         method: cleanMethod,

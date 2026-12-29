@@ -3,10 +3,12 @@ import {
   Activity,
   ChevronRight,
   Copy,
+  Download,
   ExternalLink,
   KeyRound,
   Link2,
   QrCode,
+  RefreshCw,
   Shield,
   SlidersHorizontal,
   Trash2,
@@ -25,6 +27,13 @@ import {
 } from "./PeerTelemetryPopover.jsx";
 import { DeviceTypeIcon } from "./components/DeviceTypeIcon.jsx";
 import { formatCleanDeviceName, getDeviceOsLabel } from "../../src/ui/public/device-types.js";
+import {
+  cleanVersionString,
+  formatBytesCompact,
+  getHostUpdateVersions,
+  hasHostUpdateAvailable,
+  isHostUpdateInProgress,
+} from "../../src/ui/public/host-update-module.js";
 
 export function DeviceDetailModal({
   open,
@@ -33,11 +42,15 @@ export function DeviceDetailModal({
   selfConnectionInfo = null,
   selfConnected = false,
   selfPermissions = null,
+  selfUpdateInfo = null,
+  selfUpdatePolicy = "auto_hot_notify_restart",
+  selfUpdateChannel = "stable",
   permDefs = [],
   isReadOnlyTier = false,
   isFullControlTier = false,
   canOpenSelfWorkbench = false,
   dCopy = {},
+  wbCopy = {},
   roomsCopy = null,
   pushToast,
   onClose,
@@ -54,6 +67,13 @@ export function DeviceDetailModal({
   onFetchPeerConnectionInfo,
   onOpenPeerWorkbench,
   onOpenPeerManager,
+  onCheckSelfUpdate,
+  onOpenSelfUpdateModal,
+  onStartSelfUpdate,
+  onFetchPeerUpdateStatus,
+  onCheckPeerUpdate,
+  onOpenPeerUpdateModal,
+  onStartPeerUpdate,
 }) {
   const copy = dCopy?.peers || {};
   const permsCopy = dCopy?.perms || {};
@@ -72,6 +92,20 @@ export function DeviceDetailModal({
   const [probing, setProbing] = useState(false);
   const [busyAction, setBusyAction] = useState("");
   const [confirmOwnerAccess, setConfirmOwnerAccess] = useState(false);
+  const [peerUpdateState, setPeerUpdateState] = useState({
+    loading: false,
+    checking: false,
+    applying: false,
+    status: null,
+    error: "",
+    unsupported: false,
+  });
+
+  const isDeviceOnline = Boolean(isSelf || device?.online || device?.status === "online");
+  const isAndroidPeer =
+    !isSelf &&
+    (String(device?.role || "").trim().toLowerCase() === "mobile-node" ||
+      String(device?.platform || "").trim().toLowerCase() === "android");
 
   useEffect(() => {
     if (!open || !device) return;
@@ -84,6 +118,67 @@ export function DeviceDetailModal({
     setNoteDraft(String(device?.contactProfile?.note || device?.note || "").trim());
     setConfirmOwnerAccess(false);
   }, [open, devId, device?.alias, device?.displayName, device?.hostname, device?.contactProfile?.note, device?.note]);
+
+  useEffect(() => {
+    if (!open || !device || isSelf || !isDeviceOnline || isAndroidPeer || !onFetchPeerUpdateStatus) {
+      setPeerUpdateState({
+        loading: false,
+        checking: false,
+        applying: false,
+        status: null,
+        error: "",
+        unsupported: false,
+      });
+      return undefined;
+    }
+    let cancelled = false;
+    setPeerUpdateState({
+      loading: true,
+      checking: false,
+      applying: false,
+      status: null,
+      error: "",
+      unsupported: false,
+    });
+    void Promise.resolve(onFetchPeerUpdateStatus(devId))
+      .then((res) => {
+        if (cancelled) return;
+        if (res && res.ok !== false && (res.updateInfo || res.state || res.currentVersion)) {
+          setPeerUpdateState({
+            loading: false,
+            checking: false,
+            applying: false,
+            status: res,
+            error: "",
+            unsupported: false,
+          });
+          return;
+        }
+        const unsupported = Number(res?.status) === 404 || Number(res?.status) === 405;
+        setPeerUpdateState({
+          loading: false,
+          checking: false,
+          applying: false,
+          status: null,
+          error: unsupported ? "" : String(res?.error || ""),
+          unsupported,
+        });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPeerUpdateState({
+          loading: false,
+          checking: false,
+          applying: false,
+          status: null,
+          error: err?.message || String(err),
+          unsupported: false,
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, devId, isSelf, isDeviceOnline, isAndroidPeer, onFetchPeerUpdateStatus]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -572,6 +667,327 @@ export function DeviceDetailModal({
                 <Copy size={ICON_SIZE.sm} strokeWidth={ICON_STROKE} className="shrink-0 text-muted-foreground" />
               </button>
             </div>
+          </section>
+
+          {/* Section 2b: Version & Updates */}
+          <section className="space-y-2" data-device-detail-version-section="true">
+            <div className="font-mono text-[13px] font-semibold text-muted-foreground">
+              {copy.versionSectionTag || "Version & Updates"}
+            </div>
+            {(() => {
+              const formatChannelLabel = (rawCh) => {
+                const c = String(rawCh || "").trim().toLowerCase();
+                if (c === "stable") return wbCopy?.appUpdateChannelStable || dCopy?.about?.channelStable || "Stable";
+                if (c === "preview") return wbCopy?.appUpdateChannelPreview || dCopy?.about?.channelPreview || "Preview";
+                return "";
+              };
+              if (isSelf) {
+                const info = selfUpdateInfo || {};
+                const curVer = cleanVersionString(info.currentVersion || device.version || "");
+                const latestVer = cleanVersionString(info.latestVersion || "");
+                const disabled = String(selfUpdatePolicy || "").trim().toLowerCase() === "disabled";
+                const hasUpd = !disabled && Boolean(info.hasUpdate && latestVer);
+                const inProg = Boolean(info.downloading || info.retrying || info.verifying);
+                const checking = Boolean(info.checking);
+                const sizeText = formatBytesCompact(info.expectedBytes || 0);
+                const chLabel = formatChannelLabel(selfUpdateChannel);
+                let statusText = copy.versionUpToDate || "Up to date";
+                let statusCls = "text-emerald-500";
+                if (disabled) {
+                  statusText = copy.versionDisabledHint || "Update checks are disabled.";
+                  statusCls = "text-muted-foreground";
+                } else if (info.verifying) {
+                  statusText = dCopy?.about?.stateLabels?.verifying || "Verifying...";
+                  statusCls = "text-foreground font-mono";
+                } else if (info.downloading || info.retrying) {
+                  const pct = Math.max(0, Math.min(100, Number(info.downloadProgress || 0)));
+                  statusText = `${wbCopy?.appUpdateDownloading || "Downloading"} ${pct}%`;
+                  statusCls = "text-foreground font-mono";
+                } else if (hasUpd) {
+                  statusText = `${curVer ? `v${curVer} → ` : ""}v${latestVer}${sizeText ? ` (${sizeText})` : ""}`;
+                  statusCls = "text-foreground font-mono";
+                } else if (checking) {
+                  statusText = copy.versionChecking || "Checking...";
+                  statusCls = "text-muted-foreground";
+                }
+                return (
+                  <div className="space-y-2.5 rounded-[3px] border border-border bg-card/60 p-3.5 text-[13px]">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-muted-foreground">
+                        {copy.versionCurrentLabel || "Current version"}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 font-mono font-semibold text-foreground tabular-nums">
+                        <span>{curVer ? `v${curVer}` : "—"}</span>
+                        {chLabel && (
+                          <span className="rounded-[2px] border border-border bg-muted/40 px-1.5 py-0.5 text-[13px] font-normal text-muted-foreground">
+                            {chLabel}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <div className={cn("flex items-center gap-1.5 text-[13px] tabular-nums", statusCls)}>
+                      {(hasUpd || inProg) && (
+                        <span className="size-1.5 shrink-0 rounded-full bg-[var(--hg-accent)]" aria-hidden="true" />
+                      )}
+                      <span>{statusText}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-device-detail-check-update="true"
+                        disabled={disabled || checking || inProg}
+                        onClick={() => void onCheckSelfUpdate?.()}
+                        className="h-8 gap-1.5 rounded-[2px] px-3 text-[13px]"
+                      >
+                        <RefreshCw
+                          size={ICON_SIZE.xs}
+                          strokeWidth={ICON_STROKE}
+                          className={cn(ICON_CLS.xs, checking && "animate-spin")}
+                        />
+                        <span>{checking ? copy.versionChecking || "Checking..." : copy.versionCheckBtn || "Check for Updates"}</span>
+                      </Button>
+                      {hasUpd && !inProg && (
+                        <>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-device-detail-view-update="true"
+                            onClick={() => onOpenSelfUpdateModal?.()}
+                            className="h-8 rounded-[2px] px-3 text-[13px]"
+                          >
+                            {copy.versionViewBtn || "View Update"}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            data-device-detail-apply-update="true"
+                            onClick={() => void onStartSelfUpdate?.()}
+                            className="hg-accent-btn h-8 gap-1.5 rounded-[2px] border border-foreground/15 px-3 text-[13px] font-semibold"
+                          >
+                            <Download size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className={ICON_CLS.xs} />
+                            <span>{copy.versionUpdateBtn || "Update Now"}</span>
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+
+              if (isAndroidPeer) {
+                const knownVer = cleanVersionString(device.version || "");
+                return (
+                  <div className="space-y-2 rounded-[3px] border border-border bg-card/60 p-3.5 text-[13px]">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-muted-foreground">
+                        {copy.versionCurrentLabel || "Current version"}
+                      </span>
+                      <span className="font-mono font-semibold text-foreground tabular-nums">
+                        {knownVer ? `v${knownVer}` : "—"}
+                      </span>
+                    </div>
+                    <div className="text-[13px] text-muted-foreground">
+                      {copy.versionAndroidRemoteHint || "Check and install updates directly on that phone."}
+                    </div>
+                  </div>
+                );
+              }
+
+              const stObj = peerUpdateState.status;
+              const infoObj = stObj?.updateInfo || stObj || {};
+              const { currentVersion: liveCurVer, latestVersion: liveLatestVer } = getHostUpdateVersions(
+                stObj,
+                device.version || ""
+              );
+              const curVer = cleanVersionString(liveCurVer || device.version || "");
+              const hasUpd = isOnline && hasHostUpdateAvailable(stObj, curVer);
+              const inProg = isOnline && isHostUpdateInProgress(stObj);
+              const disabled = String(stObj?.policy || infoObj?.policy || "").trim().toLowerCase() === "disabled";
+              const canApply = stObj?.canApply !== false;
+              const upgradeCmd = String(stObj?.upgradeCommand || infoObj?.upgradeCommand || "").trim();
+              const sizeText = formatBytesCompact(infoObj?.expectedBytes || 0);
+              const chLabel = formatChannelLabel(stObj?.channel || infoObj?.channel || "");
+              const isBusy = peerUpdateState.checking || peerUpdateState.applying;
+
+              let statusText = "";
+              let statusCls = "text-muted-foreground";
+              if (!isOnline) {
+                statusText = copy.versionOfflineHint || "Device offline. Check for updates when online.";
+              } else if (peerUpdateState.unsupported) {
+                statusText = copy.versionUnavailableHint || "Remote update is unavailable on this version. Upgrade on the device.";
+              } else if (disabled) {
+                statusText = copy.versionDisabledHint || "Update checks are disabled.";
+              } else if (inProg || peerUpdateState.applying) {
+                statusText = wbCopy?.hostUpdateStageDownloading || "Downloading update...";
+                statusCls = "text-foreground font-mono";
+              } else if (hasUpd && liveLatestVer) {
+                statusText = `${curVer ? `v${curVer} → ` : ""}v${liveLatestVer}${sizeText ? ` (${sizeText})` : ""}`;
+                statusCls = "text-foreground font-mono";
+              } else if (peerUpdateState.loading || peerUpdateState.checking) {
+                statusText = copy.versionChecking || "Checking...";
+              } else if (peerUpdateState.error) {
+                statusText = peerUpdateState.error;
+                statusCls = "text-destructive";
+              } else if (stObj) {
+                statusText = copy.versionUpToDate || "Up to date";
+                statusCls = "text-emerald-500";
+              }
+
+              const handleCheckPeer = async () => {
+                if (!onCheckPeerUpdate || isBusy || !isOnline) return;
+                setPeerUpdateState((prev) => ({ ...prev, checking: true, error: "" }));
+                try {
+                  const res = await onCheckPeerUpdate(devId, initialName);
+                  if (res && res.ok !== false && (res.updateInfo || res.state || res.currentVersion)) {
+                    setPeerUpdateState({
+                      loading: false,
+                      checking: false,
+                      applying: false,
+                      status: res,
+                      error: "",
+                      unsupported: false,
+                    });
+                    if (hasHostUpdateAvailable(res, res.currentVersion || curVer)) {
+                      onOpenPeerUpdateModal?.(devId, initialName, res);
+                    } else {
+                      const v = cleanVersionString(res.currentVersion || curVer || "0.0.0");
+                      pushToast?.(
+                        (copy.updatePeerUpToDateToast || "{name} is up to date (v{ver})")
+                          .replace("{name}", initialName)
+                          .replace("{ver}", v)
+                      );
+                    }
+                  } else {
+                    const unsupported = Number(res?.status) === 404 || Number(res?.status) === 405;
+                    const errText = unsupported
+                      ? copy.versionUnavailableHint || "Remote update is unavailable on this version."
+                      : String(res?.error || copy.infoUnavailableToast || "Failed");
+                    setPeerUpdateState((prev) => ({
+                      ...prev,
+                      checking: false,
+                      unsupported,
+                      error: unsupported ? "" : errText,
+                    }));
+                    pushToast?.(errText, true);
+                  }
+                } catch (err) {
+                  const msg = err?.message || String(err);
+                  setPeerUpdateState((prev) => ({ ...prev, checking: false, error: msg }));
+                  pushToast?.(msg, true);
+                }
+              };
+
+              const handleApplyPeer = async () => {
+                if (!onStartPeerUpdate || isBusy || !isOnline) return;
+                setPeerUpdateState((prev) => ({ ...prev, applying: true, error: "" }));
+                try {
+                  const res = await onStartPeerUpdate(devId, initialName);
+                  if (res && res.ok !== false && !res.blocked && res.started !== false) {
+                    setPeerUpdateState((prev) => ({
+                      ...prev,
+                      applying: false,
+                      status: res.updateInfo || res.state ? res : prev.status,
+                    }));
+                  } else {
+                    setPeerUpdateState((prev) => ({
+                      ...prev,
+                      applying: false,
+                      error: String(res?.error || "Failed"),
+                    }));
+                  }
+                } catch (err) {
+                  setPeerUpdateState((prev) => ({
+                    ...prev,
+                    applying: false,
+                    error: err?.message || String(err),
+                  }));
+                }
+              };
+
+              return (
+                <div className="space-y-2.5 rounded-[3px] border border-border bg-card/60 p-3.5 text-[13px]">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-muted-foreground">
+                      {copy.versionCurrentLabel || "Current version"}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 font-mono font-semibold text-foreground tabular-nums">
+                      <span>{curVer ? `v${curVer}` : "—"}</span>
+                      {chLabel && (
+                        <span className="rounded-[2px] border border-border bg-muted/40 px-1.5 py-0.5 text-[13px] font-normal text-muted-foreground">
+                          {chLabel}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                  {statusText && (
+                    <div className={cn("flex items-center gap-1.5 text-[13px] tabular-nums", statusCls)}>
+                      {(hasUpd || inProg) && (
+                        <span className="size-1.5 shrink-0 rounded-full bg-[var(--hg-accent)]" aria-hidden="true" />
+                      )}
+                      <span>{statusText}</span>
+                    </div>
+                  )}
+                  {hasUpd && !canApply && upgradeCmd && (
+                    <code className="block overflow-x-auto rounded-[2px] border border-border bg-muted/40 px-2.5 py-1.5 font-mono text-[13px] text-foreground">
+                      {upgradeCmd}
+                    </code>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-device-detail-check-update="true"
+                      disabled={!isOnline || isBusy || disabled || peerUpdateState.unsupported}
+                      onClick={() => void handleCheckPeer()}
+                      className="h-8 gap-1.5 rounded-[2px] px-3 text-[13px]"
+                    >
+                      <RefreshCw
+                        size={ICON_SIZE.xs}
+                        strokeWidth={ICON_STROKE}
+                        className={cn(ICON_CLS.xs, peerUpdateState.checking && "animate-spin")}
+                      />
+                      <span>
+                        {peerUpdateState.checking
+                          ? copy.versionChecking || "Checking..."
+                          : copy.versionCheckBtn || "Check for Updates"}
+                      </span>
+                    </Button>
+                    {hasUpd && !inProg && (
+                      <>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          data-device-detail-view-update="true"
+                          disabled={isBusy}
+                          onClick={() => onOpenPeerUpdateModal?.(devId, initialName, stObj)}
+                          className="h-8 rounded-[2px] px-3 text-[13px]"
+                        >
+                          {copy.versionViewBtn || "View Update"}
+                        </Button>
+                        {canApply && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            data-device-detail-apply-update="true"
+                            disabled={isBusy}
+                            onClick={() => void handleApplyPeer()}
+                            className="hg-accent-btn h-8 gap-1.5 rounded-[2px] border border-foreground/15 px-3 text-[13px] font-semibold"
+                          >
+                            <Download size={ICON_SIZE.xs} strokeWidth={ICON_STROKE} className={ICON_CLS.xs} />
+                            <span>{copy.versionUpdateBtn || "Update Now"}</span>
+                          </Button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
           </section>
 
           {/* Section 3: Manage & Permissions */}

@@ -91,7 +91,20 @@ test("2b. Desktop 02 // Devices row avoids clipping and DeviceDetailModal expose
   assert.match(detailModal, /data-device-detail-peer-summary="true"/);
   assert.match(detailModal, /data-device-detail-open-remote-workbench="true"/);
   assert.match(detailModal, /data-device-detail-open-peer-manager="true"/);
+  assert.match(detailModal, /data-device-detail-version-section="true"/);
+  assert.match(detailModal, /data-device-detail-check-update="true"/);
   assert.doesNotMatch(detailModal, /\bwindow\.(?:confirm|alert|prompt)\b/);
+
+  // Desktop restrained top update banner & unified UpdatePromptModal
+  assert.match(desktopApp, /data-desktop-update-banner="true"/);
+  assert.match(desktopApp, /data-desktop-update-banner-close="true"/);
+  assert.match(desktopApp, /import\("\.\/UpdatePromptModal\.jsx"\)/);
+  const updateModal = readRepo("desktop/renderer-src/UpdatePromptModal.jsx");
+  assert.match(updateModal, /data-desktop-update-modal="true"/);
+  assert.match(updateModal, /data-desktop-update-skip="true"/);
+  assert.match(updateModal, /data-desktop-update-later="true"/);
+  assert.match(updateModal, /data-desktop-update-now="true"/);
+  assert.doesNotMatch(updateModal, /\bwindow\.(?:confirm|alert|prompt)\b/);
 });
 
 test("3. resolveEffectiveDeviceLatency distinguishes client-direct vs via-master combined latency", async () => {
@@ -216,10 +229,22 @@ test("5. Desktop workbenchApiRequest allows GET /api/peers/:id/ui/connection-inf
     assert.equal(calls.length, 1);
     assert.equal(calls[0].auth, "Bearer owner_tok_test");
 
+    // Peer update proxy endpoints (GET update-status, POST update/check, POST update/apply) are allowed
+    const updStatusRes = await invoke({ method: "GET", pathname: "/api/peers/mac_air_1/ui/update-status" });
+    assert.equal(updStatusRes.ok, true);
+    const updCheckRes = await invoke({ method: "POST", pathname: "/api/peers/mac_air_1/ui/update/check", body: { force: true } });
+    assert.equal(updCheckRes.ok, true);
+    const updApplyRes = await invoke({ method: "POST", pathname: "/api/peers/mac_air_1/ui/update/apply", body: { force: true } });
+    assert.equal(updApplyRes.ok, true);
+    assert.equal(calls.length, 4);
+
     // Unsafe methods and traversal/query paths must be rejected before hitting backend
     for (const bad of [
       { method: "POST", pathname: "/api/peers/and_v2359a/ui/connection-info" },
       { method: "PUT", pathname: "/api/peers/and_v2359a/ui/connection-info" },
+      { method: "POST", pathname: "/api/peers/mac_air_1/ui/update-status" },
+      { method: "GET", pathname: "/api/peers/mac_air_1/ui/update/check" },
+      { method: "GET", pathname: "/api/peers/mac_air_1/ui/update/apply" },
       { method: "GET", pathname: "/api/peers/../ui/connection-info" },
       { method: "GET", pathname: "/api/peers/%2e%2e/ui/connection-info" },
       { method: "GET", pathname: "/api/peers/a%2Fb/ui/connection-info" },
@@ -230,7 +255,7 @@ test("5. Desktop workbenchApiRequest allows GET /api/peers/:id/ui/connection-inf
       assert.equal(rejected.ok, false, `expected rejection for ${JSON.stringify(bad)}`);
       assert.equal(rejected.error, "Unsupported workbench API path");
     }
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, 4);
   } finally {
     await new Promise((resolve) => stubServer.close(resolve));
   }

@@ -163,6 +163,7 @@ test("Contacts tab and room picker separate own devices from external contacts",
     const extCreateUrl = pathToFileURL(path.resolve("src/ui/public/external-bot-create.js")).href;
     const botAvatarUrl = pathToFileURL(path.resolve("src/ui/public/bot-avatar.js")).href;
     const releaseNotesUrl = pathToFileURL(path.resolve("src/ui/public/release-notes.js")).href;
+    const hostUpdateUrl = pathToFileURL(path.resolve("src/ui/public/host-update-module.js")).href;
     const deviceTypesUrl = pathToFileURL(path.resolve("src/ui/public/device-types.js")).href;
     const sharedBotUiUrl = pathToFileURL(path.resolve("src/ui/public/shared-bot-contacts-ui.js")).href;
     const rawTabs = fs.readFileSync(path.resolve("src/ui/public/mobile-tabs-module.js"), "utf8");
@@ -172,6 +173,7 @@ test("Contacts tab and room picker separate own devices from external contacts",
       .replace('"./external-bot-create.js"', JSON.stringify(extCreateUrl))
       .replace('"./bot-avatar.js"', JSON.stringify(botAvatarUrl))
       .replace('"./release-notes.js"', JSON.stringify(releaseNotesUrl))
+      .replace('"./host-update-module.js"', JSON.stringify(hostUpdateUrl))
       .replace('"./device-types.js"', JSON.stringify(deviceTypesUrl))
       .replace('"./shared-bot-contacts-ui.js"', JSON.stringify(sharedBotUiUrl));
     const tmpTabsMod = path.join(tmpDir, "mobile-tabs.mjs");

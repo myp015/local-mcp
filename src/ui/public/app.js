@@ -567,15 +567,26 @@ import {
   toDeviceUiUrl,
 } from "/assets/multi-device-aggregator.js";
 import {
+  UPDATE_SNOOZE_MS,
   cleanVersionString,
+  clearUpdateSuppression,
   compareSemverSimple,
+  formatUpdateBannerSummary,
   getHostUpdateVersions,
+  getUpdateSuppression,
+  hasAndroidAppUpdateAvailable,
   hasHostUpdateAvailable,
   isHostUpdateInProgress,
   isUpdateCheckStale,
+  normalizeUpdateTargetKey,
+  readUpdateSuppressionMap,
   renderHostUpdateBannerMarkup,
   renderHostUpdateLoadingOverlayMarkup,
   renderHostUpdatePromptModalMarkup,
+  selectActiveTopUpdateBanner,
+  setUpdateSkip,
+  setUpdateSnooze,
+  writeUpdateSuppressionMap,
 } from "/assets/host-update-module.js";
 import { getTechnicalDetailsLabel, pickTechnicalDetails, renderReleaseNotesHtml } from "/assets/release-notes.js";
 
@@ -1944,8 +1955,10 @@ const state = {
   lightboxImage: null,
   updateStatus: null,
   hostUpdatePromptOpen: false,
+  hostUpdatePromptTarget: null,
   hostUpdateChecking: false,
   hostUpdateFlow: null,
+  deviceUpdateCache: {},
   modelsLoading: false,
   uiUpdatePending: false,
   uiUpdateAutoReloading: false,
@@ -9294,17 +9307,18 @@ function hasNativeAppUpdateAvailable(upd = nativeAppUpdateState) {
 }
 
 function shouldShowMobileAppUpdateBanner(upd = nativeAppUpdateState) {
-  if (!isEmbeddedAndroidShell() || !upd || typeof upd !== "object") return false;
-  const st = String(upd.status || "idle");
-  if (st === "available") return !upd.dismissed;
-  if (st === "downloading" || st === "verifying" || st === "permission_required" || st === "installing") {
-    return true;
-  }
-  if (st === "error") {
-    const code = String(upd.errorCode || "");
-    return code === "sha256_mismatch" || code === "download_failed";
-  }
-  return false;
+  return (
+    selectActiveTopUpdateBanner({
+      isAndroid: isEmbeddedAndroidShell(),
+      isDesktopEmbed: IS_DESKTOP_EMBED_SHELL,
+      appUpdateState: upd,
+      hostUpdateStatus: state.updateStatus,
+      hostCurrentVersion: state.serverVersion,
+      hostDeviceKey: getCurrentHostUpdateDeviceKey(),
+      hostUpdateFlow: state.hostUpdateFlow,
+      suppressionMap: readUnifiedUpdateSuppressionMap(),
+    }) === "android-app"
+  );
 }
 
 function renderMobileAppUpdateBannerMarkup() {
@@ -9320,18 +9334,25 @@ function renderMobileAppUpdateBannerMarkup() {
   let showAction = false;
   let showClose = false;
   let showProgress = false;
+  let clickableDetails = false;
 
   if (st === "available") {
-    const verSuffix = sizeText ? ` (${sizeText})` : upd.latestVersionName ? ` (v${upd.latestVersionName})` : "";
-    label = `${wb.appUpdateAvailable || "Update available"}${verSuffix}`;
+    label = formatUpdateBannerSummary({
+      targetLabel: wb.appUpdateTargetLabel || "This App",
+      fromVersion: upd.currentVersionName || "",
+      toVersion: upd.latestVersionName || "",
+      sizeBytes: upd.sizeBytes,
+      fallbackTitle: wb.appUpdateAvailable || "Update available",
+    });
     showAction = true;
     showClose = true;
+    clickableDetails = true;
   } else if (st === "downloading") {
     const detail = sizeText && dlText ? ` (${dlText}/${sizeText})` : "";
-    label = `${wb.appUpdateDownloading || "Downloading"} ${pct}%${detail}`;
+    label = `${wb.appUpdateTargetLabel || "This App"} · ${wb.appUpdateDownloading || "Downloading"} ${pct}%${detail}`;
     showProgress = true;
   } else if (st === "verifying") {
-    label = wb.appUpdateVerifying || "Verifying SHA-256...";
+    label = `${wb.appUpdateTargetLabel || "This App"} · ${wb.appUpdateVerifying || "Verifying SHA-256..."}`;
     showProgress = true;
   } else if (st === "permission_required") {
     label = wb.appUpdatePermRequired || "Allow unknown app installs, then return to continue";
@@ -9352,10 +9373,17 @@ function renderMobileAppUpdateBannerMarkup() {
 
   return `
     <div class="mobile-app-update-bar${isError ? " is-error" : ""}" role="status" aria-live="polite">
-      <div class="mobile-app-update-main">
-        ${ICONS.download}
-        <span class="mobile-app-update-text">${esc(label)}</span>
-      </div>
+      ${
+        clickableDetails
+          ? `<button type="button" class="mobile-app-update-main is-clickable" data-action="open-app-update-prompt">
+              ${ICONS.download}
+              <span class="mobile-app-update-text">${esc(label)}</span>
+            </button>`
+          : `<div class="mobile-app-update-main">
+              ${ICONS.download}
+              <span class="mobile-app-update-text">${esc(label)}</span>
+            </div>`
+      }
       <div class="mobile-app-update-ops">
         ${
           showAction
@@ -9539,6 +9567,19 @@ function patchMobileAppUpdateSlot() {
       }
     }
   }
+  const hostBannerSlot = document.getElementById("host-update-banner-slot");
+  if (hostBannerSlot) {
+    hostBannerSlot.innerHTML = renderCurrentHostUpdateBannerMarkup();
+  }
+  const promptSlot = document.getElementById("host-update-prompt-slot");
+  if (promptSlot) {
+    promptSlot.innerHTML = renderCurrentHostUpdatePromptMarkup();
+  }
+  const activeTag = String(document.activeElement?.tagName || "").toUpperCase();
+  const isTypingField = activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT";
+  if (state.mobileTab === "connect" && !isTypingField) {
+    patchSessionListOnly({ force: true });
+  }
   patchMobileBottomNavOnly();
 }
 
@@ -9601,68 +9642,118 @@ function buildHostUpdateFetchOptions(targetDeviceId = "") {
   return { bypassDeviceRewrite: true };
 }
 
-function getHostUpdateDismissToken(deviceKey, latestVersion) {
-  const cleanVer = cleanVersionString(latestVersion);
-  if (!cleanVer) return "";
-  return `${String(deviceKey || "self").trim() || "self"}::${cleanVer}`;
-}
-
-function readHostUpdateDismissedSet() {
+function getUpdateSuppressionStorage() {
   try {
-    const raw = getSafeSessionStorage()?.getItem(HOST_UPDATE_DISMISSED_STORAGE_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    return new Set(Array.isArray(parsed) ? parsed.map(String) : []);
-  } catch {
-    return new Set();
-  }
-}
-
-function writeHostUpdateDismissedSet(set) {
-  try {
-    getSafeSessionStorage()?.setItem(HOST_UPDATE_DISMISSED_STORAGE_KEY, JSON.stringify([...set].slice(-32)));
+    if (typeof localStorage !== "undefined" && localStorage) return localStorage;
   } catch {}
+  return getSafeSessionStorage();
 }
 
-function isHostUpdatePromptDismissed(deviceKey = getCurrentHostUpdateDeviceKey(), updateStatus = state.updateStatus) {
-  const { latestVersion } = getHostUpdateVersions(updateStatus, state.serverVersion);
-  const token = getHostUpdateDismissToken(deviceKey, latestVersion);
-  if (!token) return false;
-  return readHostUpdateDismissedSet().has(token);
+function readUnifiedUpdateSuppressionMap() {
+  return readUpdateSuppressionMap(getUpdateSuppressionStorage());
 }
 
-function markHostUpdatePromptDismissed(deviceKey = getCurrentHostUpdateDeviceKey(), updateStatus = state.updateStatus) {
-  const { latestVersion } = getHostUpdateVersions(updateStatus, state.serverVersion);
-  const token = getHostUpdateDismissToken(deviceKey, latestVersion);
-  if (!token) return;
-  const set = readHostUpdateDismissedSet();
-  set.add(token);
-  writeHostUpdateDismissedSet(set);
+function writeUnifiedUpdateSuppressionMap(map) {
+  writeUpdateSuppressionMap(getUpdateSuppressionStorage(), map);
 }
 
-function clearHostUpdatePromptDismissed(deviceKey = getCurrentHostUpdateDeviceKey(), latestVersion = "") {
-  const token = getHostUpdateDismissToken(deviceKey, latestVersion);
-  const set = readHostUpdateDismissedSet();
-  if (token) {
-    set.delete(token);
-  } else {
-    const prefix = `${String(deviceKey || "self").trim() || "self"}::`;
-    for (const item of [...set]) {
-      if (item.startsWith(prefix)) set.delete(item);
-    }
+function isTargetUpdateSuppressed(kind, deviceId, version) {
+  const targetKey = normalizeUpdateTargetKey(kind, deviceId);
+  return getUpdateSuppression(readUnifiedUpdateSuppressionMap(), targetKey, version).suppressed;
+}
+
+function snoozeTargetUpdate(kind, deviceId, version) {
+  const targetKey = normalizeUpdateTargetKey(kind, deviceId);
+  const next = setUpdateSnooze(readUnifiedUpdateSuppressionMap(), targetKey, version, Date.now(), UPDATE_SNOOZE_MS);
+  writeUnifiedUpdateSuppressionMap(next);
+}
+
+function skipTargetUpdate(kind, deviceId, version) {
+  const targetKey = normalizeUpdateTargetKey(kind, deviceId);
+  const next = setUpdateSkip(readUnifiedUpdateSuppressionMap(), targetKey, version);
+  writeUnifiedUpdateSuppressionMap(next);
+}
+
+function clearTargetUpdateSuppression(kind, deviceId) {
+  const targetKey = normalizeUpdateTargetKey(kind, deviceId);
+  const next = clearUpdateSuppression(readUnifiedUpdateSuppressionMap(), targetKey);
+  writeUnifiedUpdateSuppressionMap(next);
+}
+
+function isActiveHostDeviceKey(targetDeviceId = "") {
+  const cleanTarget = String(targetDeviceId || "").trim();
+  if (!cleanTarget || cleanTarget === "self") return true;
+  const hostKey = getCurrentHostUpdateDeviceKey();
+  return cleanTarget === hostKey || (state.hostDeviceId && cleanTarget === state.hostDeviceId) || (state.deviceId && cleanTarget === state.deviceId);
+}
+
+function resolveDeviceUpdateStatusForTarget(targetDeviceId = "") {
+  const cleanTarget = String(targetDeviceId || "").trim();
+  if (!cleanTarget || isActiveHostDeviceKey(cleanTarget)) {
+    return {
+      deviceId: getCurrentHostUpdateDeviceKey(),
+      deviceName: getCurrentHostUpdateDeviceName(),
+      updateStatus: state.deviceUpdateCache?.[cleanTarget]?.status || state.updateStatus,
+      currentVersion: state.serverVersion,
+    };
   }
-  writeHostUpdateDismissedSet(set);
+  const cacheEntry = state.deviceUpdateCache?.[cleanTarget] || null;
+  const peer = (Array.isArray(state.peersDevices) ? state.peersDevices : []).find((d) => d && d.deviceId === cleanTarget) || null;
+  return {
+    deviceId: cleanTarget,
+    deviceName: getCurrentHostUpdateDeviceName(cleanTarget),
+    updateStatus: cacheEntry?.status || null,
+    currentVersion: cleanVersionString(cacheEntry?.status?.currentVersion || peer?.version || ""),
+  };
+}
+
+function openUnifiedUpdatePromptModal({ kind = "host", deviceId = "", deviceName = "", updateStatus = null, currentVersion = "" } = {}) {
+  if (kind === "android-app") {
+    if (!hasAndroidAppUpdateAvailable(nativeAppUpdateState)) return false;
+    state.hostUpdatePromptTarget = {
+      kind: "android-app",
+      deviceId: "android-app",
+      deviceName: String(deviceName || wbCopy().appUpdateTargetLabel || "This App"),
+    };
+    state.hostUpdatePromptOpen = true;
+    patchHostUpdateUi();
+    return true;
+  }
+  const resolved = resolveDeviceUpdateStatusForTarget(deviceId);
+  const effStatus = updateStatus || resolved.updateStatus;
+  const effCurVer = currentVersion || resolved.currentVersion;
+  if (!hasHostUpdateAvailable(effStatus, effCurVer)) return false;
+  state.hostUpdatePromptTarget = {
+    kind: "host",
+    deviceId: resolved.deviceId,
+    deviceName: String(deviceName || resolved.deviceName || ""),
+    updateStatus: effStatus,
+    currentVersion: effCurVer,
+  };
+  state.hostUpdatePromptOpen = true;
+  patchHostUpdateUi();
+  return true;
 }
 
 function renderCurrentHostUpdateBannerMarkup() {
-  if (IS_DESKTOP_EMBED_SHELL || state.hostUpdateFlow?.active || !hasHostUpdateAvailable(state.updateStatus, state.serverVersion)) {
-    return "";
-  }
+  const activeWinner = selectActiveTopUpdateBanner({
+    isAndroid: isEmbeddedAndroidShell(),
+    isDesktopEmbed: IS_DESKTOP_EMBED_SHELL,
+    appUpdateState: nativeAppUpdateState,
+    hostUpdateStatus: state.updateStatus,
+    hostCurrentVersion: state.serverVersion,
+    hostDeviceKey: getCurrentHostUpdateDeviceKey(),
+    hostUpdateFlow: state.hostUpdateFlow,
+    suppressionMap: readUnifiedUpdateSuppressionMap(),
+  });
+  if (activeWinner !== "host") return "";
   const deviceKey = getCurrentHostUpdateDeviceKey();
   return renderHostUpdateBannerMarkup({
     updateStatus: state.updateStatus,
     currentVersion: state.serverVersion,
     deviceName: getCurrentHostUpdateDeviceName(),
-    dismissedModal: isHostUpdatePromptDismissed(deviceKey, state.updateStatus),
+    deviceId: deviceKey,
+    suppressed: false,
     flow: state.hostUpdateFlow,
     isDesktopEmbed: IS_DESKTOP_EMBED_SHELL,
     copy: wbCopy(),
@@ -9672,12 +9763,37 @@ function renderCurrentHostUpdateBannerMarkup() {
 
 function renderCurrentHostUpdatePromptMarkup() {
   if (IS_DESKTOP_EMBED_SHELL || !state.hostUpdatePromptOpen || state.hostUpdateFlow?.active) return "";
-  if (!hasHostUpdateAvailable(state.updateStatus, state.serverVersion)) return "";
-  return renderHostUpdatePromptModalMarkup({
-    open: Boolean(state.hostUpdatePromptOpen),
+  const target = state.hostUpdatePromptTarget || {
+    kind: "host",
+    deviceId: getCurrentHostUpdateDeviceKey(),
+    deviceName: getCurrentHostUpdateDeviceName(),
     updateStatus: state.updateStatus,
     currentVersion: state.serverVersion,
-    deviceName: getCurrentHostUpdateDeviceName(),
+  };
+  if (target.kind === "android-app") {
+    return renderHostUpdatePromptModalMarkup({
+      open: Boolean(state.hostUpdatePromptOpen),
+      targetKind: "android-app",
+      deviceId: "android-app",
+      appUpdateState: nativeAppUpdateState,
+      currentVersion: nativeAppUpdateState?.currentVersionName || "",
+      deviceName: target.deviceName || wbCopy().appUpdateTargetLabel || "This App",
+      locale: resolveUiLocale(activeLangPref()),
+      copy: wbCopy(),
+      icons: ICONS,
+    });
+  }
+  const resolved = resolveDeviceUpdateStatusForTarget(target.deviceId);
+  const effStatus = target.updateStatus || resolved.updateStatus;
+  const effCurVer = target.currentVersion || resolved.currentVersion;
+  if (!hasHostUpdateAvailable(effStatus, effCurVer)) return "";
+  return renderHostUpdatePromptModalMarkup({
+    open: Boolean(state.hostUpdatePromptOpen),
+    targetKind: "host",
+    deviceId: resolved.deviceId,
+    updateStatus: effStatus,
+    currentVersion: effCurVer,
+    deviceName: target.deviceName || resolved.deviceName,
     locale: resolveUiLocale(activeLangPref()),
     copy: wbCopy(),
     icons: ICONS,
@@ -9696,6 +9812,14 @@ function renderCurrentHostUpdateOverlayMarkup() {
 function patchHostUpdateUi({ refreshSettingsList = false } = {}) {
   if (typeof document === "undefined") return;
   let changed = false;
+  const appSlot = document.getElementById("mobile-app-update-slot");
+  if (appSlot) {
+    const nextAppBanner = renderMobileAppUpdateBannerMarkup();
+    if (appSlot.innerHTML !== nextAppBanner) {
+      appSlot.innerHTML = nextAppBanner;
+      changed = true;
+    }
+  }
   const bannerSlot = document.getElementById("host-update-banner-slot");
   if (bannerSlot) {
     const nextBanner = renderCurrentHostUpdateBannerMarkup();
@@ -9723,8 +9847,14 @@ function patchHostUpdateUi({ refreshSettingsList = false } = {}) {
   if (changed || refreshSettingsList) {
     patchMobileBottomNavOnly();
   }
-  if (refreshSettingsList && state.mobileTab === "me") {
-    patchSessionListOnly({ force: true });
+  if (refreshSettingsList) {
+    if (state.mobileTab === "me") {
+      patchSessionListOnly({ force: true });
+    } else if (state.mobileTab === "connect") {
+      if (!patchConnectDeviceVersionSectionOnly()) {
+        patchSessionListOnly({ force: true });
+      }
+    }
   }
 }
 
@@ -9764,10 +9894,65 @@ function closeHostUpdateOverlay() {
   patchHostUpdateUi({ refreshSettingsList: true });
 }
 
-function dismissHostUpdatePrompt() {
-  markHostUpdatePromptDismissed(getCurrentHostUpdateDeviceKey(), state.updateStatus);
+function dismissHostUpdatePrompt({ showToast = false } = {}) {
+  const target = state.hostUpdatePromptTarget;
+  if (target?.kind === "android-app") {
+    const ver = cleanVersionString(nativeAppUpdateState?.latestVersionName || "");
+    if (ver) snoozeTargetUpdate("android-app", "android-app", ver);
+    const bridge = getMobileBridge();
+    if (bridge && typeof bridge.dismissAppUpdate === "function") {
+      bridge.dismissAppUpdate();
+    } else if (nativeAppUpdateState) {
+      nativeAppUpdateState = { ...nativeAppUpdateState, dismissed: true, snoozed: true };
+    }
+  } else {
+    const resolved = resolveDeviceUpdateStatusForTarget(target?.deviceId || "");
+    const { latestVersion } = getHostUpdateVersions(target?.updateStatus || resolved.updateStatus, resolved.currentVersion);
+    if (latestVersion) snoozeTargetUpdate("host", resolved.deviceId, latestVersion);
+  }
   state.hostUpdatePromptOpen = false;
+  state.hostUpdatePromptTarget = null;
   patchHostUpdateUi();
+  if (showToast) {
+    pushToast(wbCopy().hostUpdateSnoozedToast || "Reminder snoozed for 24 hours.");
+  }
+}
+
+function dismissHostUpdateBanner(targetDeviceId = "") {
+  const resolved = resolveDeviceUpdateStatusForTarget(targetDeviceId);
+  const { latestVersion } = getHostUpdateVersions(resolved.updateStatus, resolved.currentVersion);
+  if (latestVersion) {
+    snoozeTargetUpdate("host", resolved.deviceId, latestVersion);
+  }
+  patchHostUpdateUi();
+  pushToast(wbCopy().hostUpdateSnoozedToast || "Reminder snoozed for 24 hours.");
+}
+
+function skipCurrentPromptUpdateVersion({ kind = "host", deviceId = "", version = "" } = {}) {
+  const cleanKind = String(kind || "host").trim().toLowerCase() === "android-app" ? "android-app" : "host";
+  let ver = cleanVersionString(version);
+  if (cleanKind === "android-app") {
+    if (!ver) ver = cleanVersionString(nativeAppUpdateState?.latestVersionName || "");
+    if (ver) skipTargetUpdate("android-app", "android-app", ver);
+    const bridge = getMobileBridge();
+    if (bridge && typeof bridge.skipAppUpdate === "function") {
+      bridge.skipAppUpdate();
+    } else if (bridge && typeof bridge.dismissAppUpdate === "function") {
+      bridge.dismissAppUpdate();
+    } else if (nativeAppUpdateState) {
+      nativeAppUpdateState = { ...nativeAppUpdateState, dismissed: true, skipped: true };
+    }
+  } else {
+    const resolved = resolveDeviceUpdateStatusForTarget(deviceId);
+    if (!ver) ver = getHostUpdateVersions(resolved.updateStatus, resolved.currentVersion).latestVersion;
+    if (ver) skipTargetUpdate("host", resolved.deviceId, ver);
+  }
+  state.hostUpdatePromptOpen = false;
+  state.hostUpdatePromptTarget = null;
+  patchHostUpdateUi();
+  if (ver) {
+    pushToast((wbCopy().hostUpdateSkippedToast || "Skipped v{ver}.").replace("{ver}", ver));
+  }
 }
 
 function attachInProgressHostUpdateFlow(updateStatus) {
@@ -9848,6 +10033,20 @@ function syncHostUpdateAfterBootstrap({ initial = false } = {}) {
     return;
   }
   const upd = state.updateStatus;
+  if (upd && typeof upd === "object") {
+    state.deviceUpdateCache = {
+      ...(state.deviceUpdateCache || {}),
+      [deviceKey]: {
+        ...(state.deviceUpdateCache?.[deviceKey] || {}),
+        loading: false,
+        checking: false,
+        unsupported: false,
+        error: "",
+        status: upd,
+        fetchedAt: Date.now(),
+      },
+    };
+  }
   if (isHostUpdateInProgress(upd)) {
     clearHostUpdateAutoCheckSchedule();
     attachInProgressHostUpdateFlow(upd);
@@ -9855,11 +10054,14 @@ function syncHostUpdateAfterBootstrap({ initial = false } = {}) {
   }
   if (hasHostUpdateAvailable(upd, state.serverVersion)) {
     clearHostUpdateAutoCheckSchedule();
-    state.hostUpdatePromptOpen = !isHostUpdatePromptDismissed(deviceKey, upd);
+    // Passive discovery never auto-pops a blocking modal; surface single dismissible top banner + badge dots.
     patchHostUpdateUi();
     return;
   }
-  state.hostUpdatePromptOpen = false;
+  if (state.hostUpdatePromptOpen && state.hostUpdatePromptTarget?.kind === "host" && isActiveHostDeviceKey(state.hostUpdatePromptTarget?.deviceId)) {
+    state.hostUpdatePromptOpen = false;
+    state.hostUpdatePromptTarget = null;
+  }
   patchHostUpdateUi();
 
   const policy = String(upd?.policy || upd?.updateInfo?.policy || "").trim().toLowerCase();
@@ -9873,11 +10075,133 @@ function syncHostUpdateAfterBootstrap({ initial = false } = {}) {
   }
 }
 
-async function checkHostUpdate({ silent = false, force = false, expectedDeviceKey = "" } = {}) {
-  if (state.hostUpdateChecking || state.hostUpdateFlow?.active) return null;
-  if (!silent) clearHostUpdateAutoCheckSchedule();
-  const deviceAtStart = expectedDeviceKey || getCurrentHostUpdateDeviceKey();
-  state.hostUpdateChecking = !silent;
+function patchConnectDeviceVersionSectionOnly() {
+  if (typeof document === "undefined") return false;
+  if (state.mobileTab !== "connect" || !state.connectDetailDeviceId) return false;
+  const curSection = document.querySelector('[data-tab-panel="connect"][data-connect-subview="device"] [data-connect-device-version-section="true"]');
+  if (!curSection) return false;
+  const nextTabHtml = renderSessionListMarkup();
+  if (!nextTabHtml) return false;
+  const tmp = document.createElement("div");
+  tmp.innerHTML = nextTabHtml;
+  const nextSection = tmp.querySelector('[data-connect-device-version-section="true"]');
+  if (!nextSection) return false;
+  if (curSection.outerHTML !== nextSection.outerHTML) {
+    curSection.replaceWith(nextSection);
+  }
+  return true;
+}
+
+async function loadDeviceUpdateStatusOnDemand(devOrId) {
+  if (!state.authenticated) return null;
+  const dev = devOrId && typeof devOrId === "object" ? devOrId : null;
+  const rawId = String(dev?.deviceId || devOrId || "").trim();
+  if (!rawId) return null;
+  const isLocalAndroid = Boolean(dev?.isLocalNode || (isEmbeddedAndroidShell() && state.standaloneNodeStatus?.deviceId === rawId));
+  if (isLocalAndroid) return null;
+  const isRemoteAndroid =
+    String(dev?.role || "").trim().toLowerCase() === "mobile-node" ||
+    String(dev?.platform || "").trim().toLowerCase() === "android";
+  if (isRemoteAndroid) return null;
+  const isSelfHost = Boolean(dev?.isSelf || isActiveHostDeviceKey(rawId));
+  const isOnline = Boolean(isSelfHost || dev?.online || dev?.status === "online");
+  if (!isOnline) return null;
+
+  const targetKey = isSelfHost ? getCurrentHostUpdateDeviceKey() : rawId;
+  if (isSelfHost && state.updateStatus && !isUpdateCheckStale(state.updateStatus)) {
+    state.deviceUpdateCache = {
+      ...(state.deviceUpdateCache || {}),
+      [targetKey]: {
+        loading: false,
+        checking: false,
+        unsupported: false,
+        error: "",
+        status: state.updateStatus,
+        fetchedAt: Date.now(),
+      },
+    };
+    patchConnectDeviceVersionSectionOnly();
+    return state.updateStatus;
+  }
+  const prev = state.deviceUpdateCache?.[targetKey] || {};
+  if (prev.loading || prev.checking) return prev.status || null;
+  state.deviceUpdateCache = {
+    ...(state.deviceUpdateCache || {}),
+    [targetKey]: { ...prev, loading: true, error: "" },
+  };
+  patchConnectDeviceVersionSectionOnly();
+  try {
+    const res = await apiFetch(`/api/ui/update-status?t=${Date.now()}`, {
+      method: "GET",
+      ...buildHostUpdateFetchOptions(targetKey),
+    });
+    if (res.ok && res.data && typeof res.data === "object") {
+      if (isSelfHost && (res.data.updateInfo || res.data.state)) {
+        state.updateStatus = res.data;
+        if (res.data.currentVersion) state.serverVersion = cleanVersionString(res.data.currentVersion);
+      }
+      state.deviceUpdateCache = {
+        ...(state.deviceUpdateCache || {}),
+        [targetKey]: {
+          loading: false,
+          checking: false,
+          unsupported: false,
+          error: "",
+          status: res.data,
+          fetchedAt: Date.now(),
+        },
+      };
+      patchConnectDeviceVersionSectionOnly();
+      patchHostUpdateUi({ refreshSettingsList: false });
+      return res.data;
+    }
+    const unsupported = res.status === 404 || res.status === 405;
+    state.deviceUpdateCache = {
+      ...(state.deviceUpdateCache || {}),
+      [targetKey]: {
+        ...(state.deviceUpdateCache?.[targetKey] || {}),
+        loading: false,
+        checking: false,
+        unsupported,
+        error: unsupported ? "" : String(res.data?.error || wbCopy().errorNetwork || "Unavailable"),
+        fetchedAt: Date.now(),
+      },
+    };
+    patchConnectDeviceVersionSectionOnly();
+    return null;
+  } catch (err) {
+    state.deviceUpdateCache = {
+      ...(state.deviceUpdateCache || {}),
+      [targetKey]: {
+        ...(state.deviceUpdateCache?.[targetKey] || {}),
+        loading: false,
+        checking: false,
+        unsupported: false,
+        error: err instanceof Error ? err.message : String(err),
+        fetchedAt: Date.now(),
+      },
+    };
+    patchConnectDeviceVersionSectionOnly();
+    return null;
+  }
+}
+
+async function checkHostUpdate({ silent = false, force = false, expectedDeviceKey = "", targetDeviceId = "" } = {}) {
+  if (state.hostUpdateFlow?.active) return null;
+  const isTargetedRemote = Boolean(targetDeviceId && !isActiveHostDeviceKey(targetDeviceId));
+  const deviceAtStart = String(targetDeviceId || expectedDeviceKey || getCurrentHostUpdateDeviceKey()).trim() || "self";
+  if (!isTargetedRemote && state.hostUpdateChecking) return null;
+  if (isTargetedRemote && state.deviceUpdateCache?.[deviceAtStart]?.checking) return null;
+  if (!silent && !isTargetedRemote) clearHostUpdateAutoCheckSchedule();
+
+  if (isTargetedRemote) {
+    state.deviceUpdateCache = {
+      ...(state.deviceUpdateCache || {}),
+      [deviceAtStart]: { ...(state.deviceUpdateCache?.[deviceAtStart] || {}), checking: true, error: "" },
+    };
+  } else {
+    state.hostUpdateChecking = !silent;
+  }
   if (!silent) patchHostUpdateUi({ refreshSettingsList: true });
   try {
     const res = silent
@@ -9890,36 +10214,71 @@ async function checkHostUpdate({ silent = false, force = false, expectedDeviceKe
           ...buildHostUpdateFetchOptions(deviceAtStart),
           body: JSON.stringify({ silent: false, force: Boolean(force) }),
         });
-    if (getCurrentHostUpdateDeviceKey() !== deviceAtStart) return null;
+    if (!isTargetedRemote && getCurrentHostUpdateDeviceKey() !== deviceAtStart) return null;
     if (res.ok && res.data && typeof res.data === "object") {
       if (res.data.updateInfo || res.data.state) {
-        state.updateStatus = res.data;
-        if (res.data.currentVersion) {
-          state.serverVersion = cleanVersionString(res.data.currentVersion);
+        if (!isTargetedRemote) {
+          state.updateStatus = res.data;
+          if (res.data.currentVersion) {
+            state.serverVersion = cleanVersionString(res.data.currentVersion);
+          }
         }
+        state.deviceUpdateCache = {
+          ...(state.deviceUpdateCache || {}),
+          [deviceAtStart]: {
+            loading: false,
+            checking: false,
+            unsupported: false,
+            error: "",
+            status: res.data,
+            fetchedAt: Date.now(),
+          },
+        };
       }
-      const hasUpd = hasHostUpdateAvailable(state.updateStatus, state.serverVersion);
+      const fallbackCurVer = isTargetedRemote
+        ? cleanVersionString(res.data.currentVersion || "")
+        : state.serverVersion;
+      const hasUpd = hasHostUpdateAvailable(res.data, fallbackCurVer);
       if (hasUpd) {
         if (!silent) {
-          clearHostUpdatePromptDismissed(deviceAtStart);
-          state.hostUpdatePromptOpen = true;
-        } else if (!isHostUpdatePromptDismissed(deviceAtStart, state.updateStatus)) {
-          state.hostUpdatePromptOpen = true;
+          clearTargetUpdateSuppression("host", deviceAtStart);
+          openUnifiedUpdatePromptModal({
+            kind: "host",
+            deviceId: deviceAtStart,
+            deviceName: getCurrentHostUpdateDeviceName(deviceAtStart),
+            updateStatus: res.data,
+            currentVersion: fallbackCurVer,
+          });
         }
       } else if (!silent) {
         const wb = wbCopy();
         if (res.data.ok === false && res.data.error) {
           pushToast((wb.hostUpdateCheckFailedToast || "Update check failed: {reason}").replace("{reason}", String(res.data.error)), true);
         } else {
-          const curVer = cleanVersionString(state.serverVersion || res.data.currentVersion || "");
+          const curVer = cleanVersionString(fallbackCurVer || res.data.currentVersion || "");
           pushToast((wb.hostUpdateUpToDateToast || "Already up to date (v{ver})").replace("{ver}", curVer || "0.0.0"));
         }
       }
       return res.data;
     }
+    const unsupported = res.status === 404 || res.status === 405;
+    if (isTargetedRemote) {
+      state.deviceUpdateCache = {
+        ...(state.deviceUpdateCache || {}),
+        [deviceAtStart]: {
+          ...(state.deviceUpdateCache?.[deviceAtStart] || {}),
+          loading: false,
+          checking: false,
+          unsupported,
+          error: unsupported ? "" : String(res.data?.error || wbCopy().errorNetwork || "Network error"),
+        },
+      };
+    }
     if (!silent) {
       const wb = wbCopy();
-      const errText = res.data?.error || wb.errorNetwork || "Network error";
+      const errText = unsupported
+        ? roomCopy().connectVersionUnavailableHint || "Remote update is unavailable on this version."
+        : res.data?.error || wb.errorNetwork || "Network error";
       pushToast((wb.hostUpdateCheckFailedToast || "Update check failed: {reason}").replace("{reason}", String(errText)), true);
     }
     return null;
@@ -9931,10 +10290,18 @@ async function checkHostUpdate({ silent = false, force = false, expectedDeviceKe
     }
     return null;
   } finally {
-    const wasChecking = state.hostUpdateChecking;
-    state.hostUpdateChecking = false;
-    if (!silent || wasChecking || state.hostUpdatePromptOpen) {
-      patchHostUpdateUi({ refreshSettingsList: !silent });
+    if (isTargetedRemote) {
+      state.deviceUpdateCache = {
+        ...(state.deviceUpdateCache || {}),
+        [deviceAtStart]: { ...(state.deviceUpdateCache?.[deviceAtStart] || {}), checking: false, loading: false },
+      };
+      patchHostUpdateUi({ refreshSettingsList: true });
+    } else {
+      const wasChecking = state.hostUpdateChecking;
+      state.hostUpdateChecking = false;
+      if (!silent || wasChecking || state.hostUpdatePromptOpen) {
+        patchHostUpdateUi({ refreshSettingsList: !silent });
+      }
     }
   }
 }
@@ -9956,16 +10323,36 @@ function completeHostUpdateFlow(flowSeq, newVersion, latestStatus = null) {
   const flow = state.hostUpdateFlow;
   if (!flow || !flow.active || flow.flowSeq !== flowSeq) return;
   clearHostUpdateTimers();
-  const cleanNew = cleanVersionString(newVersion || flow.toVersion || state.serverVersion);
+  const isActiveHost = isActiveHostDeviceKey(flow.deviceId);
+  const cleanNew = cleanVersionString(newVersion || flow.toVersion || (isActiveHost ? state.serverVersion : ""));
   flow.phase = "completed";
   flow.percent = 100;
   flow.toVersion = cleanNew || flow.toVersion;
   flow.error = "";
-  if (cleanNew) state.serverVersion = cleanNew;
-  if (latestStatus && typeof latestStatus === "object") {
-    state.updateStatus = latestStatus;
+  if (isActiveHost) {
+    if (cleanNew) state.serverVersion = cleanNew;
+    if (latestStatus && typeof latestStatus === "object") {
+      state.updateStatus = latestStatus;
+    }
+  } else if (cleanNew && Array.isArray(state.peersDevices)) {
+    state.peersDevices = state.peersDevices.map((p) =>
+      p && p.deviceId === flow.deviceId ? { ...p, version: cleanNew } : p
+    );
   }
-  clearHostUpdatePromptDismissed(flow.deviceId);
+  if (latestStatus && typeof latestStatus === "object") {
+    state.deviceUpdateCache = {
+      ...(state.deviceUpdateCache || {}),
+      [flow.deviceId]: {
+        loading: false,
+        checking: false,
+        unsupported: false,
+        error: "",
+        status: latestStatus,
+        fetchedAt: Date.now(),
+      },
+    };
+  }
+  clearTargetUpdateSuppression("host", flow.deviceId);
   patchHostUpdateUi();
 
   const holdMs = getHostUpdateTimings().completeHoldMs;
@@ -9982,7 +10369,7 @@ function completeHostUpdateFlow(flowSeq, newVersion, latestStatus = null) {
       startLiveTransport();
     }
     render({ skipHistorySync: true });
-    const finalVer = cleanVersionString(state.serverVersion || cleanNew);
+    const finalVer = cleanVersionString(isActiveHost ? state.serverVersion || cleanNew : cleanNew);
     if (finalVer) {
       pushToast((wbCopy().hostUpdateCompletedToast || "Updated to v{ver}").replace("{ver}", finalVer));
     }
@@ -10089,7 +10476,20 @@ async function pollHostUpdateStatusOnce(flowSeq) {
   const busy = checking || downloading || verifying || applying;
 
   if (data.updateInfo || data.state) {
-    state.updateStatus = data;
+    if (isActiveHostDeviceKey(flow.deviceId)) {
+      state.updateStatus = data;
+    }
+    state.deviceUpdateCache = {
+      ...(state.deviceUpdateCache || {}),
+      [flow.deviceId]: {
+        loading: false,
+        checking: false,
+        unsupported: false,
+        error: "",
+        status: data,
+        fetchedAt: Date.now(),
+      },
+    };
   }
   const latestHint = cleanVersionString(data.applyingVersion || info.applyingVersion || info.latestVersion || "");
   if (latestHint && (!flow.toVersion || compareSemverSimple(latestHint, flow.toVersion) > 0)) {
@@ -10194,28 +10594,34 @@ async function pollHostUpdateStatusOnce(flowSeq) {
   scheduleHostUpdatePoll(flowSeq, timings.reconnectPollIntervalMs);
 }
 
-async function startHostUpdateFlow({ rotateSource = false, recheck = false } = {}) {
+async function startHostUpdateFlow({ rotateSource = false, recheck = false, targetDeviceId = "", targetDeviceName = "", targetUpdateStatus = null } = {}) {
   if (IS_DESKTOP_EMBED_SHELL) return;
   closeAllTransientMenus({ patch: true });
   clearHostUpdateTimers();
   const timings = getHostUpdateTimings();
-  const { currentVersion, latestVersion } = getHostUpdateVersions(state.updateStatus, state.serverVersion);
-  const info = state.updateStatus?.updateInfo || state.updateStatus || {};
+  const resolvedTarget = resolveDeviceUpdateStatusForTarget(targetDeviceId || state.hostUpdateFlow?.deviceId || "");
+  const effDeviceId = resolvedTarget.deviceId;
+  const effDeviceName = String(targetDeviceName || resolvedTarget.deviceName || "");
+  const effStatus = targetUpdateStatus || resolvedTarget.updateStatus;
+  const effCurVerFallback = resolvedTarget.currentVersion;
+  const { currentVersion, latestVersion } = getHostUpdateVersions(effStatus, effCurVerFallback);
+  const info = effStatus?.updateInfo || effStatus || {};
   const prevRetryCount = Number(state.hostUpdateFlow?.retryCount || 0);
   const now = Date.now();
   hostUpdateFlowSeq += 1;
   const flowSeq = hostUpdateFlowSeq;
 
   state.hostUpdatePromptOpen = false;
+  state.hostUpdatePromptTarget = null;
   state.hostUpdateFlow = {
     active: true,
     flowSeq,
     phase: "starting",
     lastActivePhase: "downloading",
     failedPhase: "",
-    deviceId: getCurrentHostUpdateDeviceKey(),
-    deviceName: getCurrentHostUpdateDeviceName(),
-    fromVersion: currentVersion || cleanVersionString(state.serverVersion),
+    deviceId: effDeviceId,
+    deviceName: effDeviceName,
+    fromVersion: currentVersion || cleanVersionString(effCurVerFallback),
     toVersion: latestVersion && compareSemverSimple(latestVersion, currentVersion || "0.0.0") > 0 ? latestVersion : "",
     percent: 0,
     downloadedBytes: 0,
@@ -10271,7 +10677,20 @@ async function startHostUpdateFlow({ rotateSource = false, recheck = false } = {
   const data = res.data && typeof res.data === "object" ? res.data : {};
   const hasFreshUpdatePayload = Boolean(data.updateInfo || data.state);
   if (hasFreshUpdatePayload) {
-    state.updateStatus = data;
+    if (isActiveHostDeviceKey(flow.deviceId)) {
+      state.updateStatus = data;
+    }
+    state.deviceUpdateCache = {
+      ...(state.deviceUpdateCache || {}),
+      [flow.deviceId]: {
+        loading: false,
+        checking: false,
+        unsupported: false,
+        error: "",
+        status: data,
+        fetchedAt: Date.now(),
+      },
+    };
   }
   const activeStageSet = new Set(["checking", "downloading", "verifying", "installing", "restarting", "reconnecting"]);
   const isHardFailure = Boolean(
@@ -10385,7 +10804,11 @@ function applyNativeAppUpdateState(rawInput) {
   const toastKey = `${st}:${parsed.channel || ""}:${parsed.latestVersionCode || 0}:${parsed.errorCode || ""}:${parsed.manual ? 1 : 0}`;
   if (toastKey === lastNativeUpdateToastKey) return;
 
-  if (st === "up_to_date" && parsed.manual) {
+  if (st === "available" && parsed.manual && hasAndroidAppUpdateAvailable(parsed)) {
+    lastNativeUpdateToastKey = toastKey;
+    clearTargetUpdateSuppression("android-app", "android-app");
+    openUnifiedUpdatePromptModal({ kind: "android-app" });
+  } else if (st === "up_to_date" && parsed.manual) {
     lastNativeUpdateToastKey = toastKey;
     pushToast(wb.appUpdateUpToDate || "Already up to date");
   } else if (st === "permission_required") {
@@ -22763,6 +23186,15 @@ function renderSessionListMarkup() {
         nodeCfHostnameDraft: state.standaloneNodeCfHostnameDraft ?? null,
         nodeCfTokenDraft: String(state.standaloneNodeCfTokenDraft || ""),
         nodeCfTokenOpen: Boolean(state.standaloneNodeCfTokenOpen),
+        serverVersion: state.serverVersion || state.version || "",
+        updateStatus: state.updateStatus || null,
+        hostUpdateChecking: Boolean(state.hostUpdateChecking),
+        deviceUpdateCache: state.deviceUpdateCache || {},
+        appVersionName:
+          isAndroid && getMobileBridge() && typeof getMobileBridge().getAppVersion === "function"
+            ? String(getMobileBridge().getAppVersion() || "").trim()
+            : "",
+        appUpdateState: isAndroid ? nativeAppUpdateState || readInitialNativeAppUpdateState() || null : null,
         copy: roomCopy(),
         wbCopy: wbCopy(),
         icons: ICONS,
@@ -36581,6 +37013,7 @@ document.addEventListener("click", async (e) => {
     state.connectDeviceNoteDraft = rawNote.trim();
     patchSessionListOnly({ force: true });
     void probeSingleDeviceClientLatency(dev || devId);
+    void loadDeviceUpdateStatusOnDemand(dev || devId);
     return;
   }
 
@@ -37797,6 +38230,7 @@ document.addEventListener("click", async (e) => {
 
   if (action === "check-app-update") {
     closeAllTransientMenus({ patch: true });
+    clearTargetUpdateSuppression("android-app", "android-app");
     const bridge = getMobileBridge();
     lastNativeUpdateToastKey = "";
     if (bridge && typeof bridge.checkForAppUpdate === "function") {
@@ -37805,8 +38239,31 @@ document.addEventListener("click", async (e) => {
     return;
   }
 
+  if (action === "open-app-update-prompt") {
+    closeAllTransientMenus({ patch: true });
+    openUnifiedUpdatePromptModal({ kind: "android-app" });
+    return;
+  }
+
+  if (action === "connect-open-app-update") {
+    if (hasAndroidAppUpdateAvailable(nativeAppUpdateState)) {
+      openUnifiedUpdatePromptModal({ kind: "android-app" });
+    } else {
+      clearTargetUpdateSuppression("android-app", "android-app");
+      const bridge = getMobileBridge();
+      lastNativeUpdateToastKey = "";
+      if (bridge && typeof bridge.checkForAppUpdate === "function") {
+        bridge.checkForAppUpdate(true);
+      }
+    }
+    return;
+  }
+
   if (action === "start-app-update") {
     closeAllTransientMenus({ patch: true });
+    state.hostUpdatePromptOpen = false;
+    state.hostUpdatePromptTarget = null;
+    patchHostUpdateUi();
     const bridge = getMobileBridge();
     lastNativeUpdateToastKey = "";
     if (bridge && typeof bridge.startAppUpdate === "function") {
@@ -37816,11 +38273,13 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "dismiss-app-update") {
+    const ver = cleanVersionString(nativeAppUpdateState?.latestVersionName || "");
+    if (ver) snoozeTargetUpdate("android-app", "android-app", ver);
     const bridge = getMobileBridge();
     if (bridge && typeof bridge.dismissAppUpdate === "function") {
       bridge.dismissAppUpdate();
     } else if (nativeAppUpdateState) {
-      nativeAppUpdateState = { ...nativeAppUpdateState, dismissed: true };
+      nativeAppUpdateState = { ...nativeAppUpdateState, dismissed: true, snoozed: true };
       patchMobileAppUpdateSlot();
     }
     return;
@@ -37844,6 +38303,7 @@ document.addEventListener("click", async (e) => {
       (bridge && typeof bridge.getUpdateChannel === "function" ? String(bridge.getUpdateChannel() || "preview") : "preview");
     const next = cur === "stable" ? "preview" : "stable";
     lastNativeUpdateToastKey = "";
+    clearTargetUpdateSuppression("android-app", "android-app");
     if (bridge && typeof bridge.setUpdateChannel === "function") {
       bridge.setUpdateChannel(next);
     }
@@ -37854,25 +38314,47 @@ document.addEventListener("click", async (e) => {
     return;
   }
 
-  if (action === "start-host-update") {
-    void startHostUpdateFlow({ rotateSource: false });
+  if (action === "open-host-update-prompt" || action === "open-device-update-prompt") {
+    const devId = String(actionEl.dataset.deviceId || "").trim();
+    openUnifiedUpdatePromptModal({ kind: "host", deviceId: devId });
+    return;
+  }
+
+  if (action === "start-host-update" || action === "start-device-update") {
+    const devId = String(actionEl.dataset.deviceId || "").trim();
+    void startHostUpdateFlow({ rotateSource: false, targetDeviceId: devId });
     return;
   }
 
   if (action === "retry-host-update") {
-    void startHostUpdateFlow({ rotateSource: true, recheck: true });
+    void startHostUpdateFlow({ rotateSource: true, recheck: true, targetDeviceId: state.hostUpdateFlow?.deviceId || "" });
     return;
   }
 
   if (action === "dismiss-host-update-prompt") {
-    dismissHostUpdatePrompt();
+    dismissHostUpdatePrompt({ showToast: true });
     return;
   }
 
   if (action === "dismiss-host-update-prompt-backdrop") {
     if (e.target === actionEl) {
-      dismissHostUpdatePrompt();
+      dismissHostUpdatePrompt({ showToast: false });
     }
+    return;
+  }
+
+  if (action === "dismiss-host-update-banner") {
+    const devId = String(actionEl.dataset.deviceId || "").trim();
+    dismissHostUpdateBanner(devId);
+    return;
+  }
+
+  if (action === "skip-update-version") {
+    skipCurrentPromptUpdateVersion({
+      kind: String(actionEl.dataset.targetKind || "host"),
+      deviceId: String(actionEl.dataset.deviceId || ""),
+      version: String(actionEl.dataset.version || ""),
+    });
     return;
   }
 
@@ -37881,8 +38363,9 @@ document.addEventListener("click", async (e) => {
     return;
   }
 
-  if (action === "check-host-update") {
-    void checkHostUpdate({ silent: false, force: true });
+  if (action === "check-host-update" || action === "check-device-update") {
+    const devId = String(actionEl.dataset.deviceId || "").trim();
+    void checkHostUpdate({ silent: false, force: true, targetDeviceId: devId });
     return;
   }
 

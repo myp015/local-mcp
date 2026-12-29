@@ -35,6 +35,7 @@ class MobileBridge(
         fun checkForAppUpdate(manual: Boolean)
         fun startAppUpdate()
         fun dismissAppUpdate()
+        fun skipAppUpdate()
         fun onActiveDeviceChanged()
         fun getNetworkProfileJson(): String
         fun getStandaloneNodeStatusJson(): String
@@ -86,6 +87,11 @@ class MobileBridge(
     @JavascriptInterface
     fun dismissAppUpdate() {
         host.dismissAppUpdate()
+    }
+
+    @JavascriptInterface
+    fun skipAppUpdate() {
+        host.skipAppUpdate()
     }
 
     @JavascriptInterface
