@@ -23,6 +23,7 @@
   "scripts/tests/android-video-preview-download.test.js",
   "scripts/tests/antigravity-acp-continuity.test.js",
   "scripts/tests/antigravity-interactions.test.js",
+  "scripts/tests/antigravity-live-sync.test.js",
   "scripts/tests/antigravity-orchestrator-model.test.js",
   "scripts/tests/antigravity-usage.test.js",
   "scripts/tests/auth-oauth-security.test.js",

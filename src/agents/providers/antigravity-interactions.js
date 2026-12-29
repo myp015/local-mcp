@@ -32,6 +32,227 @@ export function resolveAntigravityPresetToEnum(raw) {
   return PRESET_BY_ID.get(low) || "";
 }
 
+const LIVE_TOOL_ARG_KEYS = [
+  "Path",
+  "TargetFile",
+  "file_path",
+  "path",
+  "AbsolutePath",
+  "DirectoryPath",
+  "SearchPath",
+  "CommandLine",
+  "command",
+  "toolSummary",
+  "Description",
+  "description",
+  "Role",
+  "role",
+  "Query",
+  "query",
+  "Pattern",
+  "pattern",
+  "Url",
+  "url",
+  "TaskName",
+  "TaskStatus",
+  "Action",
+  "action",
+  "TypeName",
+  "Recipient",
+];
+
+function hashLiveStr(str) {
+  let h = 2166136261;
+  const s = String(str || "");
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${(h >>> 0).toString(36)}:${s.length}`;
+}
+
+function normalizeLiveStepStatus(rawStatus) {
+  return String(rawStatus || "")
+    .trim()
+    .toUpperCase()
+    .replace(/^CORTEX_STEP_STATUS_/, "");
+}
+
+function summarizeLiveToolArgs(rawArgs) {
+  if (!rawArgs) return "";
+  const rawStr = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs);
+  if (!rawStr) return "";
+  const compact = {};
+  let parsed = null;
+  if (typeof rawArgs === "object" && rawArgs !== null) {
+    parsed = rawArgs;
+  } else if (rawStr.length <= 131_072) {
+    try {
+      const obj = JSON.parse(rawStr);
+      if (obj && typeof obj === "object") parsed = obj;
+    } catch {
+      parsed = null;
+    }
+  }
+  if (parsed) {
+    for (const k of LIVE_TOOL_ARG_KEYS) {
+      if (parsed[k] === undefined || parsed[k] === null || parsed[k] === "") continue;
+      if (typeof parsed[k] === "string") {
+        compact[k] = sanitizeSensitiveText(parsed[k]).slice(0, 512);
+      } else if (typeof parsed[k] === "number" || typeof parsed[k] === "boolean") {
+        compact[k] = parsed[k];
+      }
+    }
+    if (Array.isArray(parsed.ConversationIds) && parsed.ConversationIds.length > 0) {
+      compact.ConversationIds = parsed.ConversationIds.slice(0, 8).map((v) => String(v || "").slice(0, 80));
+    }
+  } else {
+    // Partial mid-stream JSON fallback: extract scalar string preview fields safely.
+    const head = rawStr.slice(0, 8192);
+    for (const k of LIVE_TOOL_ARG_KEYS) {
+      const re = new RegExp(`"${k}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)`);
+      const m = head.match(re);
+      if (!m || !m[1]) continue;
+      let val = m[1];
+      try {
+        val = JSON.parse(`"${val.replace(/\\$/, "")}"`);
+      } catch {
+        val = val.replace(/\\n/g, "\n").replace(/\\\\/g, "\\").replace(/\\"/g, "\"");
+      }
+      const clean = sanitizeSensitiveText(String(val || "")).trim();
+      if (clean) compact[k] = clean.slice(0, 512);
+    }
+  }
+  const keys = Object.keys(compact);
+  if (keys.length === 0) return "";
+  try {
+    return JSON.stringify(compact);
+  } catch {
+    return "";
+  }
+}
+
+export function extractAntigravityLiveSteps(steps, stepOffset = 0, { maxSteps = 16 } = {}) {
+  if (!Array.isArray(steps) || steps.length === 0) return [];
+  const startIdx = Math.max(0, steps.length - Math.max(1, Number(maxSteps) || 16));
+  const out = [];
+  for (let i = startIdx; i < steps.length; i += 1) {
+    const st = steps[i];
+    if (!st || typeof st !== "object") continue;
+    const stepIndex = stepOffset + i;
+    const stType = String(st.type || "").trim().toUpperCase();
+    const status = normalizeLiveStepStatus(st.status);
+    const meta = st.metadata && typeof st.metadata === "object" ? st.metadata : {};
+    const time = String(meta.viewableAt || meta.createdAt || meta.startedAt || "").trim();
+
+    if (stType === "CORTEX_STEP_TYPE_USER_INPUT") {
+      const ui = st.userInput && typeof st.userInput === "object" ? st.userInput : {};
+      const itemsText = Array.isArray(ui.items)
+        ? ui.items
+            .map((it) => (typeof it === "string" ? it : String(it?.text || "")))
+            .filter(Boolean)
+            .join("\n")
+        : "";
+      const content = sanitizeSensitiveText(String(ui.userResponse || itemsText || "")).slice(0, 16_000);
+      const media = Array.isArray(ui.media) ? ui.media.slice(0, 12) : [];
+      if (content || media.length > 0) {
+        out.push({
+          stepIndex,
+          type: "USER_INPUT",
+          status: status || "DONE",
+          time: String(meta.createdAt || time || "").trim(),
+          content,
+          ...(media.length > 0 ? { media } : {}),
+        });
+      }
+      continue;
+    }
+
+    if (stType === "CORTEX_STEP_TYPE_PLANNER_RESPONSE") {
+      const pr = st.plannerResponse && typeof st.plannerResponse === "object" ? st.plannerResponse : {};
+      const thought = sanitizeSensitiveText(String(pr.thinking || "")).slice(0, 16_000);
+      const content = sanitizeSensitiveText(String(pr.modifiedResponse || pr.response || "")).slice(0, 64_000);
+      const isGenerating = status === "GENERATING" || status === "RUNNING" || status === "PENDING";
+      const rawCalls = Array.isArray(pr.toolCalls) ? pr.toolCalls : [];
+      const toolCalls = [];
+      for (const tc of rawCalls.slice(0, 24)) {
+        if (!tc || typeof tc !== "object") continue;
+        const name = String(tc.name || tc.toolName || "").trim();
+        if (!name) continue;
+        toolCalls.push({
+          id: String(tc.id || tc.callId || "").trim(),
+          name,
+          args: summarizeLiveToolArgs(tc.argumentsJson ?? tc.args ?? tc.arguments),
+          status: isGenerating ? "RUNNING" : "DONE",
+        });
+      }
+      if (thought || content || toolCalls.length > 0) {
+        out.push({
+          stepIndex,
+          type: "PLANNER_RESPONSE",
+          status: status || "DONE",
+          time,
+          thought,
+          content,
+          toolCalls,
+        });
+      }
+      continue;
+    }
+
+    const toolCall = meta.toolCall && typeof meta.toolCall === "object" ? meta.toolCall : null;
+    if (toolCall && (toolCall.id || toolCall.name)) {
+      const rawCmdOut =
+        st.runCommand?.combinedOutput?.full ??
+        st.runCommand?.output ??
+        st.generic?.output ??
+        st.errorDetails?.message ??
+        "";
+      const outStr = String(rawCmdOut || "");
+      const outputPreview = outStr
+        ? sanitizeSensitiveText(outStr.length > 2000 ? outStr.slice(-2000) : outStr)
+        : "";
+      const exitCode = Number.isInteger(st.runCommand?.exitCode) ? st.runCommand.exitCode : null;
+      out.push({
+        stepIndex,
+        type: "TOOL_STEP",
+        rawType: stType,
+        status: status || "DONE",
+        time,
+        toolCallId: String(toolCall.id || "").trim(),
+        toolName: String(toolCall.name || "").trim() || "tool",
+        args: summarizeLiveToolArgs(toolCall.argumentsJson),
+        ...(outputPreview ? { outputPreview } : {}),
+        ...(exitCode !== null ? { exitCode } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+export function computeAntigravityLiveStepsSig(liveSteps) {
+  if (!Array.isArray(liveSteps) || liveSteps.length === 0) return "";
+  const parts = [];
+  for (const st of liveSteps) {
+    if (!st) continue;
+    if (st.type === "PLANNER_RESPONSE") {
+      const tcSig = Array.isArray(st.toolCalls)
+        ? st.toolCalls.map((t) => `${t.id || ""}:${t.name || ""}:${t.status || ""}:${hashLiveStr(t.args || "")}`).join(",")
+        : "";
+      parts.push(
+        `${st.stepIndex}:P:${st.status}:${hashLiveStr(st.thought || "")}:${hashLiveStr(st.content || "")}:${tcSig}`
+      );
+    } else if (st.type === "USER_INPUT") {
+      parts.push(`${st.stepIndex}:U:${st.status}:${hashLiveStr(st.content || "")}`);
+    } else if (st.type === "TOOL_STEP") {
+      parts.push(
+        `${st.stepIndex}:T:${st.status}:${st.toolCallId || ""}:${st.toolName || ""}:${st.exitCode ?? ""}:${hashLiveStr(st.outputPreview || "")}`
+      );
+    }
+  }
+  return parts.length > 0 ? hashLiveStr(parts.join("|")) : "";
+}
+
 function parseJsonSafe(raw) {
   if (!raw) return {};
   if (typeof raw === "object") return raw;
@@ -196,13 +417,28 @@ function collectLiveAsyncWorkFromSteps(steps, stepOffset) {
   };
 }
 
-export function extractAntigravityLiveInteraction(trajectoryRes, sessionId = "", stepOffset = 0) {
+export function extractAntigravityLiveInteraction(
+  trajectoryRes,
+  sessionId = "",
+  stepOffset = 0,
+  { includeLiveSteps = false } = {}
+) {
   const runStatus = String(trajectoryRes?.status || "").trim();
   const trajectory = trajectoryRes?.trajectory && typeof trajectoryRes.trajectory === "object"
     ? trajectoryRes.trajectory
     : {};
   const trajectoryId = String(trajectory.trajectoryId || "").trim();
   const steps = Array.isArray(trajectory.steps) ? trajectory.steps : [];
+  const liveSteps = includeLiveSteps ? extractAntigravityLiveSteps(steps, stepOffset) : null;
+  const liveStepsSig = liveSteps ? computeAntigravityLiveStepsSig(liveSteps) : "";
+  const liveStepFields = includeLiveSteps
+    ? {
+        liveSteps,
+        liveStepsSig,
+        liveStepOffset: stepOffset,
+        liveStepCount: stepOffset + steps.length,
+      }
+    : {};
 
   const isTerminalRunStatus =
     !/WAITING|RUNNING|IN_PROGRESS/i.test(runStatus) &&
@@ -242,6 +478,7 @@ export function extractAntigravityLiveInteraction(trajectoryRes, sessionId = "",
       pendingQuestion: null,
       activeBackgroundTasks,
       pendingSubagentIds,
+      ...liveStepFields,
     };
   }
 
@@ -298,6 +535,7 @@ export function extractAntigravityLiveInteraction(trajectoryRes, sessionId = "",
         time: createdAt,
         questions,
       },
+      ...liveStepFields,
     };
   }
 
@@ -340,6 +578,7 @@ export function extractAntigravityLiveInteraction(trajectoryRes, sessionId = "",
         allowDenyInstruction: true,
         options: buildPermissionOptions(persistScope),
       },
+      ...liveStepFields,
     };
   }
 
@@ -369,6 +608,7 @@ export function extractAntigravityLiveInteraction(trajectoryRes, sessionId = "",
         allowDenyInstruction: false,
         options: buildPermissionOptions("PERMISSION_SCOPE_GLOBAL"),
       },
+      ...liveStepFields,
     };
   }
 
@@ -398,6 +638,7 @@ export function extractAntigravityLiveInteraction(trajectoryRes, sessionId = "",
         allowDenyInstruction: false,
         options: buildConfirmOptions(),
       },
+      ...liveStepFields,
     };
   }
 
@@ -444,6 +685,7 @@ export function extractAntigravityLiveInteraction(trajectoryRes, sessionId = "",
           allowDenyInstruction: false,
           options: buildConfirmOptions(),
         },
+        ...liveStepFields,
       };
     }
   }
@@ -469,6 +711,7 @@ export function extractAntigravityLiveInteraction(trajectoryRes, sessionId = "",
       allowDenyInstruction: false,
       options: buildConfirmOptions(),
     },
+    ...liveStepFields,
   };
 }
 

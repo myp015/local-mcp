@@ -412,18 +412,76 @@ export function createAntigravityAdapter({
     });
   }
 
-  async function probeLive(hub, cascadeId, timeoutMs, { meta, busyOnly = false } = {}) {
+  async function probeLive(
+    hub,
+    cascadeId,
+    timeoutMs,
+    { meta, busyOnly = false, includeLiveSteps = false, fastTailHint = null } = {}
+  ) {
+    // Fast-path tail step read for actively streaming sessions (4-5ms vs 80ms GetAllCascadeTrajectories).
+    // Never used when busyOnly or dispatch/steer requires a fresh summary check.
+    if (
+      !busyOnly &&
+      includeLiveSteps &&
+      fastTailHint &&
+      fastTailHint.trajectoryId &&
+      Number.isSafeInteger(fastTailHint.stepOffset) &&
+      fastTailHint.stepOffset >= 0 &&
+      /RUNNING|IN_PROGRESS/i.test(String(fastTailHint.runStatus || ""))
+    ) {
+      const fastOffset = fastTailHint.stepOffset;
+      const fastKey = [hub.httpPort, cascadeId, "fastTail", fastOffset].join(":");
+      try {
+        const fastRes = await shareProbe(fastKey, async () => {
+          const result = await callConnectRpc(
+            hub,
+            "GetCascadeTrajectorySteps",
+            { cascadeId, stepOffset: fastOffset },
+            Math.min(timeoutMs, 2_500),
+            true
+          );
+          if (!Array.isArray(result?.steps)) throw new Error("Missing trajectory steps");
+          return result.steps;
+        });
+        const hasLiveInFlight = fastRes.some((s) =>
+          /GENERATING|RUNNING|PENDING|WAITING/i.test(String(s?.status || ""))
+        );
+        const lastRaw = fastRes[fastRes.length - 1];
+        const looksTerminalPlannerDone =
+          !hasLiveInFlight &&
+          lastRaw?.type === "CORTEX_STEP_TYPE_PLANNER_RESPONSE" &&
+          String(lastRaw?.status || "").toUpperCase() === "CORTEX_STEP_STATUS_DONE" &&
+          !(Array.isArray(lastRaw?.plannerResponse?.toolCalls) && lastRaw.plannerResponse.toolCalls.length > 0);
+        if (!looksTerminalPlannerDone) {
+          const extracted = extractAntigravityLiveInteraction(
+            { status: fastTailHint.runStatus, trajectory: { trajectoryId: fastTailHint.trajectoryId, steps: fastRes } },
+            cascadeId,
+            fastOffset,
+            { includeLiveSteps: true }
+          );
+          return {
+            ...extracted,
+            usedFastTail: true,
+            lastModifiedMs: Number(fastTailHint.lastModifiedMs || 0),
+          };
+        }
+      } catch {
+        // Fall through to full summary + steps probe.
+      }
+    }
+
     if (!meta) meta = (await readSummaries(hub).catch(() => ({})))[cascadeId];
     const status = String(meta?.status || "");
     const trajectoryId = meta?.trajectoryId;
     const count = Number(meta?.stepCount);
     const start = Number(meta?.lastUserInputStepIndex || 0);
+    const lastModifiedMs = Date.parse(String(meta?.lastModifiedTime || "")) || 0;
     const running = /RUNNING|IN_PROGRESS/i.test(status);
     if (busyOnly && (running || /WAITING/i.test(status))) {
       return extractAntigravityLiveInteraction({ status, trajectory: { trajectoryId } }, cascadeId);
     }
     const key = [hub.httpPort, cascadeId, trajectoryId, status, count, meta?.lastModifiedTime].join(":");
-    return shareProbe(key, async () => {
+    const shared = await shareProbe(key, async () => {
       if (trajectoryId && status && Number.isSafeInteger(count) && count > 0 &&
           Number.isSafeInteger(start) && start >= 0 && start < count) {
         // Running sessions need the latest interaction. On idle check the whole
@@ -432,13 +490,19 @@ export function createAntigravityAdapter({
         try {
           const result = await callConnectRpc(hub, "GetCascadeTrajectorySteps", { cascadeId, stepOffset }, timeoutMs, true);
           if (!Array.isArray(result?.steps)) throw new Error("Missing trajectory steps");
-          return extractAntigravityLiveInteraction({
-            status, trajectory: { trajectoryId, steps: result.steps },
-          }, cascadeId, stepOffset);
+          return {
+            trajInput: { status, trajectory: { trajectoryId, steps: result.steps } },
+            stepOffset,
+            lastModifiedMs,
+          };
         } catch (err) {
           if (!/HTTP (404|501)|unimplemented/i.test(err.message)) {
             if (running || /WAITING/i.test(status)) {
-              return extractAntigravityLiveInteraction({ status, trajectory: { trajectoryId } }, cascadeId);
+              return {
+                trajInput: { status, trajectory: { trajectoryId } },
+                stepOffset: 0,
+                lastModifiedMs,
+              };
             }
             throw err;
           }
@@ -446,8 +510,16 @@ export function createAntigravityAdapter({
       }
       // Older hubs lack step counts or the steps RPC. Apply the same byte limit.
       const full = await callConnectRpc(hub, "GetCascadeTrajectory", { cascadeId }, timeoutMs, true);
-      return extractAntigravityLiveInteraction(full, cascadeId);
+      return {
+        trajInput: full,
+        stepOffset: 0,
+        lastModifiedMs,
+      };
     });
+    return {
+      ...extractAntigravityLiveInteraction(shared.trajInput, cascadeId, shared.stepOffset, { includeLiveSteps }),
+      lastModifiedMs: shared.lastModifiedMs,
+    };
   }
 
   const callConversationRpc = (hub, method, payload = {}, timeoutMs = 20_000) =>
@@ -1224,7 +1296,7 @@ export function createAntigravityAdapter({
       };
     },
 
-    async getLiveInteraction(sessionId) {
+    async getLiveInteraction(sessionId, { includeLiveSteps = true, fastTailHint = null } = {}) {
       const cleanSid = String(sessionId || "").trim();
       if (!cleanSid || !isUuid(cleanSid)) {
         return {
@@ -1251,7 +1323,7 @@ export function createAntigravityAdapter({
           pendingQuestion: null,
         };
       }
-      return probeLive(activeHub, cleanSid, 5_000);
+      return probeLive(activeHub, cleanSid, 5_000, { includeLiveSteps, fastTailHint });
     },
 
     async getAllLiveStatuses({ maxDetailProbes = 12 } = {}) {
@@ -1290,7 +1362,10 @@ export function createAntigravityAdapter({
         const toProbe = activeCandidates.slice(0, maxDetailProbes);
         await Promise.allSettled(
           toProbe.map(async (item) => {
-            const live = await probeLive(activeHub, item.sessionId, 2_500, { meta: summaries[item.sessionId] });
+            const live = await probeLive(activeHub, item.sessionId, 2_500, {
+              meta: summaries[item.sessionId],
+              includeLiveSteps: false,
+            });
             if (!live) return;
             bySessionId.set(item.sessionId, {
               ...item,

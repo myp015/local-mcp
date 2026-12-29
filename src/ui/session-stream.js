@@ -128,14 +128,21 @@ export function createSessionStreamManager({
     const isSqlite = SQLITE_FILE_RE.test(cleanPath);
     const parentDir = path.dirname(cleanPath);
     const baseName = path.basename(cleanPath);
-    const sqliteNames = isSqlite ? new Set([baseName, `${baseName}-wal`, `${baseName}-shm`]) : null;
+    const isWin = process.platform === "win32";
+    const normName = (v) => (isWin ? String(v || "").toLowerCase() : String(v || ""));
+    const sqliteNames = isSqlite
+      ? new Set([normName(baseName), normName(`${baseName}-wal`), normName(`${baseName}-shm`)])
+      : null;
     const fp = statSourceFingerprint(cleanPath);
+    const watchParentForFile = Boolean(!isSqlite && !fp.isDirectory && baseName && existsSync(parentDir));
     const targetToWatch = isSqlite
       ? existsSync(parentDir)
         ? parentDir
         : existsSync(cleanPath)
         ? cleanPath
         : ""
+      : watchParentForFile
+      ? parentDir
       : fp.exists
       ? cleanPath
       : existsSync(parentDir)
@@ -147,10 +154,10 @@ export function createSessionStreamManager({
       const watcher = watch(targetToWatch, { persistent: false }, (_eventType, filename) => {
         if (closed) return;
         if (filename) {
-          const fname = String(filename);
+          const fname = normName(filename);
           if (sqliteNames) {
             if (!sqliteNames.has(fname)) return;
-          } else if (!fp.isDirectory && targetToWatch !== cleanPath && fname !== baseName) {
+          } else if (!fp.isDirectory && targetToWatch !== cleanPath && fname !== normName(baseName)) {
             return;
           }
         }
@@ -263,13 +270,21 @@ export function createSessionStreamManager({
       }
 
       const now = Date.now();
+      const isAntigravity = w.sessionId.startsWith("antigravity:");
       const activeStatus = sourceInfo?.status === "running" || sourceInfo?.status === "waiting";
       isHot = Boolean(activeStatus || sourceInfo?.activeTaskId || now - w.lastActivityAt < 15_000);
 
       // Periodic lightweight detail recheck catches external desktop writes, newly materialized files,
-      // and directory-backed/HTTP engines even when single-file stat does not change.
-      const periodicIntervalMs =
-        !sourcePath || isDirSource || activeStatus ? 2000 : isSqliteSource ? 3000 : 5000;
+      // live RPC streaming steps before transcript flush, and directory-backed/HTTP engines.
+      const periodicIntervalMs = isAntigravity
+        ? activeStatus || now - w.lastActivityAt < 10_000
+          ? 400
+          : 1500
+        : !sourcePath || isDirSource || activeStatus
+        ? 2000
+        : isSqliteSource
+        ? 3000
+        : 5000;
       const periodicDue = now - (w.lastDetailCheckAt || 0) >= periodicIntervalMs;
 
       const shouldQueryDetail = Boolean(
@@ -282,14 +297,19 @@ export function createSessionStreamManager({
       );
       if (shouldQueryDetail) {
         w.lastDetailCheckAt = now;
-        if (w.sessionId.startsWith("antigravity:") && typeof sessionCtl.refreshAntigravityInteraction === "function") {
+        if (isAntigravity && typeof sessionCtl.refreshAntigravityInteraction === "function") {
           let timeoutId = null;
           await Promise.race([
             Promise.resolve()
-              .then(() => sessionCtl.refreshAntigravityInteraction(w.sessionId))
+              .then(() =>
+                sessionCtl.refreshAntigravityInteraction(w.sessionId, {
+                  active: Boolean(activeStatus || isHot),
+                  fromStreamWatcher: true,
+                })
+              )
               .catch(() => null),
             new Promise((resolve) => {
-              timeoutId = setTimeout(resolve, 250);
+              timeoutId = setTimeout(resolve, 300);
               timeoutId.unref?.();
             }),
           ]);

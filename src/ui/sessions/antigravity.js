@@ -28,6 +28,7 @@ import {
   extractCollabHintsFromCall,
   parseInboundCollabHeader,
 } from "../tool-normalizer.js";
+import { stripTimelineStepPayloads } from "../step-details.js";
 import {
   ACTIVE_MTIME_WINDOW_MS,
   DEFAULT_DETAIL_PAGE_LIMIT,
@@ -41,6 +42,7 @@ import {
   loadJsonlSessionOptimized,
   mergeNormalizedAttachments,
   normalizeToolStep,
+  readByteSlice,
   readJsonLinesWindow,
   streamJsonLines,
   stripInjectedXml,
@@ -585,6 +587,8 @@ function createAntigravityState({
     truncatedAfterHead: false,
     existingMeta,
     last: null,
+    lastStepIndex: -1,
+    hasStepIndex: false,
     preview: "",
     model: "",
     contextTokens: 0,
@@ -611,6 +615,10 @@ function processAntigravityLine(line, state) {
   let e;
   try { e = JSON.parse(line); } catch { return; }
   state.last = e;
+  if (Number.isSafeInteger(e.step_index) && e.step_index >= 0) {
+    state.hasStepIndex = true;
+    if (e.step_index > state.lastStepIndex) state.lastStepIndex = e.step_index;
+  }
   feedBackgroundTaskTracker(state.bgTaskTracker, e);
   const time = e.created_at || e.timestamp || "";
   const isRawDirectUser = e.source === "USER" || e.source === "USER_EXPLICIT" || e.type === "USER_INPUT";
@@ -1138,6 +1146,12 @@ function finalizeAntigravityState(state, { mtimeMs, size = 0, foldedTimeline, ha
       }))
     : [];
 
+  if (state.logFile && Number(mtimeMs || 0) > 0) {
+    recordAntigravityLastStepIndex(state.logFile, Number(size || 0), Number(mtimeMs || 0), {
+      hasStepIndex: Boolean(state.hasStepIndex || Number(size || 0) === 0),
+      lastStepIndex: state.hasStepIndex ? state.lastStepIndex : -1,
+    });
+  }
   return buildSessionSummary({
     engine: "antigravity",
     sessionId: state.id,
@@ -1399,6 +1413,452 @@ export function loadAntigravitySessionDetail(
 }
 
 const ANTIGRAVITY_DIR_CACHE = new Map();
+const ANTIGRAVITY_LAST_STEP_CACHE = new Map();
+const MAX_ANTIGRAVITY_LAST_STEP_CACHE = 256;
+
+function recordAntigravityLastStepIndex(filePath, size, mtimeMs, info) {
+  const clean = String(filePath || "").trim();
+  if (!clean) return;
+  if (ANTIGRAVITY_LAST_STEP_CACHE.has(clean)) ANTIGRAVITY_LAST_STEP_CACHE.delete(clean);
+  ANTIGRAVITY_LAST_STEP_CACHE.set(clean, {
+    size: Number(size || 0),
+    mtimeMs: Number(mtimeMs || 0),
+    hasStepIndex: Boolean(info?.hasStepIndex),
+    lastStepIndex: Number.isSafeInteger(info?.lastStepIndex) ? info.lastStepIndex : -1,
+  });
+  while (ANTIGRAVITY_LAST_STEP_CACHE.size > MAX_ANTIGRAVITY_LAST_STEP_CACHE) {
+    const oldest = ANTIGRAVITY_LAST_STEP_CACHE.keys().next().value;
+    if (oldest === undefined) break;
+    ANTIGRAVITY_LAST_STEP_CACHE.delete(oldest);
+  }
+}
+
+export function readAntigravityLastStepIndex(filePath, expectedSize = 0, expectedMtimeMs = 0) {
+  const clean = String(filePath || "").trim();
+  if (!clean) return { hasStepIndex: true, lastStepIndex: -1 };
+  const hit = ANTIGRAVITY_LAST_STEP_CACHE.get(clean);
+  if (
+    hit &&
+    expectedSize > 0 &&
+    expectedMtimeMs > 0 &&
+    hit.size === expectedSize &&
+    Math.abs(hit.mtimeMs - expectedMtimeMs) <= 0.5
+  ) {
+    return { hasStepIndex: hit.hasStepIndex, lastStepIndex: hit.lastStepIndex };
+  }
+  const st = statQuiet(clean);
+  if (!st) return { hasStepIndex: true, lastStepIndex: -1 };
+  const curSize = Number(st.size || 0);
+  const curMtime = Number(st.mtimeMs || 0);
+  if (curSize === 0) {
+    const emptyInfo = { hasStepIndex: true, lastStepIndex: -1 };
+    recordAntigravityLastStepIndex(clean, 0, curMtime, emptyInfo);
+    return emptyInfo;
+  }
+  if (
+    hit &&
+    hit.size === curSize &&
+    Math.abs(hit.mtimeMs - curMtime) <= 0.5
+  ) {
+    return { hasStepIndex: hit.hasStepIndex, lastStepIndex: hit.lastStepIndex };
+  }
+
+  const scanTail = (targetPath, sliceBytes) => {
+    const slice = readByteSlice(targetPath, -sliceBytes, sliceBytes);
+    const raw = slice.text || "";
+    if (!raw) return { found: false, sawValidJson: false, lastStepIndex: -1, truncatedHead: slice.truncatedHead };
+    const lines = raw.split(/\r?\n/);
+    const startIdx = slice.truncatedHead && lines.length > 1 ? 1 : 0;
+    let sawValidJson = false;
+    for (let i = lines.length - 1; i >= startIdx; i -= 1) {
+      const ln = lines[i].trim();
+      if (!ln) continue;
+      try {
+        const obj = JSON.parse(ln);
+        sawValidJson = true;
+        if (Number.isSafeInteger(obj?.step_index) && obj.step_index >= 0) {
+          return { found: true, sawValidJson: true, lastStepIndex: obj.step_index, truncatedHead: slice.truncatedHead };
+        }
+      } catch {
+        // Ignore truncated head or partial line
+      }
+    }
+    if (!sawValidJson) {
+      let maxIdx = -1;
+      const re = /"step_index"\s*:\s*(\d+)/g;
+      let m;
+      while ((m = re.exec(raw)) !== null) {
+        const n = Number(m[1]);
+        if (Number.isSafeInteger(n) && n > maxIdx) maxIdx = n;
+      }
+      if (maxIdx >= 0) {
+        return { found: true, sawValidJson: true, lastStepIndex: maxIdx, truncatedHead: slice.truncatedHead };
+      }
+    }
+    return { found: false, sawValidJson, lastStepIndex: -1, truncatedHead: slice.truncatedHead };
+  };
+
+  let res = scanTail(clean, 32768);
+  if (!res.found && res.truncatedHead) {
+    res = scanTail(clean, 262144);
+  }
+  // If transcript_full.jsonl has an untruncated trailing line > 256KB, fall back to compact sibling transcript.jsonl.
+  if (!res.found && path.basename(clean) === "transcript_full.jsonl") {
+    const compactPath = path.join(path.dirname(clean), "transcript.jsonl");
+    const compactSt = statQuiet(compactPath);
+    if (compactSt && Number(compactSt.size || 0) > 0) {
+      let compactRes = scanTail(compactPath, 32768);
+      if (!compactRes.found && compactRes.truncatedHead) {
+        compactRes = scanTail(compactPath, 262144);
+      }
+      if (compactRes.found) res = compactRes;
+    }
+  }
+  const info = res.found
+    ? { hasStepIndex: true, lastStepIndex: res.lastStepIndex }
+    : { hasStepIndex: false, lastStepIndex: -1 };
+  recordAntigravityLastStepIndex(clean, curSize, curMtime, info);
+  return info;
+}
+
+function isLiveInFlightStatus(status) {
+  const s = String(status || "").trim().toUpperCase();
+  return s === "GENERATING" || s === "RUNNING" || s === "PENDING" || s === "WAITING";
+}
+
+function mapLiveToolStatusToStepStatus(status) {
+  const s = String(status || "").trim().toUpperCase();
+  if (s === "RUNNING" || s === "PENDING" || s === "WAITING" || s === "GENERATING") return "running";
+  if (s === "ERROR" || s === "FAILED" || s === "CANCELED" || s === "CANCELLED") return "error";
+  return "ok";
+}
+
+function mergeProcessGroupCategories(prevCats, addedSteps) {
+  const map = new Map();
+  for (const c of Array.isArray(prevCats) ? prevCats : []) {
+    if (c?.category && Number(c.count) > 0) map.set(c.category, Number(c.count));
+  }
+  for (const st of Array.isArray(addedSteps) ? addedSteps : []) {
+    if (!st || (st.stepKind !== "tool" && st.stepKind !== "collab")) continue;
+    const cat = st.category || st.variant || "others";
+    map.set(cat, (map.get(cat) || 0) + 1);
+  }
+  return Array.from(map.entries())
+    .map(([category, count]) => ({ category, count }))
+    .sort((a, b) => b.count - a.count);
+}
+
+export function mergeAntigravityLiveStepsIntoSession(
+  session,
+  liveRecord,
+  { collabCtx = null, stepDetailStore = null, sourcePath = "", sourceSize = 0, sourceMtimeMs = 0, homeDir = "" } = {}
+) {
+  if (!session || !Array.isArray(session.timeline)) return session;
+  const liveSteps = Array.isArray(liveRecord?.liveSteps) ? liveRecord.liveSteps : [];
+  if (liveSteps.length === 0) return session;
+
+  const resolvedPath =
+    String(sourcePath || session.sourcePath || "").trim() ||
+    (homeDir && session.sessionId
+      ? findAntigravityTranscriptLocation(session.sessionId, { homeDir })?.filePath || ""
+      : "");
+  const diskInfo = resolvedPath
+    ? readAntigravityLastStepIndex(resolvedPath, sourceSize, sourceMtimeMs)
+    : { hasStepIndex: true, lastStepIndex: -1 };
+
+  const baseTimeline = session.timeline.map((item) => (item ? { ...item } : item));
+  const lastBaseIdx = baseTimeline.length - 1;
+  const lastBaseItem = lastBaseIdx >= 0 ? baseTimeline[lastBaseIdx] : null;
+
+  // Map existing tool steps in trailing process_group by toolCallId so running/completed RPC
+  // TOOL_STEP updates patch them in place without creating duplicates.
+  const existingToolStepIndexById = new Map();
+  let trailingGroupCloned = null;
+  if (lastBaseItem && lastBaseItem.kind === "process_group" && Array.isArray(lastBaseItem.steps)) {
+    for (let i = 0; i < lastBaseItem.steps.length; i += 1) {
+      const st = lastBaseItem.steps[i];
+      if (!st || (st.stepKind !== "tool" && st.stepKind !== "collab")) continue;
+      const tid = String(st.id || st.stepId || "").trim();
+      if (tid) existingToolStepIndexById.set(tid, i);
+    }
+  }
+
+  let patchedExistingGroup = false;
+  const uncommitted = [];
+  for (const st of liveSteps) {
+    if (!st || typeof st !== "object") continue;
+    const isUncommitted = diskInfo.hasStepIndex
+      ? Number.isInteger(st.stepIndex) && st.stepIndex > diskInfo.lastStepIndex
+      : isLiveInFlightStatus(st.status);
+
+    if (st.type === "TOOL_STEP" && st.toolCallId && existingToolStepIndexById.has(st.toolCallId)) {
+      const stepPos = existingToolStepIndexById.get(st.toolCallId);
+      const curGroup = trailingGroupCloned || lastBaseItem;
+      const curStep = curGroup.steps[stepPos];
+      const nextStepStatus = mapLiveToolStatusToStepStatus(st.status);
+      const hasNewOut = Boolean(st.outputPreview && st.outputPreview !== curStep.outputPreview);
+      if (curStep.status !== nextStepStatus || hasNewOut) {
+        if (!trailingGroupCloned) {
+          trailingGroupCloned = {
+            ...lastBaseItem,
+            steps: lastBaseItem.steps.map((s) => (s ? { ...s } : s)),
+            tools: Array.isArray(lastBaseItem.tools) ? lastBaseItem.tools.map((t) => (t ? { ...t } : t)) : [],
+          };
+          baseTimeline[lastBaseIdx] = trailingGroupCloned;
+        }
+        const patchedStep = {
+          ...trailingGroupCloned.steps[stepPos],
+          status: nextStepStatus,
+          ...(hasNewOut ? { outputPreview: st.outputPreview, hasDetail: true } : {}),
+        };
+        trailingGroupCloned.steps[stepPos] = patchedStep;
+        const toolIdx = trailingGroupCloned.tools.findIndex(
+          (t) => String(t?.id || t?.stepId || "") === st.toolCallId
+        );
+        if (toolIdx >= 0) {
+          trailingGroupCloned.tools[toolIdx] = {
+            ...trailingGroupCloned.tools[toolIdx],
+            status: nextStepStatus,
+          };
+        }
+        if (nextStepStatus === "running") {
+          trailingGroupCloned.active = true;
+          trailingGroupCloned.settled = false;
+        }
+        patchedExistingGroup = true;
+      }
+      continue;
+    }
+
+    if (isUncommitted) {
+      uncommitted.push(st);
+    }
+  }
+
+  if (uncommitted.length === 0) {
+    return patchedExistingGroup ? { ...session, timeline: baseTimeline } : session;
+  }
+
+  const cwd = session.cwd || "";
+  const rawItems = [];
+  const localToolMap = new Map();
+  let livePreview = "";
+  const startsWithUser = uncommitted[0]?.type === "USER_INPUT";
+
+  for (const st of uncommitted) {
+    if (st.type === "USER_INPUT") {
+      const cleaned = cleanAntigravityUserText(st.content || "");
+      const userAttachments = mergeNormalizedAttachments(
+        Array.isArray(st.media) ? st.media : [],
+        extractAttachmentsFromTextMetadata(st.content || "")
+      );
+      const userQuotes = extractQuotesFromTextMetadata(st.content || "");
+      if (cleaned.text || userAttachments.length > 0 || userQuotes.length > 0) {
+        rawItems.push({
+          kind: "user",
+          text: cleaned.text,
+          ...(userAttachments.length > 0 ? { attachments: userAttachments } : {}),
+          ...(userQuotes.length > 0 ? { quotes: userQuotes } : {}),
+          time: st.time || "",
+        });
+        const pv = (cleaned.text || "").replace(/\s+/g, " ").trim().slice(0, 140);
+        if (pv) livePreview = pv;
+      }
+      continue;
+    }
+
+    if (st.type === "PLANNER_RESPONSE") {
+      const calls = Array.isArray(st.toolCalls) ? st.toolCalls : [];
+      if (st.thought) {
+        rawItems.push({ kind: "thinking", text: st.thought, time: st.time || "" });
+      }
+      if (st.content) {
+        rawItems.push({
+          kind: "assistant",
+          text: st.content,
+          isStageReply: calls.length > 0,
+          time: st.time || "",
+        });
+        const pv = st.content.replace(/\*\*|__|`/g, "").replace(/^#+\s*/gm, "").replace(/\s+/g, " ").trim().slice(0, 140);
+        if (pv) livePreview = pv;
+      }
+      const isGenerating = isLiveInFlightStatus(st.status);
+      for (const tc of calls) {
+        const step = normalizeToolStep(
+          {
+            id: tc.id || `live_${st.stepIndex}_${tc.name || "tool"}`,
+            name: tc.name || "tool",
+            arguments: tc.args || "",
+            time: st.time || "",
+          },
+          cwd
+        );
+        const toolItem = {
+          kind: "tool",
+          ...step,
+          ...(isGenerating ? { status: "running" } : {}),
+        };
+        rawItems.push(toolItem);
+        if (toolItem.id) localToolMap.set(toolItem.id, toolItem);
+      }
+      continue;
+    }
+
+    if (st.type === "TOOL_STEP") {
+      const target = st.toolCallId ? localToolMap.get(st.toolCallId) : null;
+      const mappedStatus = mapLiveToolStatusToStepStatus(st.status);
+      if (target) {
+        if (st.outputPreview) {
+          enrichToolStepWithOutput(target, st.outputPreview, {
+            isError: mappedStatus === "error",
+            sanitize: sanitizeSensitiveText,
+          });
+        }
+        target.status = mappedStatus;
+      } else {
+        const step = normalizeToolStep(
+          {
+            id: st.toolCallId || `live_${st.stepIndex}_${st.toolName || "tool"}`,
+            name: st.toolName || "tool",
+            arguments: st.args || "",
+            time: st.time || "",
+          },
+          cwd
+        );
+        const toolItem = { kind: "tool", ...step, status: mappedStatus };
+        if (st.outputPreview) {
+          enrichToolStepWithOutput(toolItem, st.outputPreview, {
+            isError: mappedStatus === "error",
+            sanitize: sanitizeSensitiveText,
+          });
+          toolItem.status = mappedStatus;
+        }
+        rawItems.push(toolItem);
+        if (toolItem.id) localToolMap.set(toolItem.id, toolItem);
+      }
+    }
+  }
+
+  if (rawItems.length === 0) {
+    return patchedExistingGroup ? { ...session, timeline: baseTimeline } : session;
+  }
+
+  const effStatus = liveRecord.waiting ? "waiting" : liveRecord.running ? "running" : session.status || "ready";
+  const prevGroupCount = baseTimeline.reduce((acc, it) => acc + (it?.kind === "process_group" ? 1 : 0), 0);
+  const foldedLive = foldTimelineItems(rawItems, {
+    maxItems: 0,
+    sessionStatus: effStatus,
+    cwd,
+    collabCtx,
+    currentSessionId: session.id || `antigravity:${session.sessionId}`,
+    groupOrdinalOffset: prevGroupCount,
+  });
+  const { timeline: slimLive, detailsByStepId } = stripTimelineStepPayloads(foldedLive);
+  if (stepDetailStore && session.id && detailsByStepId.size > 0) {
+    const stepVer = String(session.version || "");
+    if (stepVer) {
+      stepDetailStore.saveSessionSteps?.(session.id, stepVer, detailsByStepId, { coalesceMs: 15_000 });
+    }
+  }
+  if (slimLive.length === 0) {
+    return patchedExistingGroup ? { ...session, timeline: baseTimeline } : session;
+  }
+
+  let toAppend = slimLive;
+  const tailItem = baseTimeline.length > 0 ? baseTimeline[baseTimeline.length - 1] : null;
+  if (!startsWithUser && tailItem?.kind === "process_group" && slimLive[0]?.kind === "process_group") {
+    const liveGroup = slimLive[0];
+    const baseSteps = Array.isArray(tailItem.steps) ? tailItem.steps.map((s) => (s ? { ...s } : s)) : [];
+    const baseTools = Array.isArray(tailItem.tools) ? tailItem.tools.map((t) => (t ? { ...t } : t)) : [];
+    const seenIds = new Set(baseSteps.map((s) => String(s?.stepId || s?.id || "")).filter(Boolean));
+    const addedSteps = [];
+    const addedOps = [];
+    let addedThinking = 0;
+    let addedCommentary = 0;
+    let addedCollab = 0;
+    for (let i = 0; i < (liveGroup.steps || []).length; i += 1) {
+      const rawSt = liveGroup.steps[i];
+      if (!rawSt) continue;
+      const baseId = String(rawSt.stepId || rawSt.id || `live_${i}`);
+      if ((rawSt.stepKind === "tool" || rawSt.stepKind === "collab") && seenIds.has(baseId)) {
+        continue;
+      }
+      let nextId = baseId;
+      let salt = 1;
+      while (seenIds.has(nextId)) {
+        nextId = `${baseId}_l${salt++}`;
+      }
+      seenIds.add(nextId);
+      const nextSt = { ...rawSt, stepId: nextId };
+      addedSteps.push(nextSt);
+      if (nextSt.stepKind === "thinking") addedThinking += 1;
+      else if (nextSt.stepKind === "commentary") addedCommentary += 1;
+      else if (nextSt.stepKind === "collab") {
+        addedCollab += 1;
+        addedOps.push(nextSt);
+      } else if (nextSt.stepKind === "tool") {
+        addedOps.push(nextSt);
+      }
+    }
+    const mergedStepsAll = [...baseSteps, ...addedSteps];
+    const mergedToolsAll = [...baseTools, ...addedOps];
+    const slicedSteps = mergedStepsAll.length > 48 ? mergedStepsAll.slice(-48) : mergedStepsAll;
+    const slicedTools = mergedToolsAll.length > 48 ? mergedToolsAll.slice(-48) : mergedToolsAll;
+    const omittedCount =
+      Number(tailItem.omittedStepsCount || 0) + Math.max(0, mergedStepsAll.length - slicedSteps.length);
+    const hasTrailingFinal = slimLive.slice(1).some((it) => it?.kind === "assistant" && !it?.isStageReply);
+    const isLiveActive = Boolean(effStatus === "running" || effStatus === "waiting" || liveGroup.active);
+    baseTimeline[baseTimeline.length - 1] = {
+      ...tailItem,
+      count: Number(tailItem.count || baseTools.length) + addedOps.length,
+      collabCount: Number(tailItem.collabCount || 0) + addedCollab,
+      stepCount: Number(tailItem.stepCount || baseSteps.length) + addedSteps.length,
+      thinkingCount: Number(tailItem.thinkingCount || 0) + addedThinking,
+      commentaryCount: Number(tailItem.commentaryCount || 0) + addedCommentary,
+      categories: mergeProcessGroupCategories(tailItem.categories, addedOps),
+      active: isLiveActive,
+      settled: Boolean(!isLiveActive && (hasTrailingFinal || tailItem.settled)),
+      hasFinalOutput: Boolean(hasTrailingFinal || tailItem.hasFinalOutput),
+      unrecoveredError: Boolean(tailItem.unrecoveredError || liveGroup.unrecoveredError),
+      latestSummary: liveGroup.latestSummary || tailItem.latestSummary,
+      ...(omittedCount > 0 ? { stepsTruncated: true, omittedStepsCount: omittedCount } : {}),
+      steps: slicedSteps,
+      tools: slicedTools,
+      time: liveGroup.time || tailItem.time || "",
+    };
+    toAppend = slimLive.slice(1);
+  } else if (
+    tailItem?.kind === "user" &&
+    toAppend[0]?.kind === "user" &&
+    tailItem.text === toAppend[0].text
+  ) {
+    toAppend = toAppend.slice(1);
+  }
+
+  let maxSeq = Number(session.newestSeq || 0);
+  for (const it of baseTimeline) {
+    const sq = Number(it?.seq || 0);
+    if (sq > maxSeq) maxSeq = sq;
+  }
+  const appendedCount = toAppend.length;
+  for (const it of toAppend) {
+    maxSeq += 1;
+    baseTimeline.push({ ...it, seq: maxSeq });
+  }
+
+  const nextOldestSeq = Number(session.oldestSeq || baseTimeline[0]?.seq || 0);
+  const nextNewestSeq = Number(baseTimeline[baseTimeline.length - 1]?.seq || maxSeq || session.newestSeq || 0);
+  const nextTotalTurns = Number(session.totalTurns || session.timeline.length) + appendedCount;
+
+  return {
+    ...session,
+    ...(livePreview ? { preview: livePreview } : {}),
+    timeline: baseTimeline,
+    totalTurns: nextTotalTurns,
+    oldestSeq: nextOldestSeq,
+    newestSeq: nextNewestSeq,
+  };
+}
 
 function statQuiet(filePath) {
   try {
