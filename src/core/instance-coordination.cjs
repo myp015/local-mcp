@@ -636,7 +636,54 @@ function isPidReusedByStartTime(startTimeMs, refTimeMs, toleranceMs = 60_000) {
   return st > ref + toleranceMs;
 }
 
-function inspectProcessIdentity(pid, { platform = process.platform, execFileSyncFn = execFileSync } = {}) {
+function normalizeComparableDir(dir, platform = process.platform) {
+  if (!dir) return "";
+  const resolved = path.resolve(String(dir));
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function waitUntilPidDead(pid, { isPidAliveFn = isPidAlive, waitMs = 1500, pollIntervalMs = 50 } = {}) {
+  const num = Number(pid);
+  if (!isPidAliveFn(num)) return true;
+  const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
+  const stepMs = Math.max(10, Math.min(200, Number(pollIntervalMs) || 50));
+  const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+  while (Date.now() < deadline) {
+    Atomics.wait(waitBuf, 0, 0, Math.min(stepMs, Math.max(1, deadline - Date.now())));
+    if (!isPidAliveFn(num)) return true;
+  }
+  return !isPidAliveFn(num);
+}
+
+function parseTasklistCsvLine(raw, targetPid) {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  const lines = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  for (const line of lines) {
+    if (!line.startsWith('"')) continue;
+    const fields = [];
+    const re = /"((?:[^"]|"")*)"/g;
+    let m;
+    while ((m = re.exec(line)) !== null) {
+      fields.push(m[1].replace(/""/g, '"'));
+    }
+    if (fields.length >= 2 && Number(fields[1]) === Number(targetPid)) {
+      return {
+        alive: true,
+        name: normalizeProcessName(fields[0]),
+        startTimeMs: 0,
+      };
+    }
+  }
+  if (/^INFO:/i.test(text) || lines.every((l) => !l.startsWith('"'))) {
+    if (!new RegExp(`\\b${Number(targetPid)}\\b`).test(text) || /^INFO:/i.test(text)) {
+      return { alive: false, name: "", startTimeMs: 0 };
+    }
+  }
+  return null;
+}
+
+function inspectProcessIdentity(pid, { platform = process.platform, execFileSyncFn = execFileSync, psTimeoutMs = 5000 } = {}) {
   const num = Number(pid);
   if (!Number.isInteger(num) || num <= 0) {
     return { alive: false, name: "", startTimeMs: 0 };
@@ -670,7 +717,7 @@ function inspectProcessIdentity(pid, { platform = process.platform, execFileSync
         ["-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded],
         {
           encoding: "utf8",
-          timeout: 3000,
+          timeout: Math.max(500, Number(psTimeoutMs) || 5000),
           windowsHide: true,
           stdio: ["ignore", "pipe", "ignore"],
         }
@@ -693,6 +740,21 @@ function inspectProcessIdentity(pid, { platform = process.platform, execFileSync
       if (!isPidAlive(num)) {
         return { alive: false, name: "", startTimeMs: 0 };
       }
+    } catch {
+      if (!isPidAlive(num)) {
+        return { alive: false, name: "", startTimeMs: 0 };
+      }
+    }
+    try {
+      const tlBin = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tasklist.exe");
+      const tlRaw = execFileSyncFn(tlBin, ["/FI", `PID eq ${num}`, "/FO", "CSV", "/NH"], {
+        encoding: "utf8",
+        timeout: 2500,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const parsed = parseTasklistCsvLine(tlRaw, num);
+      if (parsed) return parsed;
     } catch {
       if (!isPidAlive(num)) {
         return { alive: false, name: "", startTimeMs: 0 };
@@ -750,10 +812,13 @@ function inspectProcessIdentity(pid, { platform = process.platform, execFileSync
   return null;
 }
 
-function defaultKillOrphanedChildPid(pid, { platform = process.platform, execFileSyncFn = execFileSync } = {}) {
+function defaultKillOrphanedChildPid(
+  pid,
+  { platform = process.platform, execFileSyncFn = execFileSync, isPidAliveFn = isPidAlive, waitMs = 1500, pollIntervalMs = 50 } = {}
+) {
   const num = Number(pid);
   if (!Number.isInteger(num) || num <= 0) return true;
-  if (!isPidAlive(num)) return true;
+  if (!isPidAliveFn(num)) return true;
   if (platform === "win32") {
     try {
       const tk = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
@@ -767,18 +832,18 @@ function defaultKillOrphanedChildPid(pid, { platform = process.platform, execFil
         process.kill(num);
       } catch {}
     }
-    return !isPidAlive(num);
+    return waitUntilPidDead(num, { isPidAliveFn, waitMs, pollIntervalMs });
   }
   try {
     process.kill(num, "SIGTERM");
   } catch (err) {
     if (err?.code === "ESRCH") return true;
   }
-  if (!isPidAlive(num)) return true;
+  if (waitUntilPidDead(num, { isPidAliveFn, waitMs: Math.min(waitMs, 500), pollIntervalMs })) return true;
   try {
     process.kill(num, "SIGKILL");
   } catch {}
-  return !isPidAlive(num);
+  return waitUntilPidDead(num, { isPidAliveFn, waitMs, pollIntervalMs });
 }
 
 function evaluateTunnelLeaseLiveness(rec, { inspectProcessFn = inspectProcessIdentity, toleranceMs = 60_000 } = {}) {
@@ -891,7 +956,7 @@ function isTunnelLeaseRecordAlive(rec, optsOrGetStartTime = {}) {
   return evaluateTunnelLeaseLiveness(rec, optsOrGetStartTime).alive;
 }
 
-function createTunnelLeaseConflictError({ provider, displayTarget, conflict }) {
+function createTunnelLeaseConflictError({ provider, displayTarget, conflict, livenessReason = "" }) {
   const holderPid = Number(conflict?.ownerPid) || 0;
   const holderInstance = String(conflict?.ownerInstanceId || conflict?.ownerMode || "other");
   const targetLabel = displayTarget || provider;
@@ -904,8 +969,75 @@ function createTunnelLeaseConflictError({ provider, displayTarget, conflict }) {
   err.cfEnteredTunnelRun = false;
   err.provider = provider;
   err.displayTarget = targetLabel;
+  err.livenessReason = String(livenessReason || "");
   err.conflict = conflict || null;
   return err;
+}
+
+function isSameLeaseOwnerRecord(rec, { ownerPid, ownerInstanceId, ownerDataDir }) {
+  if (!rec) return false;
+  if (Number(rec.ownerPid) !== ownerPid) return false;
+  if (ownerInstanceId || rec.ownerInstanceId) {
+    return String(rec.ownerInstanceId || "") === ownerInstanceId;
+  }
+  if (ownerDataDir && rec.ownerDataDir) {
+    return normalizeComparableDir(rec.ownerDataDir) === normalizeComparableDir(ownerDataDir);
+  }
+  return true;
+}
+
+function isSameLeaseInstanceRecord(rec, { ownerInstanceId, ownerDataDir }) {
+  if (!rec) return false;
+  if (ownerDataDir && rec.ownerDataDir) {
+    if (normalizeComparableDir(rec.ownerDataDir) !== normalizeComparableDir(ownerDataDir)) {
+      return false;
+    }
+    if (ownerInstanceId || rec.ownerInstanceId) {
+      return String(rec.ownerInstanceId || "") === ownerInstanceId;
+    }
+    return true;
+  }
+  if (ownerInstanceId && rec.ownerInstanceId) {
+    return String(rec.ownerInstanceId) === ownerInstanceId;
+  }
+  return false;
+}
+
+function inspectTunnelLeaseStatus({
+  coordDir,
+  keys = [],
+  owner = {},
+  inspectProcessFn = inspectProcessIdentity,
+  reclaimOrphanedSameInstance = true,
+} = {}) {
+  const cleanKeys = Array.from(new Set((Array.isArray(keys) ? keys : []).map((k) => String(k || "").trim()).filter(Boolean)));
+  if (!coordDir || cleanKeys.length === 0) {
+    return { available: true, conflicts: [] };
+  }
+  const ownerPid = Number(owner.pid) || process.pid;
+  const ownerInstanceId = String(owner.instanceId || "");
+  const ownerDataDir = owner.dataDir ? normalizeComparableDir(owner.dataDir) : "";
+  const livenessOpts = { inspectProcessFn };
+  const conflicts = [];
+  for (const key of cleanKeys) {
+    const filePath = buildTunnelLeaseFilePath(coordDir, key);
+    const existing = safeReadJson(filePath);
+    if (!existing) continue;
+    const liveness = evaluateTunnelLeaseLiveness(existing, livenessOpts);
+    if (!liveness.alive) continue;
+    if (isSameLeaseOwnerRecord(existing, { ownerPid, ownerInstanceId, ownerDataDir })) continue;
+    if (
+      reclaimOrphanedSameInstance &&
+      !liveness.ownerAlive &&
+      liveness.childAlive &&
+      liveness.childVerifiedTunnel &&
+      isSameLeaseInstanceRecord(existing, { ownerInstanceId, ownerDataDir })
+    ) {
+      continue;
+    }
+    conflicts.push({ resourceKey: key, conflict: existing, liveness });
+  }
+  return { available: conflicts.length === 0, conflicts };
 }
 
 function releaseTunnelLeaseFiles(files = [], token = "", opts = {}) {
@@ -959,34 +1091,8 @@ function acquireTunnelLease({
   const acquiredFiles = [];
   const livenessOpts = { inspectProcessFn };
 
-  const isSameOwner = (rec) => {
-    if (!rec) return false;
-    if (Number(rec.ownerPid) !== ownerPid) return false;
-    if (ownerInstanceId || rec.ownerInstanceId) {
-      return String(rec.ownerInstanceId || "") === ownerInstanceId;
-    }
-    if (ownerDataDir && rec.ownerDataDir) {
-      return path.resolve(String(rec.ownerDataDir)).toLowerCase() === ownerDataDir.toLowerCase();
-    }
-    return true;
-  };
-
-  const isSameInstanceIdentity = (rec) => {
-    if (!rec) return false;
-    if (ownerDataDir && rec.ownerDataDir) {
-      if (path.resolve(String(rec.ownerDataDir)).toLowerCase() !== ownerDataDir.toLowerCase()) {
-        return false;
-      }
-      if (ownerInstanceId || rec.ownerInstanceId) {
-        return String(rec.ownerInstanceId || "") === ownerInstanceId;
-      }
-      return true;
-    }
-    if (ownerInstanceId && rec.ownerInstanceId) {
-      return String(rec.ownerInstanceId) === ownerInstanceId;
-    }
-    return false;
-  };
+  const isSameOwner = (rec) => isSameLeaseOwnerRecord(rec, { ownerPid, ownerInstanceId, ownerDataDir });
+  const isSameInstanceIdentity = (rec) => isSameLeaseInstanceRecord(rec, { ownerInstanceId, ownerDataDir });
 
   for (const key of cleanKeys) {
     const filePath = buildTunnelLeaseFilePath(coordDir, key);
@@ -1036,7 +1142,7 @@ function acquireTunnelLease({
             handoff?.token && existing.token === handoff.token &&
             existing.ownerChildPid === handoff.pid && existing.ownerPid === handoff.ownerPid &&
             existing.ownerInstanceId === ownerInstanceId && ownerDataDir &&
-            path.resolve(existing.ownerDataDir || "") === ownerDataDir && !isPidAlive(existing.ownerPid);
+            normalizeComparableDir(existing.ownerDataDir) === normalizeComparableDir(ownerDataDir) && !isPidAlive(existing.ownerPid);
           if (isSameOwner(existing) || sameHandoff) {
             writeJsonAtomic(filePath, payload);
             acquiredFiles.push(filePath);
@@ -1063,7 +1169,12 @@ function acquireTunnelLease({
               ok: false,
               resourceKey: key,
               conflict: existing,
-              error: createTunnelLeaseConflictError({ provider, displayTarget, conflict: existing }),
+              error: createTunnelLeaseConflictError({
+                provider,
+                displayTarget,
+                conflict: existing,
+                livenessReason: liveness.reason,
+              }),
             };
           }
         }
@@ -1071,12 +1182,31 @@ function acquireTunnelLease({
           fs.rmSync(filePath, { force: true });
         } catch {}
         if (attempt === 1) {
+          const after = safeReadJson(filePath);
+          const canAtomicReplace =
+            !after ||
+            (existing?.token && after.token === existing.token && !liveness.alive) ||
+            !evaluateTunnelLeaseLiveness(after, livenessOpts).alive;
+          if (canAtomicReplace) {
+            try {
+              writeJsonAtomic(filePath, payload);
+              if (safeReadJson(filePath)?.token === token) {
+                acquiredFiles.push(filePath);
+                break;
+              }
+            } catch {}
+          }
           releaseTunnelLeaseFiles(acquiredFiles, token, livenessOpts);
           return {
             ok: false,
             resourceKey: key,
-            conflict: existing || null,
-            error: createTunnelLeaseConflictError({ provider, displayTarget, conflict: existing }),
+            conflict: after || existing || null,
+            error: createTunnelLeaseConflictError({
+              provider,
+              displayTarget,
+              conflict: after || existing,
+              livenessReason: liveness.reason,
+            }),
           };
         }
       }
@@ -1131,10 +1261,12 @@ module.exports = {
   buildFixedTunnelResourceKeys,
   buildTunnelLeaseFilePath,
   createTunnelLeaseConflictError,
+  defaultKillOrphanedChildPid,
   detectCtrlLaunchModifier,
   evaluateTunnelLeaseLiveness,
   inspectPortConflict,
   inspectProcessIdentity,
+  inspectTunnelLeaseStatus,
   isExcludedStickyPort,
   isPidAlive,
   isTunnelLeaseRecordAlive,

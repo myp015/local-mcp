@@ -129,7 +129,8 @@ test("cloudflare_auth fast reconnect skips list/create/route, invalidates delete
   const prevCmdLog = process.env.__FAKE_CF_CMD_LOG;
   const prevFastMode = process.env.__FAKE_CF_FAST_MODE;
 
-  const manager1 = new RuntimeManager(root, { dataDir: dir });
+  const coordDir = path.join(dir, "coord");
+  const manager1 = new RuntimeManager(root, { dataDir: dir, coordDir });
   manager1.cfConfigDir = cfDir;
   manager1.hasCloudflareCert = () => true;
   manager1.resolveCloudflaredBinary = () => process.execPath;
@@ -164,7 +165,7 @@ test("cloudflare_auth fast reconnect skips list/create/route, invalidates delete
 
     // 2. Fast Reconnect Path on restart/reconnect skips list/create/route completely and directly runs http2
     await rm(cmdLogPath, { force: true });
-    manager2 = new RuntimeManager(root, { dataDir: dir });
+    manager2 = new RuntimeManager(root, { dataDir: dir, coordDir });
     manager2.cfConfigDir = cfDir;
     manager2.hasCloudflareCert = () => true;
     manager2.resolveCloudflaredBinary = () => process.execPath;
@@ -215,7 +216,7 @@ test("cloudflare_auth fast reconnect skips list/create/route, invalidates delete
 
     // 5. Fresh manager with NO local tunnel cache: tunnel list failure throws retryable network error without calling tunnel create and WITHOUT clearing http2
     const cleanDir = await temporary(t);
-    manager3 = new RuntimeManager(root, { dataDir: cleanDir });
+    manager3 = new RuntimeManager(root, { dataDir: cleanDir, coordDir: path.join(cleanDir, "coord") });
     manager3.cfConfigDir = cfDir;
     manager3.hasCloudflareCert = () => true;
     manager3.resolveCloudflaredBinary = () => process.execPath;
@@ -455,4 +456,221 @@ test("tunnel reconnect exhaustion, unchanged-origin reload skip, hot-reload canc
     assert.ok(c.desktop.connect.statusLocalTunnelOffline, `${lang}: desktop.connect.statusLocalTunnelOffline`);
     assert.ok(c.desktop.connect.tunnelOfflineHint, `${lang}: desktop.connect.tunnelOfflineHint`);
   }
+});
+
+test("Windows inspectProcessIdentity falls back to tasklist on PowerShell timeout and defaultKillOrphanedChildPid waits for exit", async (t) => {
+  const coordMod = await import("../../src/core/instance-coordination.cjs");
+  const coord = coordMod.default || coordMod;
+  const tmpRoot = await temporary(t);
+  const coordDir = path.join(tmpRoot, "coord");
+  const dataDir = path.join(tmpRoot, "data-default");
+
+  const aliveProc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  t.after(() => {
+    try { aliveProc.kill("SIGKILL"); } catch {}
+  });
+
+  // 1. PowerShell timeout -> tasklist.exe reports unrelated process -> owner_pid_reused_name reclaims lease
+  const calls = [];
+  const reused = coord.inspectProcessIdentity(aliveProc.pid, {
+    platform: "win32",
+    execFileSyncFn: (bin) => {
+      calls.push(path.basename(String(bin)).toLowerCase());
+      if (/powershell/i.test(String(bin))) {
+        const err = new Error("ETIMEDOUT");
+        err.code = "ETIMEDOUT";
+        throw err;
+      }
+      return `"notepad.exe","${aliveProc.pid}","Console","1","10,240 K"\r\n`;
+    },
+  });
+  assert.deepEqual(reused, { alive: true, name: "notepad", startTimeMs: 0 });
+  assert.deepEqual(calls, ["powershell.exe", "tasklist.exe"]);
+
+  const cfMeta = coord.buildFixedTunnelResourceKeys({
+    provider: "cloudflare_auth",
+    hostname: "fallback.example.test",
+    cfTunnelId: "11111111-2222-4333-8444-555555555555",
+  });
+  const leasePath = coord.buildTunnelLeaseFilePath(coordDir, cfMeta.keys[0]);
+  await mkdir(path.dirname(leasePath), { recursive: true });
+  await writeFile(
+    leasePath,
+    JSON.stringify({
+      resourceKey: cfMeta.keys[0],
+      provider: "cloudflare_auth",
+      displayTarget: "fallback.example.test",
+      ownerPid: aliveProc.pid,
+      ownerProcName: "localmcp",
+      ownerChildPid: 0,
+      ownerInstanceId: "desktop:default",
+      ownerMode: "desktop",
+      ownerDataDir: dataDir,
+      token: "stale-timeout-tok",
+      acquiredAt: new Date(Date.now() - 120_000).toISOString(),
+      heartbeatAt: new Date(Date.now() - 120_000).toISOString(),
+    }),
+    "utf8"
+  );
+  const reclaimed = coord.acquireTunnelLease({
+    coordDir,
+    provider: "cloudflare_auth",
+    displayTarget: "fallback.example.test",
+    keys: cfMeta.keys,
+    owner: { pid: process.pid, instanceId: "desktop:default", dataDir, mode: "desktop" },
+    inspectProcessFn: (pid) =>
+      pid === aliveProc.pid
+        ? coord.inspectProcessIdentity(pid, {
+            platform: "win32",
+            execFileSyncFn: (bin) => {
+              if (/powershell/i.test(String(bin))) throw new Error("timeout");
+              return `"notepad.exe","${aliveProc.pid}","Console","1","10,240 K"\r\n`;
+            },
+          })
+        : { alive: true, name: "localmcp", startTimeMs: Date.now() - 1000 },
+  });
+  assert.equal(reclaimed.ok, true, "tasklist fallback must reclaim lease held by reused unrelated PID");
+  reclaimed.lease.release();
+
+  // 2. PowerShell timeout -> tasklist.exe reports INFO: No tasks -> alive: false
+  const dead = coord.inspectProcessIdentity(aliveProc.pid, {
+    platform: "win32",
+    execFileSyncFn: (bin) => {
+      if (/powershell/i.test(String(bin))) throw new Error("timeout");
+      return "INFO: No tasks are running which match the specified criteria.\r\n";
+    },
+  });
+  assert.deepEqual(dead, { alive: false, name: "", startTimeMs: 0 });
+
+  // 3. defaultKillOrphanedChildPid waits for bounded exit lag after taskkill instead of failing immediately
+  let checks = 0;
+  let taskkillCalled = false;
+  const killed = coord.defaultKillOrphanedChildPid(424242, {
+    platform: "win32",
+    waitMs: 400,
+    pollIntervalMs: 15,
+    isPidAliveFn: () => {
+      checks += 1;
+      return checks <= 3;
+    },
+    execFileSyncFn: (bin) => {
+      if (/taskkill/i.test(String(bin))) taskkillCalled = true;
+    },
+  });
+  assert.equal(taskkillCalled, true);
+  assert.equal(killed, true, "must wait for Windows handle teardown lag after taskkill");
+  assert.ok(checks >= 4, `expected polling checks >= 4, got ${checks}`);
+});
+
+test("fixed-tunnel conflict fallback to local suppresses bogus quick watchdog and auto-recovers once lease clears", async (t) => {
+  const coordMod = await import("../../src/core/instance-coordination.cjs");
+  const coord = coordMod.default || coordMod;
+  const tmpRoot = await temporary(t);
+  const coordDir = path.join(tmpRoot, "coord");
+  const dirA = path.join(tmpRoot, "holder");
+  const dirB = path.join(tmpRoot, "desktop");
+
+  const holderProc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  t.after(() => {
+    try { holderProc.kill("SIGKILL"); } catch {}
+  });
+
+  const hostname = "fixed-reconnect.example.test";
+  const keysMeta = coord.buildFixedTunnelResourceKeys({
+    provider: "cloudflare_auth",
+    hostname,
+  });
+  const holderLeaseRes = coord.acquireTunnelLease({
+    coordDir,
+    provider: "cloudflare_auth",
+    displayTarget: hostname,
+    keys: keysMeta.keys,
+    owner: {
+      pid: holderProc.pid,
+      instanceId: "desktop:default",
+      dataDir: dirA,
+      port: 24892,
+      mode: "desktop",
+    },
+  });
+  assert.equal(holderLeaseRes.ok, true);
+  t.after(() => holderLeaseRes.lease.release());
+
+  const mgr = new RuntimeManager(root, {
+    dataDir: dirB,
+    coordDir,
+    instanceId: "desktop:default",
+    reconnectDelaysMs: [15, 30],
+    reconnectJitterRatio: 0,
+    tunnelConflictRecoveryDelaysMs: [30, 50],
+    tunnelConflictRecoveryMaxAttempts: 10,
+    allowQuickFallbackOnConflict: true,
+    hasActiveTunInterface: () => false,
+  });
+  t.after(() => mgr.dispose());
+
+  let reloadCalls = 0;
+  let quickAttempts = 0;
+  let fixedSuccesses = 0;
+  mgr.settings.connectionMode = "tunnel";
+  mgr.settings.tunnelProvider = "cloudflare_auth";
+  mgr.settings.cfAuthHostname = hostname;
+  mgr.settings.cfAuthTunnelName = "mcp-local-control";
+  mgr.activeProvider = "cloudflare_auth";
+  mgr.sessionPort = 24892;
+  mgr.sessionSecret = "sec-lease-recover";
+  mgr.publicOrigin = `https://${hostname}`;
+  mgr.phase = "connected";
+  mgr.generation = 1;
+  mgr.resolveCloudflaredBinary = () => process.execPath;
+  mgr.killTunnelOnly = async () => {
+    mgr.releaseActiveTunnelLease();
+    mgr.tunnelChild = null;
+  };
+  mgr.notifyBackendReload = async () => {
+    reloadCalls += 1;
+    return true;
+  };
+  mgr._connectSingleTunnelProvider = async (candidate) => {
+    if (candidate === "cloudflare_quick") {
+      quickAttempts += 1;
+      throw new Error('Streamable HTTP error: Error POSTing to endpoint: {"success":false,"result":null,"errors":[{"code":10005,"message":"Method Not Allowed"}]}');
+    }
+    const lease = mgr.acquireFixedTunnelLease("cloudflare_auth", { hostname, cfTunnelName: "mcp-local-control" }, mgr.sessionPort);
+    assert.ok(lease);
+    fixedSuccesses += 1;
+    return `https://${hostname}`;
+  };
+
+  // Trigger reconnect while live holder holds the fixed-tunnel lease and quick fallback fails with 10005
+  mgr.scheduleTunnelReconnect(1, "cloudflare_auth", "ready_connections_zero");
+  await delay(100);
+
+  assert.equal(quickAttempts, 1);
+  assert.equal(mgr.phase, "connected");
+  assert.equal(mgr.activeProvider, "local");
+  assert.equal(mgr.sessionForcedLocal, true);
+  assert.equal(mgr.tunnelWatchdogTimer, null, "local conflict fallback must NOT start bogus cloudflare_quick watchdog");
+  assert.equal(existsSync(holderLeaseRes.lease.files[0]), true, "live holder lease must stay untouched");
+  assert.equal(fixedSuccesses, 0);
+  assert.ok(mgr.tunnelConflictRecoveryTimer || mgr.tunnelConflictRecoveryInFlight, "conflict recovery timer must be armed");
+
+  // Once holder releases its fixed-tunnel lease, recovery timer automatically exits local-only and restores cloudflare_auth
+  holderLeaseRes.lease.release();
+  for (let i = 0; i < 40 && mgr.activeProvider !== "cloudflare_auth"; i += 1) {
+    await delay(25);
+  }
+  assert.equal(mgr.sessionForcedLocal, false, "sessionForcedLocal must clear after lease recovery");
+  assert.equal(mgr.tunnelConflictNotice, null, "tunnelConflictNotice must clear after lease recovery");
+  assert.equal(mgr.activeProvider, "cloudflare_auth");
+  assert.equal(mgr.publicOrigin, `https://${hostname}`);
+  assert.equal(fixedSuccesses, 1);
+  assert.ok(reloadCalls >= 2, "must reload backend on downgrade to local and on recovery to cloudflare_auth");
+  assert.ok(mgr.tunnelWatchdogTimer, "cloudflare_auth watchdog must resume after recovery");
 });

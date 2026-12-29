@@ -64,6 +64,7 @@ const {
   acquireTunnelLease,
   buildFixedTunnelResourceKeys,
   inspectPortConflict,
+  inspectTunnelLeaseStatus,
   listLiveInstances,
   pickAvailablePort,
   probeLocalMcpHealth,
@@ -880,6 +881,16 @@ class RuntimeManager extends EventEmitter {
     this.activeTunnelLease = null;
     this.tunnelConflictNotice = null;
     this.sessionForcedLocal = false;
+    this.tunnelConflictRecoveryTimer = null;
+    this.tunnelConflictRecoveryAttempt = 0;
+    this.tunnelConflictRecoveryInFlight = false;
+    this.tunnelConflictRecoveryTargetProvider = "";
+    this.tunnelConflictRecoveryDelaysMs =
+      Array.isArray(options.tunnelConflictRecoveryDelaysMs) && options.tunnelConflictRecoveryDelaysMs.length
+        ? options.tunnelConflictRecoveryDelaysMs.map((n) => Math.max(10, Number(n) || 15000))
+        : [15_000, 30_000, 60_000, 120_000, 180_000];
+    this.tunnelConflictRecoveryMaxAttempts =
+      Number(options.tunnelConflictRecoveryMaxAttempts) > 0 ? Number(options.tunnelConflictRecoveryMaxAttempts) : 20;
     this.bundledAppDir = options.bundledAppDir || process.env.LOCAL_MCP_BUNDLED_APP_DIR || rootDir;
     this.dataDir = options.dataDir || rootDir;
     this.binDir = options.binDir || "";
@@ -6680,6 +6691,7 @@ class RuntimeManager extends EventEmitter {
       this.clearErrorRecovery();
     }
     this.stopTunnelWatchdog();
+    this.clearTunnelConflictRecovery();
     this.reconnectAttempt = 0;
     this.reconnectWaitSec = 0;
     this.tunnelConflictNotice = null;
@@ -6851,8 +6863,11 @@ class RuntimeManager extends EventEmitter {
         this.saveSettings({ everConnected: true });
       }
       this.ensureBackendSse(port, secret);
-      if (!this.isSessionLocalMode()) {
+      if (!this.isSessionLocalMode() && this.activeProvider !== "local") {
+        this.clearTunnelConflictRecovery();
         this.startTunnelWatchdog(gen);
+      } else if (this.sessionForcedLocal && this.tunnelConflictNotice && this.settings.connectionMode !== "local") {
+        this.scheduleTunnelConflictRecovery(gen, this.tunnelConflictNotice.provider || this.settings.tunnelProvider);
       }
       this.writeAppLog("info", `Session ready on ${origin} (${this.activeProvider})`);
       this.emitState();
@@ -6882,6 +6897,7 @@ class RuntimeManager extends EventEmitter {
 
   async stopSession() {
     this.clearErrorRecovery();
+    this.clearTunnelConflictRecovery();
     this.clearBackendRestartTimer();
     this.backendCrashRestartTimestamps = [];
     if (
@@ -9039,7 +9055,10 @@ class RuntimeManager extends EventEmitter {
 
   async connectAndVerifyTunnel(provider, gen, port, secret) {
     const handleConflictFallback = async (conflictErr) => {
-      this.writeAppLog("warn", `Fixed tunnel lease conflict: ${conflictErr.message}`);
+      this.writeAppLog(
+        "warn",
+        `Fixed tunnel lease conflict (reason=${conflictErr?.livenessReason || "unknown"}): ${conflictErr.message}`
+      );
       await this.killTunnelOnly();
       if (this.generation !== gen) return "";
       if (this.allowQuickFallbackOnConflict) {
@@ -10116,7 +10135,12 @@ class RuntimeManager extends EventEmitter {
         this.phase = "connected";
         this.phaseDetail = "";
         this.errorMessage = "";
-        this.startTunnelWatchdog(gen);
+        if (!this.isSessionLocalMode() && nextProvider !== "local") {
+          this.clearTunnelConflictRecovery();
+          this.startTunnelWatchdog(gen);
+        } else if (this.sessionForcedLocal && this.tunnelConflictNotice && this.settings.connectionMode !== "local") {
+          this.scheduleTunnelConflictRecovery(gen, this.tunnelConflictNotice.provider || targetMode);
+        }
         this.writeAppLog(
           "info",
           `Tunnel auto-reconnected on ${origin} (${this.activeProvider})${originOrProviderChanged ? "" : " (origin unchanged; skipped backend reload)"}`
@@ -10169,6 +10193,138 @@ class RuntimeManager extends EventEmitter {
       });
     }, waitMs);
     this.errorRecoveryTimer.unref?.();
+  }
+
+  getFixedTunnelLeaseSpec(provider) {
+    const target = String(provider || "").trim();
+    if (target === "cloudflare_auth") {
+      const hostname = String(this.settings.cfAuthHostname || "").trim();
+      const tunnelName = String(this.settings.cfAuthTunnelName || "mcp-local-control").trim() || "mcp-local-control";
+      const cached = hostname ? this.getReusableCloudflareAuthTunnelState(tunnelName, hostname) : null;
+      return buildFixedTunnelResourceKeys({
+        provider: target,
+        hostname,
+        cfTunnelName: tunnelName,
+        ...(cached?.tunnelId ? { cfTunnelId: cached.tunnelId } : {}),
+      });
+    }
+    if (target === "frp_custom") {
+      return buildFixedTunnelResourceKeys({
+        provider: target,
+        frpServerAddr: this.settings.frpServerAddr,
+        frpServerPort: this.settings.frpServerPort,
+        frpProxyType: this.settings.frpProxyType,
+        frpRemotePort: this.settings.frpRemotePort,
+        frpCustomDomain: this.settings.frpCustomDomain,
+        frpSubdomain: this.settings.frpSubdomain,
+        frpPublicUrl: this.settings.frpPublicUrl,
+      });
+    }
+    if (target === "tailscale_funnel") {
+      return buildFixedTunnelResourceKeys({
+        provider: target,
+        tsHostname: this.getEffectiveTsfunnelHostname(),
+        tsStateDir: this.tsfunnelStateDir,
+      });
+    }
+    return { provider: target, keys: [], displayTarget: "" };
+  }
+
+  clearTunnelConflictRecovery() {
+    if (this.tunnelConflictRecoveryTimer) {
+      clearTimeout(this.tunnelConflictRecoveryTimer);
+      this.tunnelConflictRecoveryTimer = null;
+    }
+    this.tunnelConflictRecoveryAttempt = 0;
+    this.tunnelConflictRecoveryTargetProvider = "";
+  }
+
+  scheduleTunnelConflictRecovery(gen, targetProvider) {
+    if (
+      this.disposed ||
+      this.generation !== gen ||
+      !this.sessionForcedLocal ||
+      !this.tunnelConflictNotice ||
+      this.settings.connectionMode === "local"
+    ) {
+      return;
+    }
+    const provider = String(targetProvider || this.tunnelConflictNotice.provider || "").trim();
+    if (!provider || provider === "local") return;
+    if (this.tunnelConflictRecoveryAttempt >= this.tunnelConflictRecoveryMaxAttempts) {
+      this.writeAppLog(
+        "warn",
+        `[Watchdog] Fixed tunnel conflict recovery reached max attempts (${this.tunnelConflictRecoveryMaxAttempts}); staying in local-only mode`
+      );
+      return;
+    }
+    if (this.tunnelConflictRecoveryTimer) {
+      clearTimeout(this.tunnelConflictRecoveryTimer);
+      this.tunnelConflictRecoveryTimer = null;
+    }
+    this.tunnelConflictRecoveryTargetProvider = provider;
+    const delays = this.tunnelConflictRecoveryDelaysMs;
+    const waitMs = delays[Math.min(this.tunnelConflictRecoveryAttempt, delays.length - 1)];
+    this.tunnelConflictRecoveryAttempt += 1;
+    this.tunnelConflictRecoveryTimer = setTimeout(() => {
+      this.tunnelConflictRecoveryTimer = null;
+      void this.checkTunnelConflictRecovery(gen, "conflict_recovery_timer");
+    }, waitMs);
+    this.tunnelConflictRecoveryTimer.unref?.();
+  }
+
+  async checkTunnelConflictRecovery(gen = this.generation, trigger = "conflict_recovery_timer") {
+    if (
+      this.disposed ||
+      this.generation !== gen ||
+      this.tunnelConflictRecoveryInFlight ||
+      !this.sessionForcedLocal ||
+      !this.tunnelConflictNotice ||
+      this.settings.connectionMode === "local" ||
+      this.phase !== "connected"
+    ) {
+      return { checked: false, skipped: true };
+    }
+    const targetProvider = String(
+      this.tunnelConflictRecoveryTargetProvider || this.tunnelConflictNotice.provider || ""
+    ).trim();
+    const spec = this.getFixedTunnelLeaseSpec(targetProvider);
+    if (!spec || !spec.keys.length) {
+      this.clearTunnelConflictRecovery();
+      return { checked: false, skipped: true, reason: "no_lease_keys" };
+    }
+    this.tunnelConflictRecoveryInFlight = true;
+    try {
+      const status = inspectTunnelLeaseStatus({
+        coordDir: this.coordDir,
+        keys: spec.keys,
+        owner: {
+          pid: process.pid,
+          instanceId: this.instanceId || "desktop:default",
+          dataDir: this.dataDir,
+        },
+      });
+      if (this.disposed || this.generation !== gen || !this.sessionForcedLocal) {
+        return { checked: false, aborted: true };
+      }
+      if (!status.available) {
+        this.scheduleTunnelConflictRecovery(gen, targetProvider);
+        return { checked: true, recovered: false, conflicts: status.conflicts };
+      }
+      this.writeAppLog(
+        "info",
+        `[Watchdog] Fixed tunnel lease cleared (${targetProvider}, trigger=${trigger}); recovering from local-only conflict downgrade`
+      );
+      this.clearTunnelConflictRecovery();
+      this.sessionForcedLocal = false;
+      this.tunnelConflictNotice = null;
+      this.reconnectAttempt = 0;
+      this.reconnectWaitSec = 0;
+      this.scheduleTunnelReconnect(gen, targetProvider, "固定隧道租约已释放，自动恢复公网连接");
+      return { checked: true, recovered: true, targetProvider };
+    } finally {
+      this.tunnelConflictRecoveryInFlight = false;
+    }
   }
 
   async triggerAutoRecoveryFromError(trigger = "error_recovery_timer") {
@@ -11425,7 +11581,8 @@ class RuntimeManager extends EventEmitter {
       this.disposed ||
       this.generation !== gen ||
       this.phase !== "connected" ||
-      this.settings.connectionMode === "local" ||
+      this.isSessionLocalMode() ||
+      this.activeProvider === "local" ||
       !this.publicOrigin
     ) {
       return;
@@ -11471,7 +11628,8 @@ class RuntimeManager extends EventEmitter {
       this.generation !== gen ||
       this.tunnelWatchdogRunToken !== token ||
       this.phase !== "connected" ||
-      this.settings.connectionMode === "local" ||
+      this.isSessionLocalMode() ||
+      this.activeProvider === "local" ||
       !this.publicOrigin
     ) {
       return;
@@ -11493,7 +11651,8 @@ class RuntimeManager extends EventEmitter {
       this.generation !== gen ||
       this.tunnelWatchdogRunToken !== token ||
       this.phase !== "connected" ||
-      this.settings.connectionMode === "local" ||
+      this.isSessionLocalMode() ||
+      this.activeProvider === "local" ||
       !this.publicOrigin;
 
     if (isStale()) {
@@ -11661,7 +11820,8 @@ class RuntimeManager extends EventEmitter {
     if (
       this.disposed ||
       this.phase !== "connected" ||
-      this.settings.connectionMode === "local" ||
+      this.isSessionLocalMode() ||
+      this.activeProvider === "local" ||
       !this.publicOrigin
     ) {
       return { checked: false, skipped: true, reason: "not_connected" };
@@ -11701,6 +11861,11 @@ class RuntimeManager extends EventEmitter {
       return { handled: false, reason: "local_mode" };
     }
     if (this.phase === "connected") {
+      if (this.sessionForcedLocal && this.tunnelConflictNotice) {
+        this.tunnelConflictRecoveryAttempt = 0;
+        const recoveryRes = await this.checkTunnelConflictRecovery(this.generation, trigger);
+        return { handled: true, phase: this.phase, conflictRecovery: recoveryRes };
+      }
       const checkRes = await this.triggerTunnelHealthCheck(trigger);
       return { handled: true, phase: this.phase, checkRes };
     }
@@ -14039,6 +14204,7 @@ class RuntimeManager extends EventEmitter {
     }
     this._downloadAbortController = null;
     this.clearErrorRecovery();
+    this.clearTunnelConflictRecovery();
     this.stopTunnelWatchdog();
     if (this.hotSwapTimer) {
       clearTimeout(this.hotSwapTimer);
