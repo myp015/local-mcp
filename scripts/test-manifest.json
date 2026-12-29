@@ -114,6 +114,7 @@
   "scripts/tests/i18n-coverage.test.js",
   "scripts/tests/idle-perf-top5.test.js",
   "scripts/tests/linux-desktop.test.js",
+  "scripts/tests/mac-desktop.test.js",
   "scripts/tests/mcp-multidevice-gateway.test.js",
   "scripts/tests/mcp-registry.test.js",
   "scripts/tests/message-cache-db.test.js",

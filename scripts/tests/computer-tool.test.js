@@ -89,6 +89,7 @@ function makeUnitDeps(platform = "win32", extra = {}) {
   const execCalls = [];
   const sleeps = [];
   const tool = createComputerTool({
+    readDesktop: async () => ({ state: "unlocked" }),
     config,
     auth,
     inspect: rec("inspect"),
