@@ -811,7 +811,7 @@ export function resolveSessionTaskCalibration(agentHub, scheduleTaskInspectRecon
       const updatedAfterBaseline =
         baselineMtime > 0
           ? diskMtimeMs > baselineMtime
-          : dispatchedAtMs > 0 && diskMtimeMs > dispatchedAtMs;
+          : dispatchedAtMs > 0 && Math.floor(diskMtimeMs) > dispatchedAtMs;
       const completedOnDisk = Boolean(
         authTask.status === "working" && authTask.engine !== "antigravity" && existing && existing._logTerminalDone && existing.status === "ready" && updatedAfterBaseline
       );

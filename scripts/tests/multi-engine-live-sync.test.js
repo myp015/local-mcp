@@ -11,6 +11,7 @@ import { createOpenCodeAdapter } from "../../src/agents/providers/opencode.js";
 import { AgentStore } from "../../src/agents/store.js";
 import { createRuntimeConfig } from "../../src/core/config.js";
 import { createSessionStreamManager } from "../../src/ui/session-stream.js";
+import { resolveSessionTaskCalibration } from "../../src/ui/sessions/controller-helpers.js";
 import { createSessionController } from "../../src/ui/sessions/controller.js";
 import { mergeDshLiveRecordsIntoSession } from "../../src/ui/sessions/dsh.js";
 import { mergeLiveTaskOverlayIntoSession } from "../../src/ui/sessions/live-task-overlay.js";
@@ -221,6 +222,9 @@ test("Universal Turn 2+ live task overlay streams non-ACP outputs onto disk-back
     ].join("\n") + "\n",
     "utf8"
   );
+  // Keep Turn 1 strictly older than Turn 2 createTask() so same-millisecond clocks do not race.
+  const pastTurn1 = new Date(Date.now() - 5000);
+  fs.utimesSync(jsonlPath, pastTurn1, pastTurn1);
 
   const store = new AgentStore(path.join(tmpHome, "agent-store"), { homeDir: tmpHome });
   const task = store.createTask({
@@ -284,6 +288,28 @@ test("Universal Turn 2+ live task overlay streams non-ACP outputs onto disk-back
   assert.equal(deduped.applied, true);
   const userMatches = deduped.session.timeline.filter((it) => it.kind === "user" && it.text === "第二轮实时流式任务");
   assert.equal(userMatches.length, 1);
+
+  // NTFS sub-millisecond mtime in the same integer millisecond as dispatchedAtMs must not trip waiting.
+  const sameMs = Date.now();
+  const sameMsTask = store.createTask({
+    engine: "claude",
+    sessionId: "claude-sess-subms",
+    prompt: "同毫秒测试",
+    cwd: tmpHome,
+    status: "working",
+    transport: "claude_stream_json",
+  });
+  sameMsTask.createdAt = new Date(sameMs).toISOString();
+  sameMsTask.lastUpdatedAt = new Date(sameMs).toISOString();
+  sameMsTask.dispatchedAtMs = sameMs;
+  const subMsCal = resolveSessionTaskCalibration(
+    mockHub,
+    () => sameMsTask,
+    [sameMsTask],
+    { desktopRunning: false },
+    { status: "ready", _logTerminalDone: true, sourceMtimeMs: sameMs + 0.75, updatedAt: new Date(sameMs).toISOString() }
+  );
+  assert.equal(subMsCal.effStatus, "running");
 });
 
 test("session-stream pushes live RPC deltas for dsh: and opencode: while disk files remain frozen", async (t) => {
