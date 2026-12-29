@@ -85,9 +85,20 @@ export function mapBotRuntimeToAvatarState({
   now = Date.now(),
   doneWindowMs = 30000,
 } = {}) {
-  const deliveryStatus = String(delivery?.status || "").toLowerCase();
-  const taskStatus = String(task?.status || "").toLowerCase();
+  const isStaleDelivery =
+    Number.isInteger(runtime?.pointerRevision) &&
+    Number.isInteger(delivery?.pointer_revision) &&
+    delivery.pointer_revision < runtime.pointerRevision;
+  const effectiveDelivery = isStaleDelivery ? null : delivery;
+  const effectiveTask = isStaleDelivery ? null : task;
+  const deliveryStatus = String(effectiveDelivery?.status || "").toLowerCase();
+  const taskStatus = String(effectiveTask?.status || "").toLowerCase();
   const sessionStatus = String(session?.status || "").toLowerCase();
+  const activeSession =
+    sessionStatus === "running" ||
+    sessionStatus === "busy" ||
+    sessionStatus === "working" ||
+    sessionStatus === "waiting";
   const memberStatus = String(member?.status || "").toLowerCase();
   const memberPhase = String(member?.telemetry?.phase || "").toLowerCase();
   const extStatus = String(external?.status || "").toLowerCase();
@@ -100,10 +111,12 @@ export function mapBotRuntimeToAvatarState({
     bot?.enabled === false ||
     extStatus === "revoked" ||
     extStatus === "disabled" ||
-    deliveryStatus === "failed" ||
-    deliveryStatus === "cancelled" ||
-    taskStatus === "failed" ||
-    taskStatus === "cancelled" ||
+    (!activeSession && (
+      deliveryStatus === "failed" ||
+      deliveryStatus === "cancelled" ||
+      taskStatus === "failed" ||
+      taskStatus === "cancelled"
+    )) ||
     sessionStatus === "error" ||
     sessionStatus === "failed" ||
     memberStatus === "error" ||
@@ -115,14 +128,14 @@ export function mapBotRuntimeToAvatarState({
     return "blocked";
   }
 
-  const taskWaiting = taskStatus === "input_required" && !isResultVerificationOnlyTask(task);
+  const taskWaiting = taskStatus === "input_required" && !isResultVerificationOnlyTask(effectiveTask);
   if (
     taskWaiting ||
     sessionStatus === "waiting" ||
     sessionStatus === "input_required" ||
     memberStatus === "waiting" ||
     deliveryStatus === "queued" ||
-    (deliveryStatus === "running" && !delivery?.task_id) ||
+    (deliveryStatus === "running" && !effectiveDelivery?.task_id) ||
     pending === "uncertain" ||
     privacyPending ||
     (bot?.runtimeKind === "external" &&
@@ -147,7 +160,7 @@ export function mapBotRuntimeToAvatarState({
   }
 
   if (
-    (deliveryStatus === "running" && Boolean(delivery?.task_id)) ||
+    (deliveryStatus === "running" && Boolean(effectiveDelivery?.task_id)) ||
     taskStatus === "working" ||
     taskStatus === "running" ||
     sessionStatus === "running" ||
@@ -161,7 +174,7 @@ export function mapBotRuntimeToAvatarState({
     return "working";
   }
 
-  const updatedAt = Number(delivery?.updated_at || external?.inboxUpdatedAt || 0);
+  const updatedAt = Number(effectiveDelivery?.updated_at || external?.inboxUpdatedAt || 0);
   if (
     taskStatus === "completed" ||
     sessionStatus === "done" ||

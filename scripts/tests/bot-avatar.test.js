@@ -119,6 +119,92 @@ test("bot avatar validation, upload magic bytes, and bot_runtime state mapping",
   }
 });
 
+test("stale pointer deliveries and healthy active sessions do not falsely report blocked", () => {
+  const now = 1_000_000;
+  assert.equal(
+    mapBotRuntimeToAvatarState({
+      bot: { enabled: true },
+      runtime: { pointerRevision: 2 },
+      delivery: { status: "failed", pointer_revision: 1, task_id: "t-old" },
+      task: { status: "failed" },
+      session: { status: "running" },
+      now,
+    }),
+    "working"
+  );
+  assert.equal(
+    mapBotRuntimeToAvatarState({
+      bot: { enabled: true },
+      runtime: { pointerRevision: 2 },
+      delivery: { status: "failed", pointer_revision: 1, task_id: "t-old" },
+      task: { status: "failed" },
+      session: { status: "ready" },
+      now,
+    }),
+    "idle"
+  );
+  assert.equal(
+    mapBotRuntimeToAvatarState({
+      bot: { enabled: true },
+      runtime: { pointerRevision: 2 },
+      delivery: { status: "completed", pointer_revision: 1, updated_at: now - 1000 },
+      session: { status: "ready" },
+      now,
+    }),
+    "idle"
+  );
+  assert.equal(
+    mapBotRuntimeToAvatarState({
+      bot: { enabled: true },
+      runtime: { pointerRevision: 2 },
+      delivery: { status: "failed", pointer_revision: 2, task_id: "t-cur" },
+      task: { status: "failed" },
+      session: { status: "running" },
+      now,
+    }),
+    "working"
+  );
+  assert.equal(
+    mapBotRuntimeToAvatarState({
+      bot: { enabled: true },
+      runtime: { pointerRevision: 2 },
+      delivery: { status: "cancelled", pointer_revision: 2 },
+      session: { status: "waiting" },
+      now,
+    }),
+    "waiting"
+  );
+  assert.equal(
+    mapBotRuntimeToAvatarState({
+      bot: { enabled: true },
+      runtime: { pointerRevision: 2 },
+      delivery: { status: "failed", pointer_revision: 2 },
+      session: { status: "ready" },
+      now,
+    }),
+    "blocked"
+  );
+  assert.equal(
+    mapBotRuntimeToAvatarState({
+      bot: { enabled: true },
+      runtime: { pointerRevision: 2 },
+      delivery: { status: "failed", pointer_revision: 2 },
+      session: { status: "" },
+      now,
+    }),
+    "blocked"
+  );
+  assert.equal(
+    mapBotRuntimeToAvatarState({
+      bot: { enabled: false },
+      runtime: { pointerRevision: 2 },
+      session: { status: "running" },
+      now,
+    }),
+    "blocked"
+  );
+});
+
 test("external bot form collapses advanced settings and allows 1-click signal_poll defaults", () => {
   const caps = externalBotCapabilities({
     ok: true,
