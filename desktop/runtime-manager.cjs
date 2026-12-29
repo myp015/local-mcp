@@ -12408,16 +12408,32 @@ class RuntimeManager extends EventEmitter {
   async workbenchApiRequest({ method = "GET", pathname = "", body = null } = {}) {
     const allowedPaths = new Set(["/api/ui/policy", "/api/ui/preferences", "/api/ui/questions"]);
     const cleanPath = String(pathname || "").trim();
-    if (!allowedPaths.has(cleanPath)) {
-      return { ok: false, error: "Unsupported workbench API path" };
-    }
     const cleanMethod = ["GET", "POST", "PUT"].includes(String(method || "GET").toUpperCase())
       ? String(method || "GET").toUpperCase()
       : "GET";
+    const peerConnInfoMatch = /^\/api\/peers\/([^/?#\\]+)\/ui\/connection-info$/.exec(cleanPath);
+    let isAllowedPeerConnInfo = false;
+    if (peerConnInfoMatch && cleanMethod === "GET") {
+      try {
+        const decodedPeerId = decodeURIComponent(peerConnInfoMatch[1]);
+        isAllowedPeerConnInfo = Boolean(
+          decodedPeerId &&
+            decodedPeerId !== "." &&
+            decodedPeerId !== ".." &&
+            !/[\/\\?#\x00-\x1f\x7f]/.test(decodedPeerId)
+        );
+      } catch {
+        isAllowedPeerConnInfo = false;
+      }
+    }
+    if (!allowedPaths.has(cleanPath) && !isAllowedPeerConnInfo) {
+      return { ok: false, error: "Unsupported workbench API path" };
+    }
     const wb = await this.ensureDesktopWorkbench();
     if (!wb?.ready || !wb.port || !wb.uiToken) {
       return { ok: false, error: "Desktop workbench backend is unavailable" };
     }
+    const timeoutMs = isAllowedPeerConnInfo ? 15000 : 5000;
     try {
       const res = await fetch(`http://127.0.0.1:${wb.port}${cleanPath}`, {
         method: cleanMethod,
@@ -12427,10 +12443,16 @@ class RuntimeManager extends EventEmitter {
           ...(cleanMethod !== "GET" ? { "Content-Type": "application/json" } : {}),
         },
         ...(cleanMethod !== "GET" && body !== null ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       const data = await res.json().catch(() => ({}));
-      return { ok: res.ok && data?.ok !== false, status: res.status, ...data };
+      const peerDeviceId = String(res.headers.get("x-localmcp-peer-device") || "").trim();
+      return {
+        ok: res.ok && data?.ok !== false,
+        status: res.status,
+        ...(peerDeviceId ? { peerDeviceId } : {}),
+        ...data,
+      };
     } catch (err) {
       return { ok: false, error: err?.message || String(err) };
     }

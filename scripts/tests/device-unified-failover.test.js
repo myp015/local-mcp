@@ -183,3 +183,55 @@ test("4. Backend direct-session endpoint and Android/Web failover wiring exist",
   assert.doesNotMatch(webApp.slice(syncStart, syncEnd), /\/ui\/connection-info/);
   assert.match(webApp, /tryFailoverToOnlineDevice/);
 });
+
+test("5. Desktop workbenchApiRequest allows GET /api/peers/:id/ui/connection-info and rejects unsafe paths/methods", async () => {
+  const { createRequire } = await import("node:module");
+  const http = await import("node:http");
+  const require = createRequire(import.meta.url);
+  const { RuntimeManager } = require("../../desktop/runtime-manager.cjs");
+
+  const calls = [];
+  const stubServer = http.createServer((req, res) => {
+    calls.push({ method: req.method, url: req.url, auth: req.headers.authorization });
+    res.writeHead(200, {
+      "content-type": "application/json",
+      "x-localmcp-peer-device": "and_v2359a",
+    });
+    res.end(JSON.stringify({ ok: true, deviceId: "and_v2359a", url: "https://phone.example/mcp?secret-key=k1", secretKey: "k1" }));
+  });
+  await new Promise((resolve) => stubServer.listen(0, "127.0.0.1", resolve));
+  const { port } = stubServer.address();
+
+  try {
+    const fakeRuntime = {
+      ensureDesktopWorkbench: async () => ({ ready: true, port, uiToken: "owner_tok_test" }),
+    };
+    const invoke = (payload) => RuntimeManager.prototype.workbenchApiRequest.call(fakeRuntime, payload);
+
+    const okRes = await invoke({ method: "GET", pathname: "/api/peers/and_v2359a/ui/connection-info" });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.deviceId, "and_v2359a");
+    assert.equal(okRes.peerDeviceId, "and_v2359a");
+    assert.equal(okRes.secretKey, "k1");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].auth, "Bearer owner_tok_test");
+
+    // Unsafe methods and traversal/query paths must be rejected before hitting backend
+    for (const bad of [
+      { method: "POST", pathname: "/api/peers/and_v2359a/ui/connection-info" },
+      { method: "PUT", pathname: "/api/peers/and_v2359a/ui/connection-info" },
+      { method: "GET", pathname: "/api/peers/../ui/connection-info" },
+      { method: "GET", pathname: "/api/peers/%2e%2e/ui/connection-info" },
+      { method: "GET", pathname: "/api/peers/a%2Fb/ui/connection-info" },
+      { method: "GET", pathname: "/api/peers/and_v2359a/ui/connection-info?x=1" },
+      { method: "GET", pathname: "/api/peers/and_v2359a/ui/sessions" },
+    ]) {
+      const rejected = await invoke(bad);
+      assert.equal(rejected.ok, false, `expected rejection for ${JSON.stringify(bad)}`);
+      assert.equal(rejected.error, "Unsupported workbench API path");
+    }
+    assert.equal(calls.length, 1);
+  } finally {
+    await new Promise((resolve) => stubServer.close(resolve));
+  }
+});

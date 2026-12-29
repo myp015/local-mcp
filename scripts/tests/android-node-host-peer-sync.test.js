@@ -43,7 +43,7 @@ const {
 
 const ANDROID_SHELL_ORIGIN = "https://appassets.androidplatform.net";
 
-function createTestHubServer(tmpDir, { connectionMode = "tunnel" } = {}) {
+function createTestHubServer(tmpDir, { connectionMode = "tunnel", peerLinkStates = null } = {}) {
   const secretKey = "hub_owner_secret_for_sync_test";
   const config = createRuntimeConfig({
     cwd: tmpDir,
@@ -67,8 +67,9 @@ function createTestHubServer(tmpDir, { connectionMode = "tunnel" } = {}) {
   const audit = createAuditLogger({ auditDir: config.state.auditDir });
   const lanDiscovery = createLanDiscovery({ config, peerStore });
   const pingedIds = [];
+  const linkStatesMap = peerLinkStates && typeof peerLinkStates === "object" ? peerLinkStates : {};
   const transportStub = {
-    listPeerLinkStates: () => ({}),
+    listPeerLinkStates: () => linkStatesMap,
     pingPeer: async (deviceId) => {
       pingedIds.push(deviceId);
       return { ok: false, connected: false, error: "stub" };
@@ -1732,6 +1733,121 @@ test("Stage 2: transfer_file <-> phone_files 512KB chunked bridge covers all top
   } finally {
     await new Promise((resolve) => phoneA.server.close(resolve));
     await new Promise((resolve) => phoneB.server.close(resolve));
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("GET /api/peers/:id/ui/connection-info serves Android mobile-node URL/key for owner, refreshes live publicUrl, and rejects revoked token or peer caller", async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "lmcp-node-conninfo-"));
+  const nodeId = "and_v2359a_01";
+  const nodeSecret = "mobile_node_secret_key_abcdef123456";
+  let livePublicUrl = "https://silent-hawk-131530af.tunnl.gg";
+  let expectedAuthSecret = nodeSecret;
+
+  const mockPhone = http.createServer((req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/api/peer/status") {
+      const provided = String(req.headers["x-secret-key"] || "").trim();
+      if (!provided || provided !== expectedAuthSecret) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          deviceId: nodeId,
+          serverName: "V2359A",
+          platform: "android",
+          publicUrl: livePublicUrl,
+        })
+      );
+      return;
+    }
+    res.writeHead(404, { "content-type": "text/plain" });
+    res.end("404 page not found");
+  });
+
+  const phoneAddr = await listen(mockPhone);
+  const hub = createTestHubServer(tmpDir, {
+    connectionMode: "tunnel",
+    peerLinkStates: { [nodeId]: { connected: true, status: "online", tier: "lan", rttMs: 8 } },
+  });
+  const hubAddr = await listen(hub.server);
+  try {
+    hub.peerStore.upsertPeer({
+      deviceId: nodeId,
+      alias: "V2359A",
+      platform: "android",
+      role: "mobile-node",
+      contactType: "device",
+      permission: "full",
+      outboundToken: nodeSecret,
+      endpoints: {
+        publicHttpUrl: "https://old-tunnel.tunnl.gg",
+        lanAddresses: [`127.0.0.1:${phoneAddr.port}`],
+      },
+    });
+    const peerToken = "lmcp_pt_other_peer_987654321";
+    hub.peerStore.upsertPeer({
+      deviceId: "peer_other_pc",
+      alias: "Other PC",
+      platform: "win32",
+      role: "peer",
+      contactType: "device",
+      permission: "full",
+      peerToken,
+      endpoints: { lanAddresses: ["192.168.18.22:35039"] },
+    });
+
+    const loginRes = await fetch(`${hubAddr.baseUrl}/api/ui/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: ANDROID_SHELL_ORIGIN, "x-localmcp-client": "mobile-app" },
+      body: JSON.stringify({ key: hub.secretKey }),
+    });
+    assert.equal(loginRes.status, 200);
+    const ownerBearer = (await loginRes.json()).token;
+
+    // 1. Owner request returns mobile-node connection-info with refreshed live publicUrl (even though mobile-node returns 404 on /api/peers/inbound/ui/connection-info)
+    const infoUrl = `${hubAddr.baseUrl}/api/peers/${encodeURIComponent(nodeId)}/ui/connection-info`;
+    const okRes = await fetch(infoUrl, {
+      headers: { authorization: `Bearer ${ownerBearer}`, origin: ANDROID_SHELL_ORIGIN, "x-localmcp-client": "mobile-app" },
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get("x-localmcp-peer-device"), nodeId);
+    assert.match(okRes.headers.get("cache-control") || "", /no-store/);
+    const okData = await okRes.json();
+    assert.equal(okData.ok, true);
+    assert.equal(okData.deviceId, nodeId);
+    assert.equal(okData.secretKey, nodeSecret);
+    assert.equal(okData.publicUrl, "https://silent-hawk-131530af.tunnl.gg");
+    assert.equal(okData.url, `https://silent-hawk-131530af.tunnl.gg/mcp?secret-key=${encodeURIComponent(nodeSecret)}`);
+    assert.deepEqual(okData.lanCandidates, [`http://127.0.0.1:${phoneAddr.port}`]);
+
+    // 2. Peer-scoped caller is strictly rejected with 403 OWNER_REQUIRED
+    const peerRes = await fetch(infoUrl, { headers: { "x-peer-token": peerToken } });
+    assert.equal(peerRes.status, 403);
+    assert.equal((await peerRes.json()).code, "OWNER_REQUIRED");
+
+    // 3. If phone rotated its secret and /api/peer/status rejects outboundToken with 401, hub returns 502 PEER_AUTH_FAILED
+    expectedAuthSecret = "rotated_secret_xyz";
+    hub.peerStore.upsertPeer({
+      deviceId: nodeId,
+      role: "mobile-node",
+      platform: "android",
+      permission: "full",
+      outboundToken: nodeSecret,
+      endpoints: { lanAddresses: [`127.0.0.1:${phoneAddr.port}`] },
+    });
+    const staleRes = await fetch(infoUrl, {
+      headers: { authorization: `Bearer ${ownerBearer}` },
+    });
+    assert.equal(staleRes.status, 502);
+    assert.equal((await staleRes.json()).code, "PEER_AUTH_FAILED");
+  } finally {
+    await closeServer(hub.server);
+    await closeServer(mockPhone);
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });

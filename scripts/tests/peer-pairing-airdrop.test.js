@@ -204,23 +204,29 @@ async function waitForCondition(fn, { timeoutMs = 4000, intervalMs = 40 } = {}) 
   return null;
 }
 
-test("owner device trust is explicit, bound to pairing credentials and revoked on downgrade", async (t) => {
+test("own internal full-permission device is directly trusted, supports explicit revoke/restore, and blocks readonly/contacts", async (t) => {
   const dir = await temporary(t);
   const config = createRuntimeConfig({ cwd: dir, env: { SECRET_KEY: "owner-trust-test", CONNECTION_MODE: "tunnel", LOCALMCP_RUNTIME_DIR: dir, LOCAL_CONTROL_ROOTS: dir } });
   const store = createPeerStore({ config });
   const id = "confirmed-own-device";
   store.upsertPeer({ deviceId: id, permission: "full", peerToken: "lmcp_pt_first" });
-  assert.equal(store.getPeer(id).ownerAccess, false);
-  assert.equal(store.updatePeer(id, { ownerAccess: true }).ownerAccess, true);
+  // Own internal full-control device is directly trusted on pairing
+  assert.equal(store.getPeer(id).ownerAccess, true);
   assert.equal(createPeerStore({ config }).getPeer(id).ownerAccess, true);
-  store.upsertPeer({ deviceId: id, permission: "full", peerToken: "lmcp_pt_rotated" });
+  // Explicit revoke persists across reloads and metadata upserts with the same token
+  assert.equal(store.updatePeer(id, { ownerAccess: false }).ownerAccess, false);
+  assert.equal(createPeerStore({ config }).getPeer(id).ownerAccess, false);
+  store.upsertPeer({ deviceId: id, permission: "full", alias: "Renamed Own Device" });
   assert.equal(store.getPeer(id).ownerAccess, false);
-  store.updatePeer(id, { ownerAccess: true });
-  assert.equal(store.updatePeer(id, { publicKey: "changed-identity" }).ownerAccess, false);
-  store.updatePeer(id, { ownerAccess: true });
+  // Explicit re-enable restores trust
+  assert.equal(store.updatePeer(id, { ownerAccess: true }).ownerAccess, true);
+  // Re-pairing with a fresh token keeps direct own-device trust
+  store.upsertPeer({ deviceId: id, permission: "full", peerToken: "lmcp_pt_rotated" });
+  assert.equal(store.getPeer(id).ownerAccess, true);
+  // Downgrade to readonly disables ownerAccess; restoring to full regains direct trust unless revoked
   assert.equal(store.updatePeer(id, { permission: "readonly" }).ownerAccess, false);
-  assert.equal(store.updatePeer(id, { permission: "full" }).ownerAccess, false);
-  store.updatePeer(id, { ownerAccess: true });
+  assert.equal(store.updatePeer(id, { permission: "full" }).ownerAccess, true);
+  // External contacts are always locked to readonly and never get ownerAccess
   assert.equal(store.updatePeer(id, { contactType: "contact" }).ownerAccess, false);
   assert.throws(() => store.updatePeer(id, { ownerAccess: true }), /fully authorized/);
 });

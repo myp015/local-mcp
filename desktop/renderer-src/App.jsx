@@ -11119,6 +11119,7 @@ export default function App() {
               isFullControlTier={isFullControlTier}
               canOpenSelfWorkbench={hasAvailableRemoteEndpoint}
               dCopy={dCopy}
+              roomsCopy={UI_COPY.workbench?.rooms || null}
               pushToast={pushToast}
               onClose={() => setDetailDeviceId("")}
               onSaveSelfMeta={async ({ alias }) => {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -651,6 +652,8 @@ func (s *nodeServer) handler() http.Handler {
 	mux.HandleFunc("/oauth/authorize", s.handleOAuthAuthorize)
 	mux.HandleFunc("/oauth/token", s.handleOAuthToken)
 	mux.HandleFunc("/api/peer/status", s.handlePeerStatus)
+	mux.HandleFunc("/api/ui/connection-info", s.handleConnectionInfo)
+	mux.HandleFunc("/api/peers/inbound/ui/connection-info", s.handleConnectionInfo)
 	mux.HandleFunc("/api/node/tunnel", s.handleTunnelControl)
 	mux.HandleFunc("/mcp", s.handleMCP)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -728,6 +731,43 @@ func (s *nodeServer) handlePeerStatus(w http.ResponseWriter, r *http.Request) {
 		"tunnelMode":      ts.Mode,
 		"tunnelState":     ts.State,
 		"toolCount":       len(phoneTools),
+	})
+}
+
+func (s *nodeServer) handleConnectionInfo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !authorizeRequest(r, s.secretKey) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
+		return
+	}
+	ts := s.tunnels.status()
+	cleanPublicURL := ""
+	if raw := strings.TrimSpace(ts.PublicURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil {
+			cleanPublicURL = u.Scheme + "://" + u.Host
+		}
+	}
+	origin := cleanPublicURL
+	if origin == "" {
+		origin = strings.TrimRight(publicOrigin(r), "/")
+	}
+	mcpURL := ""
+	if origin != "" {
+		mcpURL = origin + "/mcp"
+		if s.secretKey != "" {
+			mcpURL += "?secret-key=" + url.QueryEscape(s.secretKey)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"deviceId":      s.deviceID,
+		"url":           mcpURL,
+		"secretKey":     s.secretKey,
+		"publicUrl":     cleanPublicURL,
+		"lanCandidates": []string{},
 	})
 }
 

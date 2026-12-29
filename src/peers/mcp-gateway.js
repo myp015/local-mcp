@@ -15,6 +15,7 @@ import { safeEqualStr } from "../core/safe-equal.js";
 import { acceptWebSocketUpgrade, computeWebSocketAccept, encodeWsFrame } from "../core/ws-server.js";
 import { isReadOnlyComputerCall } from "../tools/computer.js";
 import { executeCrossDevicePhoneTransfer } from "./phone-file-bridge.js";
+import { hasDirectOwnDeviceTrust } from "./store.js";
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 const MAX_RPC_TIMEOUT_MS = 130_000;
@@ -1715,7 +1716,10 @@ export function createPeerMcpGateway({
       ...(typeof live?.rttMs === "number" ? { rttMs: live.rttMs } : {}),
       permission: normalizePeerPermission(raw),
       contactType: raw.contactType === "contact" ? "contact" : "device",
-      ownerAccess: Boolean(raw.contactType !== "contact" && normalizePeerPermission(raw) !== "readonly" && raw.peerTokenHash && raw.ownerAccessBinding === raw.peerTokenHash),
+      ownerAccess: hasDirectOwnDeviceTrust({
+        ...raw,
+        permission: normalizePeerPermission(raw),
+      }),
       directSessionReady: Boolean(live?.directSessionReady),
       lastOnlineAt: lastOnlineAt ? String(lastOnlineAt) : null,
       lastSeenAt: lastSeenAt ? String(lastSeenAt) : null,
@@ -3191,6 +3195,141 @@ export function createPeerMcpGateway({
     return httpFallbackTransport.proxyWs(rawPeer, ctx);
   }
 
+  function extractSafeOriginUrl(rawUrl) {
+    const trimmed = String(rawUrl || "").trim();
+    if (!trimmed) return "";
+    try {
+      const parsed = new URL(trimmed);
+      if ((parsed.protocol === "https:" || parsed.protocol === "http:") && !parsed.username && !parsed.password) {
+        return parsed.origin;
+      }
+    } catch {}
+    return "";
+  }
+
+  async function handleMobileNodeConnectionInfo(peer, res) {
+    const rawPeer = resolvePeerCredentials(peer._raw || peer);
+    const peerId = String(rawPeer?.deviceId || peer?.deviceId || "").trim();
+    const secretKey = String(rawPeer?.outboundToken || rawPeer?.secretKey || "").trim();
+    const peerHeaders = { "X-LocalMCP-Peer-Device": peerId };
+
+    let cleanPublicUrl = extractSafeOriginUrl(
+      rawPeer?.endpoints?.publicHttpUrl || rawPeer?.endpoints?.publicUrl || rawPeer?.origin || ""
+    );
+    const lanCandidates = [];
+    const rawLanList = [
+      ...(Array.isArray(rawPeer?.endpoints?.lanAddresses) ? rawPeer.endpoints.lanAddresses : []),
+      ...(Array.isArray(rawPeer?.endpoints?.ipv6Addresses) ? rawPeer.endpoints.ipv6Addresses : []),
+    ];
+    for (const entry of rawLanList) {
+      const addrStr =
+        typeof entry === "string"
+          ? entry.trim()
+          : entry && entry.ip && Number(entry.port) > 0
+            ? `${String(entry.ip).includes(":") && !String(entry.ip).startsWith("[") ? `[${entry.ip}]` : entry.ip}:${Number(entry.port)}`
+            : "";
+      if (!addrStr) continue;
+      const cand = extractSafeOriginUrl(/^https?:\/\//i.test(addrStr) ? addrStr : `http://${addrStr}`);
+      if (cand && !lanCandidates.includes(cand)) {
+        lanCandidates.push(cand);
+      }
+    }
+
+    if (peer?.online && secretKey) {
+      const allBases = listPeerEndpointBases(rawPeer);
+      const probeBases = [
+        ...allBases.filter((b) => isLocalOrLanHttpUrl(b)),
+        ...allBases.filter((b) => !isLocalOrLanHttpUrl(b)),
+      ].slice(0, 4);
+      for (const probeBase of probeBases) {
+        try {
+          const statusRes = await fetch(`${probeBase}/api/peer/status`, {
+            method: "GET",
+            headers: {
+              accept: "application/json",
+              ...buildPeerAuthHeaders(rawPeer, String(config?.state?.deviceId || "")),
+            },
+            redirect: "error",
+            signal: AbortSignal.timeout(3500),
+          });
+          if (statusRes.status === 401) {
+            sendGatewayJson(
+              res,
+              502,
+              {
+                ok: false,
+                code: "PEER_AUTH_FAILED",
+                deviceId: peerId,
+                error: "Target peer rejected hub forwarding credentials.",
+              },
+              peerHeaders
+            );
+            return;
+          }
+          if (statusRes.ok) {
+            const statusData = await statusRes.json().catch(() => null);
+            const reportedId = String(statusData?.deviceId || "").trim();
+            if (reportedId && reportedId !== peerId) {
+              sendGatewayJson(
+                res,
+                502,
+                {
+                  ok: false,
+                  code: "PEER_IDENTITY_MISMATCH",
+                  deviceId: peerId,
+                  error: "Target peer deviceId mismatch.",
+                },
+                peerHeaders
+              );
+              return;
+            }
+            const livePublicOrigin = extractSafeOriginUrl(statusData?.publicUrl || "");
+            if (livePublicOrigin) {
+              cleanPublicUrl = livePublicOrigin;
+            }
+            break;
+          }
+        } catch {
+          // Try next reachable endpoint, then fall back to stored endpoints.
+        }
+      }
+    }
+
+    const origin = cleanPublicUrl || lanCandidates[0] || "";
+    if (!origin && !secretKey) {
+      sendGatewayJson(
+        res,
+        503,
+        {
+          ok: false,
+          code: "PEER_NO_ENDPOINT",
+          deviceId: peerId,
+          error: "Peer has no reachable HTTP endpoint.",
+        },
+        peerHeaders
+      );
+      return;
+    }
+    const baseMcp = origin ? `${origin}/mcp` : "";
+    const mcpUrl = !baseMcp || !secretKey ? baseMcp : `${baseMcp}?secret-key=${encodeURIComponent(secretKey)}`;
+    sendGatewayJson(
+      res,
+      200,
+      {
+        ok: true,
+        deviceId: peerId,
+        url: mcpUrl,
+        secretKey,
+        publicUrl: cleanPublicUrl,
+        lanCandidates,
+      },
+      {
+        "Cache-Control": "no-store",
+        ...peerHeaders,
+      }
+    );
+  }
+
   async function handleUiProxyRequest(req, res, url, { checkSameOriginPost, isUiAuthenticated, handleLocalUi }) {
     const target = extractUiProxyTarget(req, url);
     if (!target) return false;
@@ -3249,6 +3388,10 @@ export function createPeerMcpGateway({
     }
 
     const peer = resolution.peer;
+    if (req.method === "GET" && target.kind === "proxy" && target.subPath === "/connection-info" && isMobileNodePeer(peer)) {
+      await handleMobileNodeConnectionInfo(peer, res);
+      return true;
+    }
     if (!peer.online) {
       const offline = buildPeerOfflineResult({ peer, actionLabel: "access Remote Workbench API" }).structuredContent;
       sendGatewayJson(res, 503, offline, { "X-LocalMCP-Peer-Device": String(peer.deviceId || "") });
