@@ -362,12 +362,14 @@ async function buildAndEmbedLocalizedMsiTransforms({ baseMsiPath, savedWxsPath, 
   ];
 
   try {
-    const transformSpecs = await Promise.all(
+    const compiledLocales = await Promise.all(
       locales.map(async (loc) => {
-        console.log(`[release] Building localized MSI transform (${loc.culture} / ${loc.lcid})...`);
-        const locWxsPath = path.join(workDir, `project-${loc.lcid}.wxs`);
-        const locObjPath = path.join(workDir, `project-${loc.lcid}.wixobj`);
-        const locMsiPath = path.join(workDir, `loc-${loc.lcid}.msi`);
+        console.log(`[release] Compiling localized MSI transform (${loc.culture} / ${loc.lcid})...`);
+        const locWorkDir = path.join(workDir, loc.lcid);
+        fs.mkdirSync(locWorkDir, { recursive: true });
+        const locWxsPath = path.join(locWorkDir, `project-${loc.lcid}.wxs`);
+        const locObjPath = path.join(locWorkDir, `project-${loc.lcid}.wixobj`);
+        const locMsiPath = path.join(locWorkDir, `loc-${loc.lcid}.msi`);
 
         const locXml = injectWixUninstallCleanup(baseWxs, {
           languageId: loc.lcid,
@@ -379,31 +381,38 @@ async function buildAndEmbedLocalizedMsiTransforms({ baseMsiPath, savedWxsPath, 
         await execFileAsync(
           candleExe,
           ["-arch", "x64", `-dappDir=${appOutDir}`, "-out", locObjPath, locWxsPath],
-          { cwd: workDir, windowsHide: true }
+          { cwd: locWorkDir, windowsHide: true }
         );
-        await execFileAsync(
-          lightExe,
-          [
-            "-out",
-            locMsiPath,
-            "-spdb",
-            "-sw1076",
-            "-sval",
-            `-dappDir=${appOutDir}`,
-            "-ext",
-            "WixUIExtension",
-            "-loc",
-            loc.wxl,
-            `-cultures:${loc.culture}`,
-            "-cc",
-            cabCacheDir,
-            locObjPath,
-          ],
-          { cwd: workDir, windowsHide: true }
-        );
-        return `${loc.lcid}=${locMsiPath}`;
+        return { loc, locWorkDir, locObjPath, locMsiPath };
       })
     );
+
+    const transformSpecs = [];
+    for (const { loc, locWorkDir, locObjPath, locMsiPath } of compiledLocales) {
+      console.log(`[release] Linking localized MSI transform (${loc.culture} / ${loc.lcid})...`);
+      await execFileAsync(
+        lightExe,
+        [
+          "-out",
+          locMsiPath,
+          "-spdb",
+          "-sw1076",
+          "-sval",
+          `-dappDir=${appOutDir}`,
+          "-ext",
+          "WixUIExtension",
+          "-loc",
+          loc.wxl,
+          `-cultures:${loc.culture}`,
+          "-reusecab",
+          "-cc",
+          cabCacheDir,
+          locObjPath,
+        ],
+        { cwd: locWorkDir, windowsHide: true }
+      );
+      transformSpecs.push(`${loc.lcid}=${locMsiPath}`);
+    }
 
     const embedScript = path.join(__dirname, "msi-embed-l10n.ps1");
     execFileSync(

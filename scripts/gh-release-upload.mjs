@@ -231,7 +231,8 @@ export async function publishGitHubReleaseParallel({
 
   // 2. Delete conflicting existing assets in parallel before uploading replacements.
   const localNames = new Set(localAssets.map((a) => a.name));
-  const currentAssets = Array.isArray(release.assets) ? release.assets : await listReleaseAssets();
+  const currentAssets =
+    Array.isArray(release.assets) && release.assets.length < 30 ? release.assets : await listReleaseAssets();
   const toDelete = currentAssets.filter((a) => a && localNames.has(a.name));
   if (toDelete.length > 0) {
     await runPool(toDelete, Math.min(concurrency, 8), async (asset) => {
