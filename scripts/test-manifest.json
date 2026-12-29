@@ -161,6 +161,7 @@
   "scripts/tests/quota-signal.test.js",
   "scripts/tests/r2-download-mirror.test.js",
   "scripts/tests/read-file-batch.test.js",
+  "scripts/tests/read-file-document-guard.test.js",
   "scripts/tests/read-only-sensitive-guard.test.js",
   "scripts/tests/remote-host-update.test.js",
   "scripts/tests/reply-ticket.test.js",

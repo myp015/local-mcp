@@ -35,6 +35,14 @@ import {
   sortSearchEntries,
 } from "../core/search-filters.js";
 import { applyPatchOperations } from "./apply-patch.js";
+import { readFileHead, sniffFileBuffer } from "../ui/file-sniff.js";
+import {
+  MAX_OFFICE_EXTRACT_FILE_BYTES,
+  OOXML_EXTS,
+  buildBinaryReadNotice,
+  extractStructuredDocumentText,
+  isZipMagic,
+} from "./document-extract.js";
 
 const MAX_LINE_READ_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_BATCH_READ_RESPONSE_BYTES = 1024 * 1024;
@@ -285,7 +293,7 @@ export function createFilesystemTools({ config, auth }) {
     {
       name: "read_file",
       title: "Read file",
-      description: "Read file/batch by line or byte; batch checks UTF-8; base64 ignores lines; 1 MiB cap excludes RPC.",
+      description: "Read text, auto-extract docx/xlsx/pptx/zip, or raw base64; blocks binary UTF-8 dumps; supports batch/lines.",
       inputSchema: {
         type: "object",
         properties: {
@@ -388,6 +396,84 @@ export function createFilesystemTools({ config, auth }) {
           throw new Error(`Target "${filePath}" is not a regular file.`);
         }
 
+        let extractedDoc = null;
+        if (!strictBatchUtf8 && encoding === "utf8" && args.byteOffset === undefined) {
+          const head = await readFileHead(filePath, 4096);
+          const ext = path.extname(filePath).toLowerCase();
+          const sniff = sniffFileBuffer(head, { filePath, ext, size: info.size });
+
+          if ((OOXML_EXTS.has(ext) || ext === ".zip") && isZipMagic(head)) {
+            if (info.size > MAX_OFFICE_EXTRACT_FILE_BYTES) {
+              const notice = buildBinaryReadNotice({
+                filePath,
+                sniff,
+                size: info.size,
+                extractError: `file_too_large_for_auto_extract (${info.size} > ${MAX_OFFICE_EXTRACT_FILE_BYTES})`,
+              });
+              return okResult(notice.content, {
+                path: filePath,
+                encoding: "utf8",
+                size: info.size,
+                binary: true,
+                format: notice.format,
+                mime: notice.mime,
+                category: notice.category,
+                extractError: "file_too_large_for_auto_extract",
+                hint: notice.hint,
+                eof: true,
+                truncated: false,
+                content: notice.content,
+              });
+            }
+            const fullBuf = await readFile(filePath);
+            const extracted = extractStructuredDocumentText(filePath, fullBuf, { ext, size: info.size });
+            if (extracted.matched && extracted.ok) {
+              extractedDoc = extracted;
+            } else if (extracted.matched && !extracted.ok) {
+              const notice = buildBinaryReadNotice({
+                filePath,
+                sniff,
+                size: info.size,
+                extractError: extracted.reason,
+              });
+              return okResult(notice.content, {
+                path: filePath,
+                encoding: "utf8",
+                size: info.size,
+                binary: true,
+                format: notice.format,
+                mime: notice.mime,
+                category: notice.category,
+                extractError: extracted.reason,
+                hint: notice.hint,
+                eof: true,
+                truncated: false,
+                content: notice.content,
+              });
+            }
+          } else if (
+            !sniff.isText &&
+            (sniff.magicMatched ||
+              ["pdf", "image", "video", "audio", "unsupported_media"].includes(sniff.category) ||
+              head.includes(0x00))
+          ) {
+            const notice = buildBinaryReadNotice({ filePath, sniff, size: info.size });
+            return okResult(notice.content, {
+              path: filePath,
+              encoding: "utf8",
+              size: info.size,
+              binary: true,
+              format: notice.format,
+              mime: notice.mime,
+              category: notice.category,
+              hint: notice.hint,
+              eof: true,
+              truncated: false,
+              content: notice.content,
+            });
+          }
+        }
+
         const explicitLineArgs =
           args.startLine !== undefined ||
           args.endLine !== undefined ||
@@ -398,14 +484,43 @@ export function createFilesystemTools({ config, auth }) {
         const dshLineOffset = encoding === "utf8" && args.byteOffset === undefined && args.offset !== undefined;
         const lineMode = encoding === "utf8" && args.byteOffset === undefined && (explicitLineArgs || dshLineOffset);
 
+        if (extractedDoc && !lineMode) {
+          const totalBytes = Buffer.byteLength(extractedDoc.text, "utf8");
+          const sliced = sliceUtf8ToBytes(extractedDoc.text, byteLimit);
+          const bytesRead = Buffer.byteLength(sliced, "utf8");
+          const eof = bytesRead >= totalBytes;
+          const payload = {
+            path: filePath,
+            encoding: "utf8",
+            size: totalBytes,
+            rawSize: info.size,
+            byteOffset: 0,
+            bytesRead,
+            nextOffset: bytesRead,
+            eof,
+            truncated: !eof,
+            extractedText: true,
+            extractedFormat: extractedDoc.format,
+            extractedKind: extractedDoc.extractedKind,
+            notice: extractedDoc.notice,
+            ...(extractedDoc.embeddedMediaCount
+              ? { embeddedMediaCount: extractedDoc.embeddedMediaCount, embeddedMedia: extractedDoc.embeddedMedia }
+              : {}),
+            content: sliced,
+          };
+          return okResult(sliced, payload);
+        }
+
         if (lineMode) {
-          if (info.size > MAX_LINE_READ_FILE_BYTES) {
+          if (!extractedDoc && info.size > MAX_LINE_READ_FILE_BYTES) {
             throw new Error(
               `File size (${info.size} bytes) exceeds line-range read limit (${MAX_LINE_READ_FILE_BYTES} bytes). Use byteOffset or transfer_file read_chunk instead.`
             );
           }
           let raw;
-          if (strictBatchUtf8) {
+          if (extractedDoc) {
+            raw = extractedDoc.text;
+          } else if (strictBatchUtf8) {
             const bytes = await readFile(filePath);
             try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
             catch { const error = new Error("Invalid UTF-8 bytes."); error.code = "BATCH_UTF8_INVALID"; throw error; }
@@ -485,7 +600,19 @@ export function createFilesystemTools({ config, auth }) {
           const payload = {
             path: filePath,
             encoding: "utf8",
-            size: info.size,
+            size: extractedDoc ? Buffer.byteLength(extractedDoc.text, "utf8") : info.size,
+            ...(extractedDoc
+              ? {
+                  rawSize: info.size,
+                  extractedText: true,
+                  extractedFormat: extractedDoc.format,
+                  extractedKind: extractedDoc.extractedKind,
+                  notice: extractedDoc.notice,
+                  ...(extractedDoc.embeddedMediaCount
+                    ? { embeddedMediaCount: extractedDoc.embeddedMediaCount, embeddedMedia: extractedDoc.embeddedMedia }
+                    : {}),
+                }
+              : {}),
             totalLines,
             startLine,
             endLine: Math.max(0, actualEnd),

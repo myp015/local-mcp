@@ -22,6 +22,7 @@ import {
   getAuthSessionLinkHint,
   renderAuthPageHtml,
 } from "../core/auth-page.js";
+import { formatAttachedFilesPromptBlock } from "../core/attachment-prompt.js";
 import { discoverLocalSkills } from "../core/context-discovery.js";
 import { isPathInside } from "../core/config.js";
 import {
@@ -2889,16 +2890,7 @@ export function createUiRouter({
       }
     }
     if (cleanAttachments.length > 0) {
-      const attLines = cleanAttachments.map((a) => {
-        const cleanPath = String(a.path || "").trim().replace(/^["'`]+|["'`]+$/g, "");
-        const kb = a.size ? `${Math.max(0.1, a.size / 1024).toFixed(1)} KB` : "";
-        const meta = [a.mimeType || a.kind, kb].filter(Boolean).join(", ");
-        const rel = a.relativePath ? ` [${a.relativePath}]` : "";
-        return `- ${a.name}${meta ? ` (${meta})` : ""}${rel}\n  ${cleanPath}`;
-      });
-      parts.push(
-        `[ATTACHED FILES]\nInspect or read the following attached files/images using read_file at their exact paths:\n${attLines.join("\n")}`
-      );
+      parts.push(formatAttachedFilesPromptBlock(cleanAttachments));
     }
     if (cleanSnippets.length > 0) {
       for (const sn of cleanSnippets) {
