@@ -354,9 +354,10 @@ export async function probeMatchingMobileOrigin(candidates, fallbackOrigin, expe
     } catch {}
   }
   const controllers = origins.map(() => new AbortController());
+  const settled = origins.map(() => false);
   try {
     return await Promise.any(origins.map(async (origin, index) => {
-      const timer = setTimeout(() => controllers[index].abort(), 1500);
+      const timer = setTimeout(() => controllers[index].abort(), 4000);
       try {
         const response = await fetchImpl(`${origin}/health`, {
           method: "GET", credentials: "omit", cache: "no-store", redirect: "error", signal: controllers[index].signal,
@@ -366,13 +367,16 @@ export async function probeMatchingMobileOrigin(candidates, fallbackOrigin, expe
         if (String(body?.deviceId || "").trim() !== expected) throw new Error("device mismatch");
         return origin;
       } finally {
+        settled[index] = true;
         clearTimeout(timer);
       }
     }));
   } catch {
     return "";
   } finally {
-    controllers.forEach((controller) => controller.abort());
+    controllers.forEach((controller, index) => {
+      if (!settled[index]) controller.abort();
+    });
   }
 }
 
