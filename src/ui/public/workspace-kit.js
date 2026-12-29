@@ -1,12 +1,21 @@
 export {
   clearWorkspaceImageBlobCache,
+  disposeWorkspaceMediaPlayer,
   disposeWorkspaceMediaState,
   getWorkspaceMediaHeaderMeta,
   initWorkspaceMediaPreview,
+  mountWorkspaceMediaPlayer,
   renderWorkspaceEntryIcon,
   renderWorkspaceMediaBody,
   toggleImagePreviewChannel,
 } from "/assets/media-preview.js";
+export {
+  disposeWorkspaceDocumentState,
+  getWorkspaceDocumentHeaderMeta,
+  mountWorkspaceDocumentPreview,
+  renderWorkspaceDocumentBody,
+  snapshotActiveDocumentScroll,
+} from "/assets/doc-preview.js";
 export {
   applyEditorEnterIndent,
   applyEditorShiftTabOutdent,

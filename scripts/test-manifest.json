@@ -78,6 +78,7 @@
   "scripts/tests/device-type-icons.test.js",
   "scripts/tests/device-unified-failover.test.js",
   "scripts/tests/disk-write-guard.test.js",
+  "scripts/tests/doc-media-preview-and-reveal.test.js",
   "scripts/tests/doubao-provider.test.js",
   "scripts/tests/dsh-compat.test.js",
   "scripts/tests/dsh-usage.test.js",

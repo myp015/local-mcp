@@ -1,3 +1,4 @@
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
@@ -14,6 +15,8 @@ import {
   AUDIO_MEDIA_MIME,
   classifyExtensionMedia,
   detectMagicBytes,
+  DOCUMENT_PREVIEW_MIME,
+  DOCUMENT_TYPE_BY_EXT,
   PASSTHROUGH_IMAGE_MIME,
   readFileHead,
   sniffWorkspaceFile,
@@ -27,6 +30,8 @@ const require = createRequire(import.meta.url);
 export {
   ALL_IMAGE_MIME,
   AUDIO_MEDIA_MIME,
+  DOCUMENT_PREVIEW_MIME,
+  DOCUMENT_TYPE_BY_EXT,
   PASSTHROUGH_IMAGE_MIME,
   TRANSCODABLE_IMAGE_MIME,
   UNSUPPORTED_MEDIA_MIME,
@@ -41,7 +46,42 @@ export const DEFAULT_PREVIEW_WEBP_QUALITY = 82;
 export const DEFAULT_IMG_CACHE_MAX_BYTES = 100 * 1024 * 1024;
 export const MAX_TRANSCODE_SOURCE_BYTES = 50 * 1024 * 1024;
 export const MAX_PASSTHROUGH_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_DOCUMENT_PREVIEW_BYTES = 50 * 1024 * 1024;
 export const MAX_TRANSCODE_PIXELS = 48_000_000;
+const MAX_CONCURRENT_MEDIA_TRANSCODES = 2;
+
+let cachedFfmpegPath = null;
+let activeMediaTranscodes = 0;
+
+export function detectHostFfmpeg() {
+  if (cachedFfmpegPath !== null) return cachedFfmpegPath;
+  const envPath = String(process.env.LOCAL_MCP_FFMPEG_PATH || "").trim();
+  const candidates = envPath ? [envPath] : ["ffmpeg"];
+  for (const bin of candidates) {
+    try {
+      const res = spawnSync(bin, ["-version"], {
+        stdio: "ignore",
+        windowsHide: true,
+        timeout: 2500,
+      });
+      if (res.status === 0) {
+        cachedFfmpegPath = bin;
+        return cachedFfmpegPath;
+      }
+    } catch {}
+  }
+  cachedFfmpegPath = "";
+  return cachedFfmpegPath;
+}
+
+function resolveMediaPlayerEngine(resolvedMedia) {
+  const mime = String(resolvedMedia?.mime || "").toLowerCase();
+  const ext = String(resolvedMedia?.ext || "").toLowerCase();
+  if (mime === "video/x-flv" || ext === ".flv") return "mpegts-flv";
+  if (mime === "video/mp2t" || ext === ".ts" || ext === ".mts" || ext === ".m2ts") return "mpegts-ts";
+  if (mime === "application/vnd.apple.mpegurl" || ext === ".m3u8") return "hls";
+  return "native";
+}
 
 /**
  * Classify a workspace file extension into a media category and MIME type.
@@ -797,20 +837,66 @@ export function buildWorkspaceMediaDescriptor({ realPath, name, st, media = null
   }
 
   if (resolvedMedia.category === "video" || resolvedMedia.category === "audio") {
+    const playerEngine = resolvedMedia.category === "video" ? resolveMediaPlayerEngine(resolvedMedia) : "native";
+    const streamMode = playerEngine === "hls" ? "hls" : "raw";
+    const hasFfmpeg = Boolean(detectHostFfmpeg());
     return {
       ok: true,
       kind: resolvedMedia.category,
       name,
       path: realPath,
       mime: resolvedMedia.mime,
+      ...(resolvedMedia.format ? { mediaFormat: resolvedMedia.format } : {}),
+      playerEngine,
       size: st.size,
       mtimeMs: st.mtimeMs,
-      streamUrl: `/api/ui/workspace/file-raw?path=${encPath}&mode=raw&v=${versionStamp}`,
+      streamUrl: `/api/ui/workspace/file-raw?path=${encPath}&mode=${streamMode}&v=${versionStamp}`,
+      ...(hasFfmpeg
+        ? {
+            transcodeUrl: `/api/ui/workspace/media-transcode?path=${encPath}&kind=${resolvedMedia.category}&v=${versionStamp}`,
+          }
+        : {}),
+      downloadUrl,
+    };
+  }
+
+  if (resolvedMedia.category === "pdf" || resolvedMedia.category === "document") {
+    const docType =
+      resolvedMedia.documentType ||
+      DOCUMENT_TYPE_BY_EXT[resolvedMedia.ext || path.extname(realPath).toLowerCase()] ||
+      (resolvedMedia.category === "pdf" ? "pdf" : "");
+    if (st.size > MAX_DOCUMENT_PREVIEW_BYTES) {
+      return {
+        ok: true,
+        kind: "download",
+        reason: "too_large",
+        mediaFormat: resolvedMedia.format || docType.toUpperCase(),
+        name,
+        path: realPath,
+        mime: resolvedMedia.mime,
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        downloadUrl,
+      };
+    }
+    return {
+      ok: true,
+      kind: "document",
+      documentType: docType,
+      mediaFormat: resolvedMedia.format || docType.toUpperCase(),
+      name,
+      path: realPath,
+      mime: resolvedMedia.mime,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      rawUrl: `/api/ui/workspace/file-raw?path=${encPath}&mode=raw&v=${versionStamp}`,
       downloadUrl,
     };
   }
 
   if (resolvedMedia.category === "unsupported_media") {
+    const hasFfmpeg = Boolean(detectHostFfmpeg());
+    const transcodeKind = String(resolvedMedia.mime || "").startsWith("audio/") ? "audio" : "video";
     return {
       ok: true,
       kind: "download",
@@ -821,11 +907,17 @@ export function buildWorkspaceMediaDescriptor({ realPath, name, st, media = null
       mime: resolvedMedia.mime,
       size: st.size,
       mtimeMs: st.mtimeMs,
+      ...(hasFfmpeg
+        ? {
+            transcodeKind,
+            transcodeUrl: `/api/ui/workspace/media-transcode?path=${encPath}&kind=${transcodeKind}&v=${versionStamp}`,
+          }
+        : {}),
       downloadUrl,
     };
   }
 
-  if (resolvedMedia.category === "pdf" || resolvedMedia.category === "binary") {
+  if (resolvedMedia.category === "binary") {
     return {
       ok: true,
       kind: "download",
@@ -973,6 +1065,177 @@ export async function resolveWorkspaceOrSessionMediaPath(
   }
 }
 
+export const MAX_MEDIA_TRANSCODE_DURATION_MS = 15 * 60 * 1000;
+const TRANSCODE_SIGKILL_GRACE_MS = 3000;
+
+export function buildFfmpegTranscodeArgs(realPath, kind = "video") {
+  return kind === "audio"
+    ? [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+        realPath,
+        "-vn",
+        "-c:a",
+        "libmp3lame",
+        "-q:a",
+        "4",
+        "-f",
+        "mp3",
+        "pipe:1",
+      ]
+    : [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+        realPath,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-vf",
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof",
+        "-f",
+        "mp4",
+        "pipe:1",
+      ];
+}
+
+export async function handleWorkspaceMediaTranscodeRequest(
+  req,
+  res,
+  url,
+  { config, securityHeaders = {}, sendJson, homeDir = os.homedir(), extraTrustedAttachmentDirs = [] }
+) {
+  const ffmpegBin = detectHostFfmpeg();
+  if (!ffmpegBin) {
+    sendJson(res, 501, { ok: false, error: "Host ffmpeg is not installed" }, securityHeaders);
+    return true;
+  }
+  if (activeMediaTranscodes >= MAX_CONCURRENT_MEDIA_TRANSCODES) {
+    sendJson(res, 429, { ok: false, error: "Too many concurrent media transcodes" }, securityHeaders);
+    return true;
+  }
+  try {
+    const rawPath = String(url.searchParams.get("path") || "").trim();
+    const rawCwd = String(url.searchParams.get("cwd") || "").trim();
+    const kind = url.searchParams.get("kind") === "audio" ? "audio" : "video";
+    if (!rawPath) {
+      sendJson(res, 400, { ok: false, error: "Missing path" }, securityHeaders);
+      return true;
+    }
+    const realPath = await resolveWorkspaceOrSessionMediaPath(config, rawPath, {
+      cwd: rawCwd,
+      homeDir,
+      extraTrustedAttachmentDirs,
+    });
+    const st = await stat(realPath);
+    if (!st.isFile()) {
+      sendJson(res, 400, { ok: false, error: "Target is not a file" }, securityHeaders);
+      return true;
+    }
+
+    const args = buildFfmpegTranscodeArgs(realPath, kind);
+
+    activeMediaTranscodes += 1;
+    let released = false;
+    let childExited = false;
+    let killEscalationTimer = null;
+    let maxDurationTimer = null;
+    const releaseSlot = () => {
+      if (released) return;
+      released = true;
+      activeMediaTranscodes = Math.max(0, activeMediaTranscodes - 1);
+    };
+    const clearTimers = () => {
+      if (maxDurationTimer) {
+        clearTimeout(maxDurationTimer);
+        maxDurationTimer = null;
+      }
+      if (killEscalationTimer) {
+        clearTimeout(killEscalationTimer);
+        killEscalationTimer = null;
+      }
+    };
+
+    const child = spawn(ffmpegBin, args, {
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    const onChildDone = () => {
+      childExited = true;
+      clearTimers();
+      releaseSlot();
+      try {
+        if (!res.writableEnded) res.end();
+      } catch {}
+    };
+    const killChild = () => {
+      if (maxDurationTimer) {
+        clearTimeout(maxDurationTimer);
+        maxDurationTimer = null;
+      }
+      if (!childExited) {
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+        if (!killEscalationTimer) {
+          killEscalationTimer = setTimeout(() => {
+            killEscalationTimer = null;
+            if (!childExited) {
+              try {
+                child.kill("SIGKILL");
+              } catch {}
+            }
+            releaseSlot();
+            try {
+              if (!res.writableEnded) res.end();
+            } catch {}
+          }, TRANSCODE_SIGKILL_GRACE_MS);
+          killEscalationTimer.unref?.();
+        }
+      } else {
+        releaseSlot();
+      }
+    };
+    maxDurationTimer = setTimeout(killChild, MAX_MEDIA_TRANSCODE_DURATION_MS);
+    maxDurationTimer.unref?.();
+
+    res.writeHead(200, {
+      ...securityHeaders,
+      "Content-Type": kind === "audio" ? "audio/mpeg" : "video/mp4",
+      "Cache-Control": "no-store",
+      "X-Media-Transcoded": "1",
+    });
+
+    req.once("close", killChild);
+    res.once("close", killChild);
+    child.once("error", onChildDone);
+    child.once("close", onChildDone);
+    child.stdout.pipe(res);
+    return true;
+  } catch (err) {
+    sendJson(res, 403, { ok: false, error: err?.message || "Failed to transcode media" }, securityHeaders);
+    return true;
+  }
+}
+
 export async function handleWorkspaceMediaRequest(
   req,
   res,
@@ -991,6 +1254,41 @@ export async function handleWorkspaceMediaRequest(
       homeDir,
       extraTrustedAttachmentDirs,
     });
+    const reqMode = String(url.searchParams.get("mode") || "").trim().toLowerCase();
+    if (reqMode === "hls" && path.extname(realPath).toLowerCase() === ".m3u8") {
+      const st = await stat(realPath);
+      if (st.isFile() && st.size <= 2 * 1024 * 1024) {
+        const rawText = await readFile(realPath, "utf8");
+        const baseDir = path.dirname(realPath);
+        const rewritten = rawText
+          .split(/\r?\n/)
+          .map((line) => {
+            const trimmed = line.trim();
+            if (!trimmed) return line;
+            if (trimmed.startsWith("#")) {
+              return line.replace(/URI="([^"]+)"/g, (full, uri) => {
+                if (/^(?:https?:|data:|blob:|\/)/i.test(uri)) return full;
+                const segAbs = path.resolve(baseDir, uri);
+                return `URI="/api/ui/workspace/file-raw?path=${encodeURIComponent(segAbs)}&mode=raw"`;
+              });
+            }
+            if (/^(?:https?:|data:|blob:|\/)/i.test(trimmed)) return line;
+            const segAbs = path.resolve(baseDir, trimmed);
+            const segMode = path.extname(segAbs).toLowerCase() === ".m3u8" ? "hls" : "raw";
+            return `/api/ui/workspace/file-raw?path=${encodeURIComponent(segAbs)}&mode=${segMode}`;
+          })
+          .join("\n");
+        const body = Buffer.from(rewritten, "utf8");
+        res.writeHead(200, {
+          ...securityHeaders,
+          "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+          "Content-Length": String(body.length),
+          "Cache-Control": "no-cache",
+        });
+        res.end(req.method === "HEAD" ? undefined : body);
+        return true;
+      }
+    }
     return serveResolvedMediaFile(req, res, url, {
       realPath,
       displayName: path.basename(realPath),
@@ -1262,6 +1560,7 @@ function streamRawFile(
     media.category === "video" ||
     media.category === "audio" ||
     media.category === "pdf" ||
+    media.category === "document" ||
     media.category === "unsupported_media" ||
     media.category === "text";
   const effectiveMime = overrideMime || (media.category !== "other" ? media.mime : "application/octet-stream");

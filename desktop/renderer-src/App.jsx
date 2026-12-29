@@ -3786,6 +3786,18 @@ export default function App() {
               );
             }
           });
+        return;
+      }
+      if (msg.type === "lmcp-open-path") {
+        const targetPath = String(msg.path || "").trim();
+        if (targetPath) {
+          void api?.invoke("openPath", {
+            path: targetPath,
+            reveal: msg.reveal !== false && !msg.openDefault,
+            openDefault: Boolean(msg.openDefault),
+          });
+        }
+        return;
       }
     };
     window.addEventListener("message", onMessage);

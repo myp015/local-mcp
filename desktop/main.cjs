@@ -6495,7 +6495,12 @@ async function doOpenDir(){
           } catch {
             return { ok: false };
           }
+          const dangerousOpenExt =
+            /\.(?:exe|msi|bat|cmd|com|ps1|vbs|vbe|js|jse|wsf|scr|pif|sh|command|app|dmg|pkg|deb|rpm|appimage|lnk|url|hta|reg|msc|cpl|chm|jar|scf|inf|iso|vhd|vhdx|py|pyw|rb|pl|desktop)$/i;
+          const allowOpenDefault = this.runtime?.settings?.permissions?.ALLOW_OPEN !== false;
           if (st.isDirectory()) {
+            await shell.openPath(resolved);
+          } else if (payload?.openDefault && allowOpenDefault && st.isFile() && !dangerousOpenExt.test(resolved)) {
             await shell.openPath(resolved);
           } else if (st.isFile() && /\.(md|txt|json|log|jsonl)$/i.test(resolved)) {
             await shell.openPath(resolved);

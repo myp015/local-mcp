@@ -1,0 +1,679 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import JSZip from "jszip";
+import * as XLSX from "@e965/xlsx";
+import { buildFfmpegTranscodeArgs } from "../../src/ui/media-preview.js";
+
+import { createAgentHub } from "../../src/agents/hub.js";
+import { createAuditLogger } from "../../src/core/audit.js";
+import { createAuthService } from "../../src/core/auth.js";
+import { createRuntimeConfig } from "../../src/core/config.js";
+import { createUiRouter } from "../../src/ui/api.js";
+import { launchRequiredChromium } from "./playwright-test-helpers.mjs";
+
+const require = createRequire(import.meta.url);
+
+function loadPlaywright() {
+  const candidates = [];
+  if (process.env.PLAYWRIGHT_MODULE) candidates.push(process.env.PLAYWRIGHT_MODULE);
+  candidates.push("playwright");
+  for (const mod of candidates) {
+    try {
+      const pw = require(mod);
+      if (pw?.chromium) return pw;
+    } catch {}
+  }
+  return null;
+}
+
+function makeMinimalTwoPagePdf() {
+  const objects = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>\nendobj\n",
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+    "4 0 obj\n<< /Length 49 >>\nstream\nBT /F1 20 Tf 72 700 Td (LocalMCP PDF Page 1) Tj ET\nendstream\nendobj\n",
+    "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    "6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 7 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+    "7 0 obj\n<< /Length 49 >>\nstream\nBT /F1 20 Tf 72 700 Td (LocalMCP PDF Page 2) Tj ET\nendstream\nendobj\n",
+  ];
+  let out = "%PDF-1.4\n";
+  const offsets = [0];
+  for (const obj of objects) {
+    offsets.push(Buffer.byteLength(out, "utf8"));
+    out += obj;
+  }
+  const xrefPos = Buffer.byteLength(out, "utf8");
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i += 1) {
+    out += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+  }
+  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+  return Buffer.from(out, "utf8");
+}
+
+async function makeDocxWithTrackedChangesBuffer() {
+  const zip = new JSZip();
+  zip.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  zip.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+  );
+  zip.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Contract Clause 6.4: </w:t></w:r>
+      <w:del w:id="1" w:author="Reviewer"><w:r><w:delText>Legacy delivery terms</w:delText></w:r></w:del>
+      <w:ins w:id="2" w:author="Reviewer"><w:r><w:t>Updated acceptance terms</w:t></w:r></w:ins>
+    </w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+  </w:body>
+</w:document>`
+  );
+  return await zip.generateAsync({ type: "nodebuffer" });
+}
+
+function makeMultiSheetXlsxBuffer() {
+  const wb = XLSX.utils.book_new();
+  const ws1 = XLSX.utils.aoa_to_sheet([
+    ["Summary Report", "", ""],
+    ["Item", "Qty", "Revenue"],
+    ["Widget A", 12, 1980.5],
+    ["Widget B", 7, 940.0],
+  ]);
+  ws1["!merges"] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 2 } }];
+  const ws2 = XLSX.utils.aoa_to_sheet([
+    ["Region", "Status"],
+    ["Shenzhen", "Active"],
+  ]);
+  XLSX.utils.book_append_sheet(wb, ws1, "Overview");
+  XLSX.utils.book_append_sheet(wb, ws2, "Regions");
+  return Buffer.from(XLSX.write(wb, { type: "buffer", bookType: "xlsx" }));
+}
+
+async function makeMinimalTwoSlidePptxBuffer() {
+  const zip = new JSZip();
+  zip.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+</Types>`
+  );
+  zip.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>`
+  );
+  zip.file(
+    "ppt/presentation.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rId1"/>
+    <p:sldId id="257" r:id="rId2"/>
+  </p:sldIdLst>
+  <p:sldSz cx="9144000" cy="5143500" type="screen16x9"/>
+</p:presentation>`
+  );
+  zip.file(
+    "ppt/_rels/presentation.xml.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+</Relationships>`
+  );
+  const makeSlideXml = (title) => `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr/>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="600000" y="600000"/><a:ext cx="7800000" cy="1200000"/></a:xfrm></p:spPr>
+        <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>${title}</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+</p:sld>`;
+  zip.file("ppt/slides/slide1.xml", makeSlideXml("Slide One Title"));
+  zip.file("ppt/slides/slide2.xml", makeSlideXml("Slide Two Summary"));
+  return await zip.generateAsync({ type: "nodebuffer" });
+}
+
+async function makeSampleZipBuffer() {
+  const zip = new JSZip();
+  zip.folder("docs");
+  zip.file("docs/readme.txt", "Inside zip preview text OK\nSecond line");
+  zip.file("hello.json", JSON.stringify({ ok: true, count: 3 }, null, 2));
+  return await zip.generateAsync({ type: "nodebuffer" });
+}
+
+function makeMinimalWavBuffer(durationSec = 0.25, sampleRate = 8000) {
+  const numSamples = Math.floor(durationSec * sampleRate);
+  const dataSize = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < numSamples; i += 1) {
+    const sample = Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 12000);
+    buf.writeInt16LE(sample, 44 + i * 2);
+  }
+  return buf;
+}
+
+async function setupDocPreviewServer(t, { allowOpen = true } = {}) {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lmcp-doc-prev-"));
+  const home = path.join(tmpRoot, "home");
+  const repo = path.join(tmpRoot, "repo");
+  const subDir = path.join(repo, "deliverables");
+  const outsideDir = path.join(tmpRoot, "outside");
+  const runtimeMeta = path.join(tmpRoot, "runtime-meta");
+  const sid = "dddd1111-2222-4333-8444-eeeeeeeeeeee";
+  const agLogs = path.join(home, ".gemini", "antigravity", "brain", sid, ".system_generated", "logs");
+
+  mkdirSync(agLogs, { recursive: true });
+  mkdirSync(subDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  mkdirSync(runtimeMeta, { recursive: true });
+
+  const files = {
+    pdf: path.join(subDir, "spec.pdf"),
+    docx: path.join(subDir, "contract_v1.docx"),
+    xlsx: path.join(subDir, "metrics.xlsx"),
+    pptx: path.join(subDir, "deck.pptx"),
+    zip: path.join(subDir, "bundle.zip"),
+    rtf: path.join(subDir, "notes.rtf"),
+    wav: path.join(subDir, "tone.wav"),
+    flv: path.join(subDir, "clip.flv"),
+    m3u8: path.join(subDir, "playlist.m3u8"),
+    segTs: path.join(subDir, "seg0.ts"),
+    bat: path.join(subDir, "danger.bat"),
+    lnk: path.join(subDir, "shortcut.lnk"),
+    hta: path.join(subDir, "payload.hta"),
+    py: path.join(subDir, "script.py"),
+    ampDocx: path.join(subDir, "contract & summary (v1).docx"),
+    outside: path.join(outsideDir, "secret.pdf"),
+  };
+
+  writeFileSync(files.pdf, makeMinimalTwoPagePdf());
+  const docxBuf = await makeDocxWithTrackedChangesBuffer();
+  writeFileSync(files.docx, docxBuf);
+  writeFileSync(files.ampDocx, docxBuf);
+  writeFileSync(files.xlsx, makeMultiSheetXlsxBuffer());
+  writeFileSync(files.pptx, await makeMinimalTwoSlidePptxBuffer());
+  writeFileSync(files.zip, await makeSampleZipBuffer());
+  writeFileSync(files.rtf, "{\\rtf1\\ansi\\ansicpg936 {\\fonttbl{\\f0 Arial;}} Hello RTF \\u27979?\\u35797?\\par Second paragraph.}", "utf8");
+  writeFileSync(files.wav, makeMinimalWavBuffer());
+  writeFileSync(files.flv, Buffer.from([0x46, 0x4c, 0x56, 0x01, 0x05, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00]));
+  writeFileSync(files.m3u8, "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n", "utf8");
+  const tsBuf = Buffer.alloc(188 * 3, 0);
+  tsBuf[0] = 0x47;
+  tsBuf[188] = 0x47;
+  tsBuf[376] = 0x47;
+  writeFileSync(files.segTs, tsBuf);
+  writeFileSync(files.bat, "@echo off\necho hi\n", "utf8");
+  writeFileSync(files.lnk, Buffer.alloc(16, 0x4c));
+  writeFileSync(files.hta, "<script>alert(1)</script>\n", "utf8");
+  writeFileSync(files.py, "print('hi')\n", "utf8");
+  writeFileSync(files.outside, makeMinimalTwoPagePdf());
+
+  const mdLinks = [
+    `[contract_v1.docx](${files.docx.replace(/\\/g, "/")})`,
+    `[spec.pdf](${files.pdf.replace(/\\/g, "/")})`,
+    `[metrics.xlsx](${files.xlsx.replace(/\\/g, "/")})`,
+    `[deck.pptx](${files.pptx.replace(/\\/g, "/")})`,
+    `[bundle.zip](${files.zip.replace(/\\/g, "/")})`,
+    `[notes.rtf](${files.rtf.replace(/\\/g, "/")})`,
+    `[tone.wav](${files.wav.replace(/\\/g, "/")})`,
+  ].join(" · ");
+
+  writeFileSync(
+    path.join(agLogs, "transcript.jsonl"),
+    [
+      JSON.stringify({ type: "USER_INPUT", source: "USER", status: "DONE", cwd: repo, content: "Preview deliverables" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", content: `Deliverables ready:\n\n${mdLinks}` }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const secret = "doc-preview-secret-key";
+  const config = createRuntimeConfig({
+    cwd: runtimeMeta,
+    env: {
+      SECRET_KEY: secret,
+      CONNECTION_MODE: "tunnel",
+      LOCAL_CONTROL_ROOTS: repo,
+      ALLOW_AGENTS: "1",
+      ALLOW_WRITES: "1",
+      ALLOW_SHELL: "0",
+      ALLOW_OPEN: allowOpen ? "1" : "0",
+      MCP_SERVER_NAME: "DocPreviewHost",
+    },
+  });
+  const auth = createAuthService({ config });
+  const audit = createAuditLogger({ auditDir: config.state.auditDir });
+  const hub = createAgentHub({
+    baseDir: config.state.artifactDir,
+    homeDir: home,
+    defaultCwd: repo,
+    getAllowedRoots: () => [repo],
+    resolveAllowedCwd: async (p) => p || repo,
+    audit: async () => {},
+    providers: new Map([
+      ["antigravity", { probe: () => ({ engine: "antigravity", installed: true, available: true, running: true, supportsPush: true, foregroundPush: true }) }],
+    ]),
+  });
+
+  const router = createUiRouter({ config, auth, audit, agentHub: hub, homeDir: home, dbPath: "" });
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url || "/", "http://127.0.0.1");
+    void router.handle(req, res, u);
+  });
+  srv.on("upgrade", (req, socket, head) => router.handleUpgrade(req, socket, head));
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+
+  t.after(async () => {
+    router.close();
+    await hub.close();
+    srv.closeAllConnections?.();
+    await new Promise((r) => srv.close(r));
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  const origin = `http://127.0.0.1:${srv.address().port}`;
+  const loginRes = await fetch(`${origin}/api/ui/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ key: secret }),
+  });
+  assert.equal(loginRes.status, 200);
+  const cookiePair = (loginRes.headers.get("set-cookie") || "").split(";", 1)[0];
+  const sessionUrl = `${origin}/remote/chat/${encodeURIComponent(config.state.deviceId)}/antigravity/session/${sid}`;
+
+  return { origin, cookiePair, sessionUrl, repo, subDir, files };
+}
+
+test("Backend: document descriptors, FLV/HLS media metadata, HLS segment rewrite, and /api/ui/workspace/reveal security", async (t) => {
+  const { origin, cookiePair, repo, subDir, files } = await setupDocPreviewServer(t);
+  const getJson = async (urlPath) => {
+    const res = await fetch(`${origin}${urlPath}`, { headers: { cookie: cookiePair } });
+    return { status: res.status, headers: res.headers, data: await res.json() };
+  };
+
+  // Directory listing marks documents and media kinds accurately
+  const listRes = await getJson(`/api/ui/workspace/files?cwd=${encodeURIComponent(subDir)}`);
+  assert.equal(listRes.status, 200);
+  const byName = Object.fromEntries(listRes.data.entries.map((e) => [e.name, e]));
+  assert.equal(byName["spec.pdf"]?.mediaKind, "document");
+  assert.equal(byName["contract_v1.docx"]?.mediaKind, "document");
+  assert.equal(byName["metrics.xlsx"]?.mediaKind, "document");
+  assert.equal(byName["deck.pptx"]?.mediaKind, "document");
+  assert.equal(byName["bundle.zip"]?.mediaKind, "document");
+  assert.equal(byName["notes.rtf"]?.mediaKind, "document");
+  assert.equal(byName["clip.flv"]?.mediaKind, "video");
+  assert.equal(byName["playlist.m3u8"]?.mediaKind, "video");
+  assert.equal(byName["tone.wav"]?.mediaKind, "audio");
+
+  // Document descriptors
+  for (const [key, expectedDocType] of [
+    ["pdf", "pdf"],
+    ["docx", "docx"],
+    ["xlsx", "xlsx"],
+    ["pptx", "pptx"],
+    ["zip", "zip"],
+    ["rtf", "rtf"],
+  ]) {
+    const meta = await getJson(`/api/ui/workspace/file?path=${encodeURIComponent(files[key])}`);
+    assert.equal(meta.status, 200);
+    assert.equal(meta.data.kind, "document", `${key} should return kind=document`);
+    assert.equal(meta.data.documentType, expectedDocType);
+    assert.ok(meta.data.rawUrl);
+    assert.ok(meta.data.downloadUrl);
+  }
+
+  // FLV & HLS descriptors + HLS relative segment URI rewriting
+  const flvMeta = await getJson(`/api/ui/workspace/file?path=${encodeURIComponent(files.flv)}`);
+  assert.equal(flvMeta.data.kind, "video");
+  assert.equal(flvMeta.data.playerEngine, "mpegts-flv");
+
+  const hlsMeta = await getJson(`/api/ui/workspace/file?path=${encodeURIComponent(files.m3u8)}`);
+  assert.equal(hlsMeta.data.kind, "video");
+  assert.equal(hlsMeta.data.playerEngine, "hls");
+  assert.match(hlsMeta.data.streamUrl, /mode=hls/);
+
+  const hlsBody = await (
+    await fetch(`${origin}${hlsMeta.data.streamUrl}`, { headers: { cookie: cookiePair } })
+  ).text();
+  assert.match(hlsBody, /\/api\/ui\/workspace\/file-raw\?path=.*seg0\.ts.*&mode=raw/);
+
+  // /api/ui/workspace/reveal (dryRun) validates roots and downgrades dangerous executable open requests
+  const revealOk = await fetch(`${origin}/api/ui/workspace/reveal`, {
+    method: "POST",
+    headers: { cookie: cookiePair, "content-type": "application/json" },
+    body: JSON.stringify({ path: "deliverables/contract_v1.docx", cwd: repo, mode: "reveal", dryRun: true }),
+  });
+  assert.equal(revealOk.status, 200);
+  const revealOkJson = await revealOk.json();
+  assert.equal(revealOkJson.ok, true);
+  assert.equal(revealOkJson.mode, "reveal");
+  assert.equal(revealOkJson.isDir, false);
+  assert.ok(revealOkJson.path.endsWith("contract_v1.docx"));
+
+  for (const key of ["bat", "lnk", "hta", "py"]) {
+    const revealDanger = await fetch(`${origin}/api/ui/workspace/reveal`, {
+      method: "POST",
+      headers: { cookie: cookiePair, "content-type": "application/json" },
+      body: JSON.stringify({ path: files[key], mode: "open", dryRun: true }),
+    });
+    assert.equal(revealDanger.status, 200, `${key} should return 200 downgraded`);
+    const revealDangerJson = await revealDanger.json();
+    assert.equal(revealDangerJson.mode, "reveal", `${key} should downgrade to reveal`);
+    assert.equal(revealDangerJson.downgradedToReveal, true, `${key} should flag downgradedToReveal`);
+  }
+
+  // Filenames containing '&' and parentheses must resolve safely without shell injection
+  const revealAmp = await fetch(`${origin}/api/ui/workspace/reveal`, {
+    method: "POST",
+    headers: { cookie: cookiePair, "content-type": "application/json" },
+    body: JSON.stringify({ path: files.ampDocx, mode: "open", dryRun: true }),
+  });
+  assert.equal(revealAmp.status, 200);
+  const revealAmpJson = await revealAmp.json();
+  assert.equal(revealAmpJson.mode, "open");
+  assert.equal(revealAmpJson.downgradedToReveal, false);
+  assert.ok(revealAmpJson.path.endsWith("contract & summary (v1).docx"));
+
+  // Static hardening assertions for Windows reveal open & ffmpeg transcode
+  const apiSrc = readFileSync(path.resolve(process.cwd(), "src/ui/api.js"), "utf8");
+  const revealBlockStart = apiSrc.indexOf('pathname === "/api/ui/workspace/reveal"');
+  assert.ok(revealBlockStart > 0);
+  const revealBlock = apiSrc.slice(revealBlockStart, revealBlockStart + 3600);
+  assert.ok(revealBlock.includes("Start-Process -LiteralPath $env:LMCP_OPEN_TARGET"));
+  assert.ok(revealBlock.includes("LMCP_OPEN_TARGET: realPath"));
+  assert.equal(revealBlock.includes("cmd.exe"), false);
+
+  const mainSrc = readFileSync(path.resolve(process.cwd(), "desktop/main.cjs"), "utf8");
+  const openPathStart = mainSrc.indexOf('case "openPath":');
+  assert.ok(openPathStart > 0);
+  const openPathBlock = mainSrc.slice(openPathStart, openPathStart + 2000);
+  for (const ext of ["lnk", "hta", "reg", "py"]) {
+    assert.ok(openPathBlock.includes(ext), `desktop/main.cjs openPath must block .${ext}`);
+  }
+  assert.ok(openPathBlock.includes("ALLOW_OPEN"));
+
+  for (const [sample, kind] of [
+    [files.flv, "video"],
+    [files.wav, "audio"],
+  ]) {
+    const args = buildFfmpegTranscodeArgs(sample, kind);
+    const wlIdx = args.indexOf("-protocol_whitelist");
+    const iIdx = args.indexOf("-i");
+    assert.ok(wlIdx >= 0 && wlIdx < iIdx, `${kind} ffmpeg args must place -protocol_whitelist before -i`);
+    assert.equal(args[wlIdx + 1], "file,pipe");
+  }
+  const mediaPreviewSrc = readFileSync(path.resolve(process.cwd(), "src/ui/media-preview.js"), "utf8");
+  assert.ok(mediaPreviewSrc.includes('stdio: ["ignore", "pipe", "ignore"]'));
+  assert.ok(mediaPreviewSrc.includes("SIGKILL"));
+
+  const revealOutside = await fetch(`${origin}/api/ui/workspace/reveal`, {
+    method: "POST",
+    headers: { cookie: cookiePair, "content-type": "application/json" },
+    body: JSON.stringify({ path: files.outside, mode: "reveal", dryRun: true }),
+  });
+  assert.equal(revealOutside.status, 403);
+});
+
+test("Backend: /api/ui/workspace/reveal enforces ALLOW_OPEN=0", async (t) => {
+  const { origin, cookiePair, files } = await setupDocPreviewServer(t, { allowOpen: false });
+  const openRes = await fetch(`${origin}/api/ui/workspace/reveal`, {
+    method: "POST",
+    headers: { cookie: cookiePair, "content-type": "application/json" },
+    body: JSON.stringify({ path: files.docx, mode: "open", dryRun: true }),
+  });
+  assert.equal(openRes.status, 403);
+  const openJson = await openRes.json();
+  assert.equal(openJson.code, "OPEN_DISABLED");
+
+  const revealRes = await fetch(`${origin}/api/ui/workspace/reveal`, {
+    method: "POST",
+    headers: { cookie: cookiePair, "content-type": "application/json" },
+    body: JSON.stringify({ path: files.docx, mode: "reveal", dryRun: true }),
+  });
+  assert.equal(revealRes.status, 200);
+  const revealJson = await revealRes.json();
+  assert.equal(revealJson.mode, "reveal");
+});
+
+test("UI E2E: DOCX (tracked changes), PDF, XLSX, PPTX, ZIP, RTF, WAV preview, right-click & right-pane dots menu, and 7-viewport matrix", async (t) => {
+  const pw = loadPlaywright();
+  if (!pw) {
+    t.skip("Playwright not installed");
+    return;
+  }
+  const { origin, cookiePair, sessionUrl, files } = await setupDocPreviewServer(t);
+  const browser = await launchRequiredChromium(t, pw);
+  t.after(async () => {
+    await browser.close().catch(() => {});
+  });
+
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const eqIdx = cookiePair.indexOf("=");
+  await ctx.addCookies([{ name: cookiePair.slice(0, eqIdx), value: cookiePair.slice(eqIdx + 1), url: `${origin}/` }]);
+  const page = await ctx.newPage();
+
+  const consoleErrors = [];
+  page.on("pageerror", (err) => consoleErrors.push(String(err)));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+
+  // Intercept /api/ui/workspace/reveal in browser tests so OS Explorer does not pop up during CI
+  const revealCalls = [];
+  await page.route("**/api/ui/workspace/reveal", async (route) => {
+    const postData = route.request().postDataJSON();
+    revealCalls.push(postData);
+    const response = await route.fetch({
+      postData: JSON.stringify({ ...postData, dryRun: true }),
+    });
+    await route.fulfill({ response });
+  });
+
+  await page.goto(sessionUrl, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector("#detail-header-region", { timeout: 10000 });
+  await page.evaluate(() => {
+    localStorage.setItem("lmcp_ui_lang", "zh");
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForSelector('.md-file-link[data-file-path*="contract_v1.docx"]', { timeout: 10000 });
+
+  // 1. DOCX preview with tracked changes + Clean View toggle
+  await page.locator('.md-file-link[data-file-path*="contract_v1.docx"]').click();
+  try {
+    await page.waitForSelector("#wb-doc-stage .wb-docx-shadow-host", { timeout: 10000 });
+  } catch (err) {
+    const diag = await page.evaluate(() => ({
+      paneHtml: document.getElementById("right-pane-region")?.innerHTML?.slice(0, 1200),
+      docStageHtml: document.getElementById("wb-doc-stage")?.innerHTML?.slice(0, 800),
+    }));
+    throw new Error(`${err.message}\nconsoleErrors=${JSON.stringify(consoleErrors)}\ndiag=${JSON.stringify(diag)}`);
+  }
+  await page.waitForSelector('[data-doc-action="toggle-changes"]', { timeout: 10000 });
+  const revBadge = await page.locator(".wb-doc-rev-badge").textContent();
+  assert.match(revBadge || "", /\+1 \/ -1/);
+
+  // Toggle Clean View -> hides deletions inside Shadow DOM
+  await page.locator('[data-doc-action="toggle-changes"]').click();
+  const docxCleanState = await page.evaluate(() => {
+    const host = document.querySelector("#wb-doc-stage .wb-docx-shadow-host");
+    const wrap = host?.shadowRoot?.querySelector(".lmcp-docx-wrap");
+    return Boolean(wrap?.classList.contains("hide-changes"));
+  });
+  assert.equal(docxCleanState, true, "Clicking Clean View must toggle hide-changes class in DOCX Shadow DOM");
+
+  // 2. Right-side open file header "..." button -> menu opens -> Reveal in File Explorer calls backend API
+  await page.locator('[data-action="file-header-more"]').click();
+  await page.waitForSelector("#file-action-menu-portal .file-action-menu", { timeout: 5000 });
+  await page.locator('#file-action-menu-portal [data-action="file-menu-reveal-os"]').click();
+  await page.waitForFunction(() => !document.getElementById("file-action-menu-portal"), { timeout: 5000 });
+  assert.ok(
+    revealCalls.some((c) => c.mode === "reveal" && String(c.path || "").includes("contract_v1.docx")),
+    `Expected reveal API call for contract_v1.docx, got: ${JSON.stringify(revealCalls)}`
+  );
+
+  // 3. PDF preview (PDF.js + Web Worker -> non-empty canvas + 2 pages + zoom)
+  await page.locator('.md-file-link[data-file-path*="spec.pdf"]').click();
+  try {
+    await page.waitForSelector("#wb-doc-stage .wb-pdf-canvas", { timeout: 10000 });
+  } catch (err) {
+    const diag = await page.evaluate(() => ({
+      docStageHtml: document.getElementById("wb-doc-stage")?.innerHTML?.slice(0, 1000),
+      toolbarHtml: document.getElementById("wb-doc-toolbar")?.innerHTML?.slice(0, 600),
+    }));
+    throw new Error(`${err.message}\nconsoleErrors=${JSON.stringify(consoleErrors)}\ndiag=${JSON.stringify(diag)}`);
+  }
+  await page.waitForFunction(() => {
+    const canvases = document.querySelectorAll("#wb-doc-stage .wb-pdf-canvas");
+    return canvases.length === 2 && canvases[0].width > 100 && canvases[0].height > 100;
+  }, { timeout: 15000 });
+  const pdfToolbarText = await page.locator("#wb-doc-toolbar").textContent();
+  assert.match(pdfToolbarText || "", /1 \/ 2/);
+
+  // 4. XLSX multi-sheet preview + merged cells + switching sheets
+  await page.locator('.md-file-link[data-file-path*="metrics.xlsx"]').click();
+  await page.waitForSelector("#wb-doc-stage .wb-xlsx-table", { timeout: 15000 });
+  const sheet1Text = await page.locator("#wb-doc-stage .wb-xlsx-table").textContent();
+  assert.ok(sheet1Text?.includes("Summary Report") && sheet1Text?.includes("Widget A"));
+  await page.locator('#wb-doc-stage .wb-xlsx-tab:has-text("Regions")').click();
+  await page.waitForFunction(() =>
+    document.querySelector("#wb-doc-stage .wb-xlsx-table")?.textContent?.includes("Shenzhen")
+  );
+
+  // 5. PPTX canvas slides preview + Single mode toggle
+  await page.locator('.md-file-link[data-file-path*="deck.pptx"]').click();
+  await page.waitForSelector("#wb-doc-stage .wb-pptx-canvas", { timeout: 15000 });
+  await page.waitForFunction(() => {
+    const canvases = document.querySelectorAll("#wb-doc-stage .wb-pptx-canvas");
+    return canvases.length === 2 && canvases[0].width > 100;
+  }, { timeout: 15000 });
+  await page.locator('[data-doc-action="toggle-slide-mode"]').click();
+  assert.equal(await page.locator("#wb-doc-stage .wb-pptx-canvas").count(), 1);
+
+  // 6. ZIP archive preview + inline entry preview
+  await page.locator('.md-file-link[data-file-path*="bundle.zip"]').click();
+  await page.waitForSelector("#wb-doc-stage .wb-zip-entry-btn", { timeout: 15000 });
+  await page.locator('#wb-doc-stage .wb-zip-entry-btn:has-text("docs/readme.txt")').click();
+  await page.waitForSelector("#wb-doc-stage .wb-zip-text-pre", { timeout: 10000 });
+  const zipEntryText = await page.locator("#wb-doc-stage .wb-zip-text-pre").textContent();
+  assert.ok(zipEntryText?.includes("Inside zip preview text OK"));
+
+  // 7. RTF preview (Chinese + English prose)
+  await page.locator('.md-file-link[data-file-path*="notes.rtf"]').click();
+  await page.waitForSelector("#wb-doc-stage .wb-doc-prose", { timeout: 15000 });
+  const rtfText = await page.locator("#wb-doc-stage .wb-doc-prose").textContent();
+  assert.ok(rtfText?.includes("Hello RTF") && rtfText?.includes("测试") && rtfText?.includes("Second paragraph"));
+
+  // 8. WAV audio preview + speed/loop controls
+  await page.locator('.md-file-link[data-file-path*="tone.wav"]').click();
+  await page.waitForSelector('#wb-media-stage audio[data-media-player="audio"]', { timeout: 10000 });
+  await page.selectOption('#wb-media-stage [data-media-ctrl="speed"]', "1.5");
+  await page.locator('#wb-media-stage [data-media-ctrl="loop"]').click();
+  const audioProps = await page.evaluate(() => {
+    const a = document.querySelector('#wb-media-stage audio[data-media-player="audio"]');
+    return { rate: a?.playbackRate, loop: a?.loop };
+  });
+  assert.equal(audioProps.rate, 1.5);
+  assert.equal(audioProps.loop, true);
+
+  // 9. Right-click file link in chat -> Locate in right-side Files panel -> click row "..." button
+  await page.locator('.md-file-link[data-file-path*="spec.pdf"]').click({ button: "right" });
+  await page.waitForSelector("#file-action-menu-portal .file-action-menu", { timeout: 5000 });
+  await page.locator('#file-action-menu-portal [data-action="file-menu-locate-in-pane"]').click();
+  await page.waitForSelector('.wb-file-row-wrap.is-located[data-file-name="spec.pdf"]', { timeout: 10000 });
+
+  // Click the right-side file row "..." button
+  await page.locator('.wb-file-row-wrap[data-file-name="spec.pdf"] .wb-file-more-btn').click({ force: true });
+  await page.waitForSelector("#file-action-menu-portal .file-action-menu", { timeout: 5000 });
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.getElementById("file-action-menu-portal"), { timeout: 5000 });
+
+  // Right-click a file row in the right-side Files list -> menu opens
+  await page.locator('.wb-file-row-wrap[data-file-name="metrics.xlsx"] .wb-file-row').click({ button: "right" });
+  await page.waitForSelector("#file-action-menu-portal .file-action-menu", { timeout: 5000 });
+  await page.keyboard.press("Escape");
+
+  // 10. 7-viewport responsive check (AGENTS.md Section 2 matrix) with DOCX preview + file menu
+  await page.locator('.md-file-link[data-file-path*="contract_v1.docx"]').click();
+  await page.waitForSelector("#wb-doc-stage .wb-docx-shadow-host", { timeout: 15000 });
+
+  const viewports = [
+    { width: 375, height: 812 },
+    { width: 768, height: 1024 },
+    { width: 1024, height: 768 },
+    { width: 1180, height: 820 },
+    { width: 1440, height: 900 },
+    { width: 2560, height: 1080 },
+    { width: 812, height: 375 },
+  ];
+
+  for (const vp of viewports) {
+    await page.setViewportSize(vp);
+    await page.waitForTimeout(120);
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.ok(overflow <= 2, `Horizontal overflow at ${vp.width}x${vp.height}: ${overflow}px`);
+
+    const moreBtn = page.locator('[data-action="file-header-more"]');
+    if (await moreBtn.isVisible()) {
+      await moreBtn.click();
+      await page.waitForSelector("#file-action-menu-portal .file-action-menu", { timeout: 5000 });
+      await page.waitForTimeout(260);
+      const box = await page.locator("#file-action-menu-portal .file-action-menu").boundingBox();
+      assert.ok(box, `Menu boundingBox missing at ${vp.width}x${vp.height}`);
+      assert.ok(
+        box.x >= -1 && box.y >= -1 && box.x + box.width <= vp.width + 2 && box.y + box.height <= vp.height + 2,
+        `Menu escaped viewport at ${vp.width}x${vp.height}: ${JSON.stringify(box)}`
+      );
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.getElementById("file-action-menu-portal"), { timeout: 5000 });
+    }
+  }
+
+  assert.deepEqual(consoleErrors, [], `Unexpected console/page errors: ${consoleErrors.join(" | ")}`);
+});

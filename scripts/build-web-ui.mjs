@@ -92,7 +92,11 @@ function createWebResolverPlugin({ trimmedCopySource }) {
   return {
     name: "lmcp-web-ui-resolver",
     resolveId(source, importer) {
-      if (source === "/assets/workspace-kit.js" || source === "/assets/interaction-kit.js") {
+      if (
+        source === "/assets/workspace-kit.js" ||
+        source === "/assets/interaction-kit.js" ||
+        source.startsWith("/assets/viewers/")
+      ) {
         return { id: source, external: true };
       }
       if (source === "/assets/copy.js") {
@@ -133,6 +137,9 @@ function createWorkspaceKitPlugin() {
   return {
     name: "lmcp-workspace-kit-resolver",
     resolveId(source) {
+      if (source.startsWith("/assets/viewers/")) {
+        return { id: source, external: true };
+      }
       if (source === "/assets/markdown.js") {
         return VIRTUAL_ESC_STUB;
       }
@@ -209,6 +216,7 @@ export async function buildWebUi({ silent = false } = {}) {
 
     const kitCode = await bundleSingleEntry(rolldown, {
       input: path.join(publicDir, "workspace-kit.js"),
+      external: [/^\/assets\/viewers\//],
       plugins: [createWorkspaceKitPlugin()],
     });
     fs.writeFileSync(kitOut, kitCode, "utf8");

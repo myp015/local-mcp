@@ -105,8 +105,13 @@ test("parseByteRange and classifyWorkspaceMedia handle RFC 9110 ranges and media
   assert.equal(classifyWorkspaceMedia("clip.mov").mime, "video/quicktime");
   assert.equal(classifyWorkspaceMedia("song.flac").category, "audio");
   assert.equal(classifyWorkspaceMedia("voice.aac").mime, "audio/aac");
-  assert.equal(classifyWorkspaceMedia("movie.mkv").category, "unsupported_media");
+  assert.equal(classifyWorkspaceMedia("movie.mkv").category, "video");
+  assert.equal(classifyWorkspaceMedia("stream.flv").category, "video");
   assert.equal(classifyWorkspaceMedia("movie.avi").category, "unsupported_media");
+  assert.equal(classifyWorkspaceMedia("report.docx").category, "document");
+  assert.equal(classifyWorkspaceMedia("sheet.xlsx").category, "document");
+  assert.equal(classifyWorkspaceMedia("deck.pptx").category, "document");
+  assert.equal(classifyWorkspaceMedia("spec.pdf").category, "pdf");
 });
 
 test("disk LRU image preview cache enforces byte ceiling and evicts least-recently-used entries", async (t) => {
@@ -199,6 +204,7 @@ test("workspace media preview transcodes PNG/JPG > 120KB to WebP with alpha, cac
     mp4: path.join(allowedRoot, "demo.mp4"),
     mp3: path.join(allowedRoot, "track.mp3"),
     mkv: path.join(allowedRoot, "cold.mkv"),
+    avi: path.join(allowedRoot, "legacy.avi"),
     outsideMp4: path.join(outsideDir, "secret.mp4"),
   };
 
@@ -213,6 +219,7 @@ test("workspace media preview transcodes PNG/JPG > 120KB to WebP with alpha, cac
     writeFile(paths.mp4, mediaBytes),
     writeFile(paths.mp3, mediaBytes),
     writeFile(paths.mkv, mediaBytes),
+    writeFile(paths.avi, mediaBytes),
     writeFile(paths.outsideMp4, mediaBytes),
   ]);
 
@@ -270,7 +277,8 @@ test("workspace media preview transcodes PNG/JPG > 120KB to WebP with alpha, cac
   assert.equal(listJson.entries.find((e) => e.name === "alpha-large.png")?.mediaKind, "image");
   assert.equal(listJson.entries.find((e) => e.name === "demo.mp4")?.mediaKind, "video");
   assert.equal(listJson.entries.find((e) => e.name === "track.mp3")?.mediaKind, "audio");
-  assert.equal(listJson.entries.find((e) => e.name === "cold.mkv")?.mediaKind, "unsupported_media");
+  assert.equal(listJson.entries.find((e) => e.name === "cold.mkv")?.mediaKind, "video");
+  assert.equal(listJson.entries.find((e) => e.name === "legacy.avi")?.mediaKind, "unsupported_media");
 
   // 2. Large PNG (> 120 KB) -> WebP preview preserving alpha, then cache HIT, then 304 ETag
   const pngMetaRes = await fetch(`${origin}/api/ui/workspace/file?path=${encodeURIComponent(paths.largePng)}`, {
@@ -407,9 +415,17 @@ test("workspace media preview transcodes PNG/JPG > 120KB to WebP with alpha, cac
       headers: { Cookie: cookie },
     })
   ).json();
-  assert.equal(mkvMeta.kind, "download");
-  assert.equal(mkvMeta.reason, "unsupported_media");
-  assert.equal(mkvMeta.mediaFormat, "MKV");
+  assert.equal(mkvMeta.kind, "video");
+  assert.equal(mkvMeta.mime, "video/x-matroska");
+
+  const aviMeta = await (
+    await fetch(`${origin}/api/ui/workspace/file?path=${encodeURIComponent(paths.avi)}`, {
+      headers: { Cookie: cookie },
+    })
+  ).json();
+  assert.equal(aviMeta.kind, "download");
+  assert.equal(aviMeta.reason, "unsupported_media");
+  assert.equal(aviMeta.mediaFormat, "AVI");
 
   const rangeRes1 = await fetch(`${origin}${mp4Meta.streamUrl}`, {
     headers: { Cookie: cookie, Range: "bytes=0-127" },
@@ -741,16 +757,17 @@ test("workspace API serves .ts/.mts/.cts, fake media, and extensionless/unknown-
     assert.ok(typeof meta.content === "string" && meta.content.length > 0);
   }
 
-  // Real PDF (even ASCII-only without NUL) -> download card with PDF metadata
+  // Real PDF (even ASCII-only without NUL) -> document descriptor with PDF metadata
   const pdfMeta = await (
     await fetch(`${origin}/api/ui/workspace/file?path=${encodeURIComponent(files.realPdf)}`, {
       headers: { Cookie: cookie },
     })
   ).json();
-  assert.equal(pdfMeta.kind, "download");
-  assert.equal(pdfMeta.reason, "binary");
+  assert.equal(pdfMeta.kind, "document");
+  assert.equal(pdfMeta.documentType, "pdf");
   assert.equal(pdfMeta.mime, "application/pdf");
   assert.equal(pdfMeta.mediaFormat, "PDF");
+  assert.match(pdfMeta.rawUrl, /mode=raw/);
 
   // Real binary -> binary download card
   const binMeta = await (

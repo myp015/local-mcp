@@ -4,7 +4,7 @@ import path from "node:path";
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 
 const DEFAULT_CSP =
-  "default-src 'self'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws: wss:; frame-src 'self' https: http:";
+  "default-src 'self'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:; connect-src 'self' ws: wss: blob: data:; frame-src 'self' https: http:";
 
 const COMPRESSIBLE_CONTENT_TYPE_RE = /^(?:text\/|application\/(?:javascript|json|manifest\+json)|image\/svg\+xml)/i;
 const MIN_COMPRESS_BYTES = 512;
@@ -76,6 +76,15 @@ export const UI_STATIC_ASSET_DEFS = Object.freeze([
   { routePath: "/assets/html-escape.js", relFile: "html-escape.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/a2ui-renderer.js", relFile: "a2ui-renderer.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/media-preview.js", relFile: "media-preview.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/doc-preview.js", relFile: "doc-preview.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/viewers/pdf-viewer.js", relFile: "viewers/pdf-viewer.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "binary" },
+  { routePath: "/assets/viewers/pdf-worker.js", relFile: "viewers/pdf-worker.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "binary" },
+  { routePath: "/assets/viewers/docx-viewer.js", relFile: "viewers/docx-viewer.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "binary" },
+  { routePath: "/assets/viewers/xlsx-viewer.js", relFile: "viewers/xlsx-viewer.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "binary" },
+  { routePath: "/assets/viewers/pptx-viewer.js", relFile: "viewers/pptx-viewer.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "binary" },
+  { routePath: "/assets/viewers/zip-viewer.js", relFile: "viewers/zip-viewer.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "binary" },
+  { routePath: "/assets/viewers/mpegts-player.js", relFile: "viewers/mpegts-player.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "binary" },
+  { routePath: "/assets/viewers/hls-player.js", relFile: "viewers/hls-player.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "binary" },
   { routePath: "/assets/markdown-parser.js", relFile: "markdown-parser.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/mermaid.js", relFile: "mermaid.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/math.js", relFile: "math.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },

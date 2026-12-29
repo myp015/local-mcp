@@ -29,6 +29,10 @@ export const VIDEO_MEDIA_MIME = Object.freeze({
   ".webm": "video/webm",
   ".mov": "video/quicktime",
   ".ogv": "video/ogg",
+  ".mkv": "video/x-matroska",
+  ".flv": "video/x-flv",
+  ".3gp": "video/3gpp",
+  ".m3u8": "application/vnd.apple.mpegurl",
 });
 
 export const AUDIO_MEDIA_MIME = Object.freeze({
@@ -38,21 +42,65 @@ export const AUDIO_MEDIA_MIME = Object.freeze({
   ".oga": "audio/ogg",
   ".opus": "audio/opus",
   ".m4a": "audio/mp4",
+  ".m4b": "audio/mp4",
+  ".m4r": "audio/mp4",
   ".flac": "audio/flac",
   ".aac": "audio/aac",
+  ".weba": "audio/webm",
+  ".aif": "audio/aiff",
+  ".aiff": "audio/aiff",
+  ".caf": "audio/x-caf",
+  ".mp2": "audio/mpeg",
+});
+
+export const DOCUMENT_PREVIEW_MIME = Object.freeze({
+  ".pdf": "application/pdf",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
+  ".xls": "application/vnd.ms-excel",
+  ".xlsb": "application/vnd.ms-excel.sheet.binary.macroEnabled.12",
+  ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".odt": "application/vnd.oasis.opendocument.text",
+  ".rtf": "application/rtf",
+  ".zip": "application/zip",
+});
+
+export const DOCUMENT_TYPE_BY_EXT = Object.freeze({
+  ".pdf": "pdf",
+  ".docx": "docx",
+  ".xlsx": "xlsx",
+  ".xlsm": "xlsx",
+  ".xls": "xls",
+  ".xlsb": "xlsx",
+  ".ods": "ods",
+  ".pptx": "pptx",
+  ".odt": "odt",
+  ".rtf": "rtf",
+  ".zip": "zip",
+});
+
+const ZIP_DOCUMENT_TYPE_BY_EXT = Object.freeze({
+  ".docx": "docx",
+  ".xlsx": "xlsx",
+  ".xlsm": "xlsx",
+  ".xlsb": "xlsx",
+  ".ods": "ods",
+  ".pptx": "pptx",
+  ".odt": "odt",
+  ".zip": "zip",
 });
 
 export const UNSUPPORTED_MEDIA_MIME = Object.freeze({
-  ".mkv": "video/x-matroska",
   ".avi": "video/x-msvideo",
   ".wmv": "video/x-ms-wmv",
-  ".flv": "video/x-flv",
   ".rmvb": "application/vnd.rn-realmedia-vbr",
   ".rm": "application/vnd.rn-realmedia",
   ".vob": "video/dvd",
-  ".3gp": "video/3gpp",
   ".wma": "audio/x-ms-wma",
   ".ape": "audio/ape",
+  ".amr": "audio/amr",
 });
 
 export const AMBIGUOUS_MPEG_TS_EXTS = new Set([".ts", ".mts", ".m2ts"]);
@@ -128,6 +176,16 @@ export function classifyExtensionMedia(filePath) {
       category: "audio",
       ext,
       mime: AUDIO_MEDIA_MIME[ext],
+      transcodableImage: false,
+    };
+  }
+  if (DOCUMENT_PREVIEW_MIME[ext]) {
+    return {
+      category: ext === ".pdf" ? "pdf" : "document",
+      documentType: DOCUMENT_TYPE_BY_EXT[ext] || "",
+      ext,
+      mime: DOCUMENT_PREVIEW_MIME[ext],
+      format: ext.slice(1).toUpperCase(),
       transcodableImage: false,
     };
   }
@@ -311,6 +369,18 @@ export function detectMagicBytes(buf, ext = "") {
         return { category: "audio", mime: "audio/wav", format: "WAV", transcodableImage: false };
       }
     }
+    if (head4 === "FORM" && buf.length >= 12) {
+      const sub = buf.toString("ascii", 8, 12);
+      if (sub === "AIFF" || sub === "AIFC") {
+        return { category: "audio", mime: "audio/aiff", format: "AIFF", transcodableImage: false };
+      }
+    }
+    if (head4 === "caff") {
+      return { category: "audio", mime: "audio/x-caf", format: "CAF", transcodableImage: false };
+    }
+    if (buf.length >= 5 && buf.toString("ascii", 0, 5) === "#!AMR") {
+      return { category: "unsupported_media", mime: "audio/amr", format: "AMR", transcodableImage: false };
+    }
   }
 
   if (
@@ -333,13 +403,29 @@ export function detectMagicBytes(buf, ext = "") {
     return { category: "image", mime: "image/x-icon", format: "ICO", transcodableImage: false };
   }
 
-  const pdfOffset =
+  const bomOffset =
     buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf ? 3 : 0;
   if (
-    (buf.length >= pdfOffset + 5 && buf.toString("ascii", pdfOffset, pdfOffset + 5) === "%PDF-") ||
+    (buf.length >= bomOffset + 5 && buf.toString("ascii", bomOffset, bomOffset + 5) === "%PDF-") ||
     (normExt === ".pdf" && buf.subarray(0, Math.min(buf.length, MAGIC_SNIFF_BYTES)).includes("%PDF-"))
   ) {
-    return { category: "pdf", mime: "application/pdf", format: "PDF", transcodableImage: false };
+    return { category: "pdf", documentType: "pdf", mime: "application/pdf", format: "PDF", transcodableImage: false };
+  }
+
+  if (
+    normExt === ".rtf" &&
+    buf.length >= bomOffset + 5 &&
+    buf.toString("ascii", bomOffset, Math.min(buf.length, bomOffset + 16)).trimStart().startsWith("{\\rtf")
+  ) {
+    return { category: "document", documentType: "rtf", mime: "application/rtf", format: "RTF", transcodableImage: false };
+  }
+
+  if (
+    normExt === ".m3u8" &&
+    buf.length >= bomOffset + 7 &&
+    buf.toString("ascii", bomOffset, Math.min(buf.length, bomOffset + 32)).trimStart().startsWith("#EXTM3U")
+  ) {
+    return { category: "video", mime: "application/vnd.apple.mpegurl", format: "HLS", transcodableImage: false };
   }
 
   if (buf.length >= 12 && buf.toString("ascii", 4, 8) === "ftyp") {
@@ -348,24 +434,24 @@ export function detectMagicBytes(buf, ext = "") {
       // Invalid or plain-text ftyp box size (e.g. leading ASCII spaces)
     } else {
       const brand = buf.toString("ascii", 8, 12);
-    if (brand === "avif" || brand === "avis") {
-      return { category: "image", mime: "image/avif", format: "AVIF", transcodableImage: false };
-    }
-    if (brand === "qt  ") {
-      return { category: "video", mime: "video/quicktime", format: "MOV", transcodableImage: false };
-    }
-    if (brand === "M4A " || brand === "M4B " || brand === "M4P ") {
-      return { category: "audio", mime: "audio/mp4", format: "M4A", transcodableImage: false };
-    }
-    if (brand.startsWith("3gp") || brand.startsWith("3g2")) {
-      return { category: "unsupported_media", mime: "video/3gpp", format: "3GP", transcodableImage: false };
-    }
-    if (normExt === ".m4a") {
-      return { category: "audio", mime: "audio/mp4", format: "M4A", transcodableImage: false };
-    }
-    if (normExt === ".mov") {
-      return { category: "video", mime: "video/quicktime", format: "MOV", transcodableImage: false };
-    }
+      if (brand === "avif" || brand === "avis") {
+        return { category: "image", mime: "image/avif", format: "AVIF", transcodableImage: false };
+      }
+      if (brand === "qt  ") {
+        return { category: "video", mime: "video/quicktime", format: "MOV", transcodableImage: false };
+      }
+      if (brand === "M4A " || brand === "M4B " || brand === "M4P ") {
+        return { category: "audio", mime: "audio/mp4", format: "M4A", transcodableImage: false };
+      }
+      if (brand.startsWith("3gp") || brand.startsWith("3g2")) {
+        return { category: "video", mime: "video/3gpp", format: "3GP", transcodableImage: false };
+      }
+      if (normExt === ".m4a" || normExt === ".m4b" || normExt === ".m4r") {
+        return { category: "audio", mime: "audio/mp4", format: normExt.slice(1).toUpperCase(), transcodableImage: false };
+      }
+      if (normExt === ".mov") {
+        return { category: "video", mime: "video/quicktime", format: "MOV", transcodableImage: false };
+      }
       return {
         category: "video",
         mime: "video/mp4",
@@ -377,10 +463,14 @@ export function detectMagicBytes(buf, ext = "") {
 
   if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
     const headLatin = buf.subarray(0, Math.min(buf.length, 128)).toString("latin1").toLowerCase();
-    const isWebm = headLatin.includes("webm") || (!headLatin.includes("matroska") && normExt === ".webm");
-    return isWebm
-      ? { category: "video", mime: "video/webm", format: "WEBM", transcodableImage: false }
-      : { category: "unsupported_media", mime: "video/x-matroska", format: "MKV", transcodableImage: false };
+    const isWebm = headLatin.includes("webm") || (!headLatin.includes("matroska") && (normExt === ".webm" || normExt === ".weba"));
+    if (isWebm) {
+      if (normExt === ".weba") {
+        return { category: "audio", mime: "audio/webm", format: "WEBA", transcodableImage: false };
+      }
+      return { category: "video", mime: "video/webm", format: "WEBM", transcodableImage: false };
+    }
+    return { category: "video", mime: "video/x-matroska", format: "MKV", transcodableImage: false };
   }
 
   if (buf.length >= 4 && buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53) {
@@ -435,12 +525,12 @@ export function detectMagicBytes(buf, ext = "") {
 
   if (matchBytesAt(buf, 0, ASF_GUID)) {
     return normExt === ".wma"
-      ? { category: "audio", mime: "audio/x-ms-wma", format: "WMA", transcodableImage: false }
+      ? { category: "unsupported_media", mime: "audio/x-ms-wma", format: "WMA", transcodableImage: false }
       : { category: "unsupported_media", mime: "video/x-ms-wmv", format: "WMV", transcodableImage: false };
   }
 
   if (buf.length >= 4 && buf[0] === 0x46 && buf[1] === 0x4c && buf[2] === 0x56 && buf[3] === 0x01) {
-    return { category: "unsupported_media", mime: "video/x-flv", format: "FLV", transcodableImage: false };
+    return { category: "video", mime: "video/x-flv", format: "FLV", transcodableImage: false };
   }
 
   if (buf.length >= 4 && buf[0] === 0x2e && buf[1] === 0x52 && buf[2] === 0x4d && buf[3] === 0x46) {
@@ -472,6 +562,16 @@ export function detectMagicBytes(buf, ext = "") {
     buf[1] === 0x4b &&
     ((buf[2] === 0x03 && buf[3] === 0x04) || (buf[2] === 0x05 && buf[3] === 0x06) || (buf[2] === 0x07 && buf[3] === 0x08))
   ) {
+    const zipDocType = ZIP_DOCUMENT_TYPE_BY_EXT[normExt];
+    if (zipDocType) {
+      return {
+        category: "document",
+        documentType: zipDocType,
+        mime: DOCUMENT_PREVIEW_MIME[normExt] || "application/zip",
+        format: normExt.slice(1).toUpperCase(),
+        transcodableImage: false,
+      };
+    }
     return {
       category: "binary",
       mime: "application/zip",
@@ -513,6 +613,15 @@ export function detectMagicBytes(buf, ext = "") {
   }
 
   if (matchBytesAt(buf, 0, OLE2_SIG)) {
+    if (normExt === ".xls") {
+      return {
+        category: "document",
+        documentType: "xls",
+        mime: "application/vnd.ms-excel",
+        format: "XLS",
+        transcodableImage: false,
+      };
+    }
     return {
       category: "binary",
       mime: "application/x-ole-storage",

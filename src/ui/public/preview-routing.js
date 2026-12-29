@@ -22,21 +22,32 @@ export const VIDEO_MIME_BY_EXT = {
   ".webm": "video/webm",
   ".mov": "video/quicktime",
   ".ogv": "video/ogg",
+  ".mkv": "video/x-matroska",
+  ".flv": "video/x-flv",
+  ".3gp": "video/3gpp",
+  ".m3u8": "application/vnd.apple.mpegurl",
 };
 
 export const AUDIO_MIME_BY_EXT = {
   ".mp3": "audio/mpeg",
   ".wav": "audio/wav",
   ".m4a": "audio/mp4",
+  ".m4b": "audio/mp4",
+  ".m4r": "audio/mp4",
   ".ogg": "audio/ogg",
   ".oga": "audio/ogg",
   ".opus": "audio/opus",
   ".flac": "audio/flac",
   ".aac": "audio/aac",
+  ".weba": "audio/webm",
+  ".aif": "audio/aiff",
+  ".aiff": "audio/aiff",
+  ".caf": "audio/x-caf",
+  ".mp2": "audio/mpeg",
 };
 
 export const KNOWN_UNPREVIEWABLE_EXTS = new Set([
-  ".doc", ".xls", ".ppt", ".rtf", ".odt", ".ods", ".odp",
+  ".doc", ".ppt", ".odp",
   ".pages", ".numbers", ".key", ".rar", ".7z", ".tar", ".gz",
   ".tgz", ".bz2", ".xz", ".tif", ".tiff", ".psd", ".ai",
   ".sketch", ".fig", ".xd", ".exe", ".msi", ".dmg", ".pkg",
@@ -114,6 +125,12 @@ export function resolvePreviewRouteKind(filePathOrExt, serverMeta = null) {
     if (serverKind === "image") return "image";
     if (serverKind === "video") return "video";
     if (serverKind === "audio") return "audio";
+    if (serverKind === "document") {
+      const dt = String(serverMeta.documentType || "").toLowerCase();
+      if (dt === "xlsx" || dt === "xls" || dt === "ods") return "excel";
+      if (dt) return dt;
+      return "document";
+    }
     if (serverKind === "download") return "binary";
     if (serverKind === "text") {
       const explicitRoute = String(serverMeta.routeKind || "").toLowerCase();
@@ -138,12 +155,15 @@ export function resolvePreviewRouteKind(filePathOrExt, serverMeta = null) {
   if (AUDIO_MIME_BY_EXT[ext]) return "audio";
   if (ext === ".pdf") return "pdf";
   if (ext === ".html" || ext === ".htm") return "html";
-  if (ext === ".xlsx" || ext === ".xlsm") return "excel";
+  if (ext === ".xlsx" || ext === ".xlsm" || ext === ".xls" || ext === ".xlsb" || ext === ".ods") return "excel";
   if (ext === ".csv" || ext === ".tsv") return "csv";
   if (ext === ".docx") return "docx";
+  if (ext === ".pptx") return "pptx";
+  if (ext === ".odt") return "odt";
+  if (ext === ".rtf") return "rtf";
   if (ext === ".zip") return "zip";
   if (ext === ".md" || ext === ".markdown" || ext === ".mdx") return "markdown";
-  if (KNOWN_UNPREVIEWABLE_EXTS.has(ext) || ext === ".pptx") return "binary";
+  if (KNOWN_UNPREVIEWABLE_EXTS.has(ext)) return "binary";
   return "text";
 }
 

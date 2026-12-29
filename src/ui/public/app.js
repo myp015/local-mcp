@@ -725,6 +725,7 @@ async function ensureWorkspaceKit() {
 
 function wkDisposeMedia(openFile, opts) {
   workspaceKitMod?.disposeWorkspaceMediaState?.(openFile, opts);
+  workspaceKitMod?.disposeWorkspaceDocumentState?.({ keepBufferCache: !opts?.clearCache });
 }
 
 function wkEntryIcon(ent) {
@@ -1615,6 +1616,10 @@ const state = {
   sessionMenuCopyOpen: false,
   sessionMenuAnchorRect: null,
   sessionMenuOpenedAt: 0,
+  fileMenuTarget: null,
+  fileMenuAnchorRect: null,
+  fileMenuOpenedAt: 0,
+  filesLocatedPath: "",
   suppressSessionClickId: "",
   suppressSessionClickUntil: 0,
   sessionReturnStack: [],
@@ -7386,6 +7391,7 @@ async function p2pMediaFetch(pathOrUrl, options = {}) {
         status: Number(p2pRes.status || 200),
         headers: hdrs,
         blob: async () => p2pRes.blob,
+        arrayBuffer: async () => p2pRes.blob.arrayBuffer(),
         p2p: true,
       };
     } catch (err) {
@@ -7604,6 +7610,7 @@ globalThis.__lmcpMobileFetch = unifiedFetch;
 globalThis.__lmcpP2pFetch = p2pMediaFetch;
 globalThis.__lmcpResolveApiUrl = resolveApiUrl;
 globalThis.__lmcpPrepareMediaStreamUrl = prepareMediaStreamUrl;
+globalThis.__lmcpIsMobileBridge = () => isMobileContainerEnv();
 
 function resolveP2pRpcRequest(url, options = {}) {
   if (!liveP2p.isActive() || options.bypassP2p === true || options.signal?.aborted) return null;
@@ -17370,6 +17377,7 @@ function applyOpenedWorkspaceFileData(
     ...(data.previewUrl ? { previewUrl: toActiveDeviceUiUrl(data.previewUrl) } : {}),
     ...(data.rawUrl ? { rawUrl: toActiveDeviceUiUrl(data.rawUrl) } : {}),
     ...(data.streamUrl ? { streamUrl: toActiveDeviceUiUrl(data.streamUrl) } : {}),
+    ...(data.transcodeUrl ? { transcodeUrl: toActiveDeviceUiUrl(data.transcodeUrl) } : {}),
     routeKind,
     relPath: derivedRel,
   };
@@ -26478,7 +26486,12 @@ function renderRightFilesMarkup() {
     const canEdit = f.kind === "text" && f.editable && !isPartial;
     const canTriggerEdit = canEdit || (f.kind === "text" && isPartial && Boolean(f.canEditFull));
     const isDirty = state.fileEditing && state.fileDraft !== String(f.content || "");
-    const isMediaView = f.kind === "image" || f.kind === "video" || f.kind === "audio";
+    const isDocumentView = f.kind === "document";
+    const isTranscodeMedia =
+      f.kind === "download" &&
+      f.reason === "unsupported_media" &&
+      Boolean(f.mediaState?.transcodeActive && f.transcodeUrl);
+    const isMediaView = f.kind === "image" || f.kind === "video" || f.kind === "audio" || isTranscodeMedia;
     const routeKind = wk.resolvePreviewRouteKind(f.relPath || f.name || f.path, f);
     const visualCapable = f.kind === "text" && wk.isVisualPreviewRouteKind(routeKind) && (!isPartial || Boolean(f.fullPreviewAllowed));
     const activeMode = !state.fileEditing && !isPartial && visualCapable && state.fileViewMode === "preview" ? "preview" : "source";
@@ -26609,6 +26622,8 @@ function renderRightFilesMarkup() {
           bottomEdgeHtml,
         }).markup;
       }
+    } else if (isDocumentView) {
+      bodyHtml = wk.renderWorkspaceDocumentBody(f, { wb, icons: ICONS, formatBytes });
     } else if (isMediaView) {
       bodyHtml = wk.renderWorkspaceMediaBody(f, { wb, icons: ICONS, formatBytes, hideBar: true });
     } else {
@@ -26619,14 +26634,23 @@ function renderRightFilesMarkup() {
           ? wb.filesBinaryHint
           : wb.filesLargeHint;
       const formatTag = f.mediaFormat ? `${esc(f.mediaFormat)} · ` : "";
+      const canTranscode = f.reason === "unsupported_media" && Boolean(f.transcodeUrl);
       bodyHtml = `
         <div class="wb-scroll">
           <div class="wb-download-card">
             <div style="font-weight:600;word-break:break-all;">${esc(f.name)}</div>
             <div class="wb-file-meta">${formatTag}${esc(formatBytes(f.size))}</div>
             <div class="field-hint">${esc(hint || "Download to inspect locally")}</div>
-            <div>
-              <a class="btn btn-gold" href="${esc(f.downloadUrl)}" download="${esc(f.name)}" data-p2p-file-download="1" data-file-size="${Number(f.size || 0)}" data-download-name="${esc(f.name)}" data-download-mime="${esc(f.mime || "")}">
+            <div class="wb-download-card-actions">
+              ${
+                canTranscode
+                  ? `<button type="button" class="btn btn-gold" data-action="file-play-transcode">${esc(wb.mediaTranscodePlay || "Stream with transcoding")}</button>`
+                  : ""
+              }
+              <button type="button" class="btn" data-action="file-menu-reveal-os" data-path="${esc(f.path)}" data-name="${esc(f.name)}">
+                <span>${esc(wb.fileActionRevealOs || "Reveal in File Explorer")}</span>
+              </button>
+              <a class="btn${canTranscode ? "" : " btn-gold"}" href="${esc(f.downloadUrl)}" download="${esc(f.name)}" data-p2p-file-download="1" data-file-size="${Number(f.size || 0)}" data-download-name="${esc(f.name)}" data-download-mime="${esc(f.mime || "")}">
                 ${ICONS.download}
                 <span>${esc(wb.filesDownload || "Download")}</span>
               </a>
@@ -26646,16 +26670,21 @@ function renderRightFilesMarkup() {
         `
         : "";
 
-    const mediaMeta = isMediaView ? wk.getWorkspaceMediaHeaderMeta(f, { wb, formatBytes }) : null;
+    const mediaMeta = isDocumentView
+      ? wk.getWorkspaceDocumentHeaderMeta(f, { wb, formatBytes })
+      : isMediaView
+      ? wk.getWorkspaceMediaHeaderMeta(f, { wb, formatBytes })
+      : null;
     const downloadUrl = mediaMeta?.downloadUrl || f.downloadUrl || "";
     const downloadLabel = mediaMeta?.downloadLabel || wb.filesDownload || "Download";
     const showReadOnlySubbar = f.kind === "text" && !state.capabilities?.writes && !sliceBarHtml;
+    const headerMenuOpen = state.fileMenuTarget?.source === "header" && state.fileMenuTarget?.path === f.path;
 
     return `
       <div class="wb-toolbar wb-file-header">
         <div class="wb-file-header-left">
           <button type="button" class="btn btn-icon btn-compact" data-action="files-back-list" title="${esc(wb.backLabel || "Back")}" data-tip="${esc(wb.backLabel || "Back")}" aria-label="${esc(wb.backLabel || "Back")}">${ICONS.back}</button>
-          <span class="wb-path-crumb wb-file-crumb" data-tip="${esc(f.path)}" title="${esc(f.path)}">${renderFileBreadcrumbHtml(f.relPath || f.name, f.name, isDirty)}</span>
+          <span class="wb-path-crumb wb-file-crumb" data-file-path="${esc(f.path)}" data-tip="${esc(f.path)}" title="${esc(f.path)}">${renderFileBreadcrumbHtml(f.relPath || f.name, f.name, isDirty)}</span>
         </div>
         <div class="wb-toolbar-actions wb-file-header-actions">
           ${
@@ -26702,6 +26731,7 @@ function renderRightFilesMarkup() {
               ? `<button type="button" class="btn btn-icon btn-compact" data-action="files-delete-open" title="${esc(wb.filesDelete || "Delete")}" data-tip="${esc(wb.filesDelete || "Delete")}" aria-label="${esc(wb.filesDelete || "Delete")}">${ICONS.trash}</button>`
               : ""
           }
+          <button type="button" class="btn btn-icon btn-compact wb-file-header-more-btn${headerMenuOpen ? " is-active" : ""}" data-action="file-header-more" title="${esc(wb.fileMoreActions || "More actions")}" data-tip="${esc(wb.fileMoreActions || "More actions")}" aria-label="${esc(wb.fileMoreActions || "More actions")}" aria-haspopup="menu" aria-expanded="${headerMenuOpen ? "true" : "false"}">${ICONS.moreHorizontal}</button>
         </div>
       </div>
       ${sliceBarHtml}
@@ -26864,13 +26894,15 @@ function renderRightFilesMarkup() {
         ${state.filesEntries
           .map((ent) => {
             const isSelected = selectMode && state.filesSelectedPaths.has(ent.path);
+            const isLocated = Boolean(state.filesLocatedPath && state.filesLocatedPath === ent.path);
+            const isMenuOpen = state.fileMenuTarget?.source === "list" && state.fileMenuTarget?.path === ent.path;
             const rowAction = selectMode
               ? "files-toggle-select"
               : ent.kind === "dir"
                 ? "files-open-dir"
                 : "files-open-file";
             return `
-              <div class="wb-file-row-wrap${selectMode ? " is-select-mode" : ""}${isSelected ? " is-selected" : ""}">
+              <div class="wb-file-row-wrap${selectMode ? " is-select-mode" : ""}${isSelected ? " is-selected" : ""}${isLocated ? " is-located" : ""}${isMenuOpen ? " is-menu-open" : ""}" data-file-path="${esc(ent.path)}" data-file-rel="${esc(ent.relPath)}" data-file-name="${esc(ent.name)}" data-file-kind="${esc(ent.kind)}">
                 <button
                   type="button"
                   class="wb-file-row"
@@ -26892,18 +26924,37 @@ function renderRightFilesMarkup() {
                   <span class="wb-file-meta">${ent.kind === "dir" ? "/" : esc(formatBytes(ent.size))}</span>
                 </button>
                 ${
-                  !selectMode && canWrite
-                    ? `<button
-                        type="button"
-                        class="wb-file-del-btn"
-                        data-action="files-delete-one"
-                        data-path="${esc(ent.path)}"
-                        data-rel="${esc(ent.relPath)}"
-                        data-name="${esc(ent.name)}"
-                        data-kind="${esc(ent.kind)}"
-                        title="${esc(wb.filesDelete || "Delete")}"
-                        aria-label="${esc(wb.filesDelete || "Delete")} ${esc(ent.name)}"
-                      >${ICONS.trash}</button>`
+                  !selectMode
+                    ? `<span class="wb-file-row-actions">
+                        ${
+                          canWrite
+                            ? `<button
+                                type="button"
+                                class="wb-file-del-btn"
+                                data-action="files-delete-one"
+                                data-path="${esc(ent.path)}"
+                                data-rel="${esc(ent.relPath)}"
+                                data-name="${esc(ent.name)}"
+                                data-kind="${esc(ent.kind)}"
+                                title="${esc(wb.filesDelete || "Delete")}"
+                                aria-label="${esc(wb.filesDelete || "Delete")} ${esc(ent.name)}"
+                              >${ICONS.trash}</button>`
+                            : ""
+                        }
+                        <button
+                          type="button"
+                          class="wb-file-more-btn${isMenuOpen ? " is-open" : ""}"
+                          data-action="files-row-more"
+                          data-path="${esc(ent.path)}"
+                          data-rel="${esc(ent.relPath)}"
+                          data-name="${esc(ent.name)}"
+                          data-kind="${esc(ent.kind)}"
+                          title="${esc(wb.fileMoreActions || "More actions")}"
+                          aria-label="${esc(wb.fileMoreActions || "More actions")} ${esc(ent.name)}"
+                          aria-haspopup="menu"
+                          aria-expanded="${isMenuOpen ? "true" : "false"}"
+                        >${ICONS.moreHorizontal}</button>
+                      </span>`
                     : ""
                 }
               </div>
@@ -26989,6 +27040,19 @@ function renderRightFilesMarkup() {
           title="${esc(wb.filesRefresh || "Refresh")}"
           aria-label="${esc(wb.filesRefresh || "Refresh")}"
         >${ICONS.refresh}</button>
+        ${
+          state.filesCwd
+            ? `<button
+                type="button"
+                class="btn btn-icon btn-compact${state.fileMenuTarget?.source === "dir-toolbar" ? " is-active" : ""}"
+                data-action="files-dir-more"
+                title="${esc(wb.fileMoreActions || "More actions")}"
+                aria-label="${esc(wb.fileMoreActions || "More actions")}"
+                aria-haspopup="menu"
+                aria-expanded="${state.fileMenuTarget?.source === "dir-toolbar" ? "true" : "false"}"
+              >${ICONS.moreHorizontal}</button>`
+            : ""
+        }
       </div>`
       }
     </div>
@@ -28462,6 +28526,37 @@ function bindRightPanePostRender() {
     });
   }
   hydrateLocalMarkdownImages(document.getElementById("right-pane-region"));
+  const docStageEl = document.getElementById("wb-doc-stage");
+  if (docStageEl && state.openFile?.kind === "document" && workspaceKitMod?.mountWorkspaceDocumentPreview) {
+    const docToolbarEl = document.getElementById("wb-doc-toolbar");
+    void workspaceKitMod.mountWorkspaceDocumentPreview(docStageEl, docToolbarEl, state.openFile, {
+      wb: wbCopy(),
+      icons: ICONS,
+      formatBytes,
+    });
+  }
+  const mediaStageEl = document.getElementById("wb-media-stage");
+  if (
+    mediaStageEl &&
+    state.openFile &&
+    (state.openFile.kind === "video" ||
+      state.openFile.kind === "audio" ||
+      (state.openFile.kind === "download" && state.openFile.mediaState?.transcodeActive)) &&
+    workspaceKitMod?.mountWorkspaceMediaPlayer
+  ) {
+    void workspaceKitMod.mountWorkspaceMediaPlayer(mediaStageEl, state.openFile, {
+      wb: wbCopy(),
+      onError: () => handleOpenFileMediaPlaybackError(),
+    });
+  }
+  if (state.filesLocatedPath && !state.openFile) {
+    const locatedEl = document.querySelector("#right-pane-region .wb-file-row-wrap.is-located");
+    if (locatedEl) {
+      requestAnimationFrame(() => {
+        locatedEl.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
+    }
+  }
   const editorInput = document.getElementById("file-editor-input");
   if (editorInput) {
     const editorEl = editorInput.closest(".wb-code-editor");
@@ -28656,6 +28751,7 @@ function patchRightPane() {
   }
   const pane = document.getElementById("right-pane-region");
   if (!pane) return;
+  workspaceKitMod?.snapshotActiveDocumentScroll?.();
   const prevRoomId = state.activeRoomId || "";
   const prevAdvOpen = Boolean(
     renderedTab === "room-info" &&
@@ -35776,6 +35872,13 @@ document.addEventListener("click", async (e) => {
   ) {
     closeSessionActionMenu();
   }
+  if (
+    state.fileMenuTarget &&
+    !clickTarget?.closest("#file-action-menu-portal") &&
+    !clickTarget?.closest('[data-action="file-header-more"], [data-action="files-row-more"], [data-action="files-dir-more"]')
+  ) {
+    closeFileActionMenu();
+  }
   const previewImgEl =
     !clickTarget?.closest("[data-action], a") &&
     clickTarget?.closest?.("img.md-img, img.composer-att-thumb, img.turn-user-att-thumb, .wb-image-checker img");
@@ -41235,6 +41338,185 @@ document.addEventListener("click", async (e) => {
     return;
   }
 
+  if (action === "file-play-transcode") {
+    if (state.openFile && state.openFile.transcodeUrl) {
+      state.openFile.mediaState = {
+        ...(state.openFile.mediaState || {}),
+        transcodeActive: true,
+        playbackError: false,
+      };
+      patchRightPane();
+    }
+    return;
+  }
+
+  if (action === "close-file-menu") {
+    closeFileActionMenu();
+    return;
+  }
+
+  if (action === "file-header-more") {
+    const f = state.openFile;
+    if (!f?.path) return;
+    if (state.fileMenuTarget?.source === "header" && state.fileMenuTarget?.path === f.path) {
+      closeFileActionMenu();
+      return;
+    }
+    openFileActionMenu(
+      {
+        path: f.path,
+        relPath: f.relPath || f.name,
+        name: f.name,
+        kind: "file",
+        cwd: state.filesCwd || getActiveWorkspaceCwd(),
+        downloadUrl: f.downloadUrl || "",
+        source: "header",
+      },
+      actionEl
+    );
+    return;
+  }
+
+  if (action === "files-row-more") {
+    const targetPath = actionEl.dataset.path || "";
+    if (!targetPath) return;
+    if (state.fileMenuTarget?.source === "list" && state.fileMenuTarget?.path === targetPath) {
+      closeFileActionMenu();
+      return;
+    }
+    const kind = actionEl.dataset.kind === "dir" ? "dir" : "file";
+    openFileActionMenu(
+      {
+        path: targetPath,
+        relPath: actionEl.dataset.rel || actionEl.dataset.name || "",
+        name: actionEl.dataset.name || "",
+        kind,
+        cwd: state.filesCwd || getActiveWorkspaceCwd(),
+        downloadUrl:
+          kind === "file"
+            ? resolveApiUrl(toActiveDeviceUiUrl(`/api/ui/workspace/file-raw?path=${encodeURIComponent(targetPath)}&mode=raw&download=1`))
+            : "",
+        source: "list",
+      },
+      actionEl
+    );
+    return;
+  }
+
+  if (action === "files-dir-more") {
+    const curDir = state.filesSub
+      ? `${String(state.filesCwd || "").replace(/[\\/]+$/, "")}/${state.filesSub}`
+      : state.filesCwd || getActiveWorkspaceCwd();
+    if (!curDir) return;
+    if (state.fileMenuTarget?.source === "dir-toolbar") {
+      closeFileActionMenu();
+      return;
+    }
+    openFileActionMenu(
+      {
+        path: curDir,
+        relPath: state.filesSub || "",
+        name: curDir.split(/[\\/]/).filter(Boolean).pop() || curDir,
+        kind: "dir",
+        cwd: state.filesCwd || getActiveWorkspaceCwd(),
+        downloadUrl: "",
+        source: "dir-toolbar",
+      },
+      actionEl
+    );
+    return;
+  }
+
+  if (action === "file-menu-preview") {
+    const info = state.fileMenuTarget;
+    closeFileActionMenu();
+    if (info?.path) {
+      if (info.kind === "dir") {
+        await locateFileInRightFilesPanel(info.path, { cwd: info.cwd, isDir: true });
+      } else {
+        await openWorkspaceFile(info.path, info.relPath || "", {
+          openRightPanel: true,
+          cwdOverride: info.cwd || "",
+        });
+      }
+    }
+    return;
+  }
+
+  if (action === "file-menu-locate-in-pane") {
+    const info = state.fileMenuTarget;
+    closeFileActionMenu();
+    if (info?.path) {
+      await locateFileInRightFilesPanel(info.path, { cwd: info.cwd || "", isDir: info.kind === "dir" });
+    }
+    return;
+  }
+
+  if (action === "file-menu-reveal-os" || action === "file-menu-open-os") {
+    const mode = action === "file-menu-open-os" ? "open" : "reveal";
+    const info = state.fileMenuTarget;
+    const targetPath = actionEl.dataset.path || info?.path || "";
+    const targetCwd = actionEl.dataset.cwd || info?.cwd || getActiveWorkspaceCwd();
+    closeFileActionMenu();
+    if (targetPath) {
+      await revealWorkspacePathInOs(targetPath, { cwd: targetCwd, mode });
+    }
+    return;
+  }
+
+  if (action === "file-menu-copy-path") {
+    const info = state.fileMenuTarget;
+    const targetPath = actionEl.dataset.path || info?.path || "";
+    closeFileActionMenu();
+    if (targetPath) {
+      await copyTextWithFallback(targetPath, wbCopy().filePathCopied || "File path copied");
+    }
+    return;
+  }
+
+  if (action === "file-menu-cite") {
+    const info = state.fileMenuTarget;
+    closeFileActionMenu();
+    const ref = info?.relPath || info?.path || "";
+    if (ref) {
+      appendToComposerDraft(`\`@${ref}\` `);
+      pushToast(wbCopy().quotedToast || "Inserted");
+    }
+    return;
+  }
+
+  if (action === "file-menu-download") {
+    const info = state.fileMenuTarget;
+    closeFileActionMenu();
+    if (info?.path && info.kind !== "dir") {
+      const dlUrl =
+        info.downloadUrl ||
+        resolveApiUrl(
+          toActiveDeviceUiUrl(
+            `/api/ui/workspace/file-raw?path=${encodeURIComponent(info.path)}${info.cwd ? `&cwd=${encodeURIComponent(info.cwd)}` : ""}&mode=raw&download=1`
+          )
+        );
+      triggerInAppDownload(dlUrl, info.name || info.path.split(/[\\/]/).pop() || "file");
+    }
+    return;
+  }
+
+  if (action === "file-menu-delete") {
+    const info = state.fileMenuTarget;
+    closeFileActionMenu();
+    if (info?.path) {
+      openWorkspaceDeleteConfirm([
+        {
+          path: info.path,
+          relPath: info.relPath || info.name || info.path,
+          name: info.name || info.relPath || info.path,
+          kind: info.kind === "dir" ? "dir" : "file",
+        },
+      ]);
+    }
+    return;
+  }
+
   if (action === "file-set-mode") {
     const mode = actionEl.dataset.mode === "source" ? "source" : "preview";
     if (state.openFile) {
@@ -46449,40 +46731,50 @@ document.addEventListener("submit", async (e) => {
   }
 });
 
+function handleOpenFileMediaPlaybackError() {
+  const f = state.openFile;
+  if (!f) return;
+  const isMedia = f.kind === "video" || f.kind === "audio" || (f.kind === "download" && f.mediaState?.transcodeActive);
+  if (!isMedia) return;
+  const ms = f.mediaState || {};
+  if (!ms.ticketRetried && f.streamUrl && !ms.transcodeActive && isCrossOriginMobileMediaUrl(f.streamUrl)) {
+    f.mediaState = { ...ms, ticketRetried: true, loading: true, playbackError: false };
+    patchRightPane();
+    const refreshed = prepareMediaStreamUrl(f.streamUrl);
+    Promise.resolve(refreshed)
+      .then((nextUrl) => {
+        if (state.openFile !== f) return;
+        f.mediaState = {
+          ...(f.mediaState || {}),
+          loading: false,
+          resolvedStreamUrl: typeof nextUrl === "string" ? nextUrl : "",
+          playbackError: false,
+        };
+        patchRightPane();
+      })
+      .catch(() => {
+        if (state.openFile !== f) return;
+        f.mediaState = { ...(f.mediaState || {}), loading: false, playbackError: true };
+        patchRightPane();
+      });
+    return;
+  }
+  if (f.transcodeUrl && !ms.transcodeActive) {
+    f.mediaState = { ...ms, transcodeActive: true, loading: false, playbackError: false };
+    patchRightPane();
+    return;
+  }
+  f.mediaState = { ...ms, loading: false, playbackError: true };
+  patchRightPane();
+}
+
 document.addEventListener(
   "error",
   (e) => {
     const target = e.target;
     if (!(target instanceof HTMLMediaElement)) return;
     if (!target.dataset?.mediaPlayer) return;
-    if (state.openFile && (state.openFile.kind === "video" || state.openFile.kind === "audio")) {
-      const f = state.openFile;
-      const ms = f.mediaState || {};
-      if (!ms.ticketRetried && f.streamUrl && isCrossOriginMobileMediaUrl(f.streamUrl)) {
-        f.mediaState = { ...ms, ticketRetried: true, loading: true, playbackError: false };
-        patchRightPane();
-        const refreshed = prepareMediaStreamUrl(f.streamUrl);
-        Promise.resolve(refreshed)
-          .then((nextUrl) => {
-            if (state.openFile !== f) return;
-            f.mediaState = {
-              ...(f.mediaState || {}),
-              loading: false,
-              resolvedStreamUrl: typeof nextUrl === "string" ? nextUrl : "",
-              playbackError: false,
-            };
-            patchRightPane();
-          })
-          .catch(() => {
-            if (state.openFile !== f) return;
-            f.mediaState = { ...(f.mediaState || {}), loading: false, playbackError: true };
-            patchRightPane();
-          });
-        return;
-      }
-      f.mediaState = { ...ms, loading: false, playbackError: true };
-      patchRightPane();
-    }
+    handleOpenFileMediaPlaybackError();
   },
   true
 );
@@ -47558,6 +47850,453 @@ document.addEventListener("input", (e) => {
   }
 });
 
+let filesLocatedClearTimer = null;
+
+function closeFileActionMenu({ skipPatch = false } = {}) {
+  if (!state.fileMenuTarget) return;
+  state.fileMenuTarget = null;
+  state.fileMenuAnchorRect = null;
+  state.fileMenuOpenedAt = 0;
+  const portal = document.getElementById("file-action-menu-portal");
+  if (portal) {
+    portal.removeAttribute("id");
+    portal.inert = true;
+    const exit = portal.classList.contains("is-mobile-sheet") && animateSheet(portal, true);
+    if (exit) exit.finished.then(() => portal.remove(), () => portal.remove());
+    else portal.remove();
+  }
+  if (!skipPatch) {
+    for (const btn of document.querySelectorAll(".wb-file-more-btn.is-open, .wb-file-header-more-btn.is-active")) {
+      btn.classList.remove("is-open", "is-active");
+      btn.setAttribute("aria-expanded", "false");
+    }
+    for (const row of document.querySelectorAll(".wb-file-row-wrap.is-menu-open")) {
+      row.classList.remove("is-menu-open");
+    }
+  }
+}
+
+function openFileActionMenu(info, anchorEl) {
+  if (!info || !info.path) return;
+  hideTitleTooltip();
+  closeSessionActionMenu({ skipPatch: false });
+  closeFileActionMenu({ skipPatch: true });
+  state.fileMenuTarget = {
+    path: String(info.path),
+    relPath: String(info.relPath || ""),
+    name: String(info.name || info.path.split(/[\\/]/).filter(Boolean).pop() || info.path),
+    kind: info.kind === "dir" ? "dir" : "file",
+    cwd: String(info.cwd || ""),
+    downloadUrl: String(info.downloadUrl || ""),
+    source: String(info.source || "link"),
+  };
+  state.fileMenuOpenedAt = Date.now();
+  if (anchorEl instanceof Element) {
+    const r = anchorEl.getBoundingClientRect();
+    state.fileMenuAnchorRect = {
+      left: r.left,
+      right: r.right,
+      top: r.top,
+      bottom: r.bottom,
+      width: r.width,
+      height: r.height,
+    };
+    if (anchorEl.matches(".wb-file-more-btn")) {
+      anchorEl.classList.add("is-open");
+      anchorEl.setAttribute("aria-expanded", "true");
+      anchorEl.closest(".wb-file-row-wrap")?.classList.add("is-menu-open");
+    } else if (anchorEl.matches(".wb-file-header-more-btn")) {
+      anchorEl.classList.add("is-active");
+      anchorEl.setAttribute("aria-expanded", "true");
+    }
+  } else if (anchorEl && typeof anchorEl === "object" && Number.isFinite(anchorEl.left)) {
+    state.fileMenuAnchorRect = {
+      left: anchorEl.left,
+      right: anchorEl.right ?? anchorEl.left,
+      top: anchorEl.top,
+      bottom: anchorEl.bottom ?? anchorEl.top,
+      width: anchorEl.width || 0,
+      height: anchorEl.height || 0,
+    };
+  }
+  syncFileActionMenuPortal();
+}
+
+function syncFileActionMenuPortal() {
+  const info = state.fileMenuTarget;
+  if (!info || !info.path) {
+    closeFileActionMenu();
+    return;
+  }
+  const wb = wbCopy();
+  const isMobileSheet = isPhoneViewport();
+  let portal = document.getElementById("file-action-menu-portal");
+  if (!portal) {
+    portal = document.createElement("div");
+    portal.id = "file-action-menu-portal";
+    portal.className = "session-action-menu-portal";
+    document.body.appendChild(portal);
+  }
+  portal.classList.toggle("is-mobile-sheet", isMobileSheet);
+  const isDir = info.kind === "dir";
+  const canWrite = Boolean(state.capabilities?.writes) && !isExternalContactTarget();
+  const canReply = Boolean(state.activeDetail?.canReply);
+  const showPreviewItem = info.source === "link" || (info.source === "list" && !isDir);
+  const showOpenDirItem = info.source === "list" && isDir;
+  const showLocateItem = info.source !== "dir-toolbar" && (info.source !== "list" || Boolean(state.openFile));
+  const showDeleteItem = canWrite && info.source !== "link" && info.source !== "dir-toolbar";
+
+  const sheetHeadHtml = isMobileSheet
+    ? `
+      <div class="session-action-sheet-head">
+        <div class="session-action-sheet-meta">
+          <span class="session-action-sheet-title">${esc(info.name)}</span>
+        </div>
+        <button type="button" class="session-action-sheet-close" data-action="close-file-menu" aria-label="${esc(wb.filesCancel || "Cancel")}">${ICONS.close}</button>
+      </div>
+    `
+    : "";
+
+  const items = [];
+  if (showPreviewItem) {
+    items.push(`
+      <button type="button" class="session-action-menu-item" role="menuitem" data-action="file-menu-preview">
+        <span class="session-action-menu-ico is-accent">${ICONS.fileRead}</span>
+        <span class="session-action-menu-label">${esc(wb.fileActionPreview || "Preview file")}</span>
+      </button>
+    `);
+  }
+  if (showOpenDirItem) {
+    items.push(`
+      <button type="button" class="session-action-menu-item" role="menuitem" data-action="file-menu-preview">
+        <span class="session-action-menu-ico is-accent">${ICONS.folder}</span>
+        <span class="session-action-menu-label">${esc(wb.fileActionOpenDir || "Open folder")}</span>
+      </button>
+    `);
+  }
+  if (showLocateItem) {
+    items.push(`
+      <button type="button" class="session-action-menu-item" role="menuitem" data-action="file-menu-locate-in-pane">
+        <span class="session-action-menu-ico">${ICONS.folder}</span>
+        <span class="session-action-menu-label">${esc(wb.fileActionLocateInPane || "Locate in Files panel")}</span>
+      </button>
+    `);
+  }
+  items.push(`
+    <button type="button" class="session-action-menu-item" role="menuitem" data-action="file-menu-reveal-os">
+      <span class="session-action-menu-ico is-accent">${ICONS.externalLink}</span>
+      <span class="session-action-menu-label">${esc(wb.fileActionRevealOs || "Reveal in File Explorer")}</span>
+    </button>
+  `);
+  if (!isDir && state.capabilities?.open !== false) {
+    items.push(`
+      <button type="button" class="session-action-menu-item" role="menuitem" data-action="file-menu-open-os">
+        <span class="session-action-menu-ico">${ICONS.link}</span>
+        <span class="session-action-menu-label">${esc(wb.fileActionOpenOs || "Open with Default App")}</span>
+      </button>
+    `);
+  }
+  items.push(`<div class="session-action-menu-sep" role="separator"></div>`);
+  items.push(`
+    <button type="button" class="session-action-menu-item" role="menuitem" data-action="file-menu-copy-path">
+      <span class="session-action-menu-ico">${ICONS.copy}</span>
+      <span class="session-action-menu-label">${esc(wb.fileActionCopyPath || "Copy file path")}</span>
+    </button>
+  `);
+  if (canReply && info.source !== "dir-toolbar") {
+    items.push(`
+      <button type="button" class="session-action-menu-item" role="menuitem" data-action="file-menu-cite">
+        <span class="session-action-menu-ico">${ICONS.atSign}</span>
+        <span class="session-action-menu-label">${esc(wb.filesInsertRef || "Cite")}</span>
+      </button>
+    `);
+  }
+  if (!isDir) {
+    items.push(`
+      <button type="button" class="session-action-menu-item" role="menuitem" data-action="file-menu-download">
+        <span class="session-action-menu-ico">${ICONS.download}</span>
+        <span class="session-action-menu-label">${esc(wb.filesDownload || "Download")}</span>
+      </button>
+    `);
+  }
+  if (showDeleteItem) {
+    items.push(`<div class="session-action-menu-sep" role="separator"></div>`);
+    items.push(`
+      <button type="button" class="session-action-menu-item is-danger" role="menuitem" data-action="file-menu-delete">
+        <span class="session-action-menu-ico">${ICONS.trash}</span>
+        <span class="session-action-menu-label">${esc(wb.filesDelete || "Delete")}</span>
+      </button>
+    `);
+  }
+
+  portal.innerHTML = `
+    ${isMobileSheet ? `<div class="session-action-menu-backdrop" data-action="close-file-menu" aria-hidden="true"></div>` : ""}
+    <div class="session-action-menu file-action-menu${isMobileSheet ? " is-mobile-sheet" : ""}" role="menu">
+      ${sheetHeadHtml}
+      ${items.join("")}
+    </div>
+  `;
+
+  const menuEl = portal.querySelector(".session-action-menu");
+  if (!menuEl) return;
+  if (isMobileSheet) {
+    animateSheet(menuEl);
+    menuEl.style.left = "";
+    menuEl.style.top = "";
+    return;
+  }
+  const pad = 8;
+  const vw = window.innerWidth || 1024;
+  const vh = window.innerHeight || 768;
+  const anchor = state.fileMenuAnchorRect || { left: 16, right: 200, top: 64, bottom: 88 };
+  const rect = menuEl.getBoundingClientRect();
+  let left = anchor.right - rect.width;
+  if (anchor.width === 0) left = anchor.left;
+  if (left < pad) left = Math.min(vw - rect.width - pad, Math.max(pad, anchor.left));
+  if (left + rect.width > vw - pad) left = Math.max(pad, vw - rect.width - pad);
+  let top = anchor.bottom + 4;
+  if (top + rect.height > vh - pad) {
+    const flipped = anchor.top - rect.height - 4;
+    top = flipped >= pad ? flipped : Math.max(pad, vh - rect.height - pad);
+  }
+  menuEl.style.left = `${Math.round(left)}px`;
+  menuEl.style.top = `${Math.round(top)}px`;
+}
+
+async function revealWorkspacePathInOs(targetPath, { cwd = "", mode = "reveal" } = {}) {
+  const wb = wbCopy();
+  const useDesktopParent = IS_DESKTOP_EMBED_SHELL && !isRemoteDeviceSelected();
+  try {
+    const res = await apiFetch("/api/ui/workspace/reveal", {
+      method: "POST",
+      body: JSON.stringify({
+        path: targetPath,
+        cwd: cwd || getActiveWorkspaceCwd() || "",
+        mode: mode === "open" ? "open" : "reveal",
+        dryRun: useDesktopParent,
+      }),
+    });
+    if (!res.ok || !res.data?.ok) {
+      pushToast(res.data?.error || wb.fileRevealFailedToast || "Failed to open in File Explorer", true);
+      return false;
+    }
+    const resolvedPath = res.data.path || targetPath;
+    const actualMode = res.data.mode === "open" ? "open" : "reveal";
+    if (useDesktopParent) {
+      postToDesktopParent({
+        type: "lmcp-open-path",
+        path: resolvedPath,
+        reveal: actualMode !== "open",
+        openDefault: actualMode === "open",
+      });
+    }
+    if (res.data.downgradedToReveal) {
+      pushToast(wb.fileOpenOsDowngradedToast || "Revealed in File Explorer for safety");
+    } else if (actualMode === "open") {
+      pushToast(wb.fileOpenOsToast || "Opened with default app");
+    } else {
+      pushToast(wb.fileRevealOpenedToast || "Revealed in File Explorer");
+    }
+    return true;
+  } catch (err) {
+    pushToast(err?.message || wb.fileRevealFailedToast || "Failed to open in File Explorer", true);
+    return false;
+  }
+}
+
+async function locateFileInRightFilesPanel(rawPath, { cwd = "", isDir = false } = {}) {
+  const activeCwd = cwd || getActiveWorkspaceCwd() || state.filesCwd || "";
+  let resolvedPath = String(rawPath || "").trim();
+  let targetIsDir = Boolean(isDir);
+  if (!resolvedPath) return;
+
+  try {
+    const res = await apiFetch("/api/ui/workspace/reveal", {
+      method: "POST",
+      body: JSON.stringify({ path: resolvedPath, cwd: activeCwd, mode: "reveal", dryRun: true }),
+    });
+    if (res.ok && res.data?.ok && res.data.path) {
+      resolvedPath = res.data.path;
+      targetIsDir = Boolean(res.data.isDir);
+    }
+  } catch {}
+
+  const targetDir = targetIsDir ? resolvedPath : parentDirOfPath(resolvedPath) || activeCwd;
+  const wsRoot = getActiveWorkspaceCwd() || state.filesCwd || "";
+  let loadCwd = targetDir;
+  let loadSub = "";
+  if (wsRoot && targetDir) {
+    const normRoot = wsRoot.replace(/[\\/]+$/, "").replace(/\\/g, "/");
+    const normDir = targetDir.replace(/[\\/]+$/, "").replace(/\\/g, "/");
+    const isWin = /^[a-zA-Z]:\//.test(normRoot);
+    const rootCmp = isWin ? normRoot.toLowerCase() : normRoot;
+    const dirCmp = isWin ? normDir.toLowerCase() : normDir;
+    if (dirCmp === rootCmp) {
+      loadCwd = wsRoot;
+      loadSub = "";
+    } else if (dirCmp.startsWith(`${rootCmp}/`)) {
+      loadCwd = wsRoot;
+      loadSub = normDir.slice(normRoot.length + 1);
+    }
+  }
+
+  wkDisposeMedia(state.openFile);
+  state.openFile = null;
+  state.openFileHighlight = null;
+  state.fileEditing = false;
+  state.rightTab = "files";
+  state.rightPanelOpen = true;
+  localStorage.setItem("lmcp_ui_right_tab", "files");
+  localStorage.setItem("lmcp_ui_right_open", "1");
+  if (isTabletViewport()) state.tabletDrawerOpen = false;
+  ensureRightPanelTab("files", { activate: true });
+
+  clearTimeout(filesLocatedClearTimer);
+  state.filesLocatedPath = targetIsDir ? "" : resolvedPath;
+  if (state.filesLocatedPath) {
+    filesLocatedClearTimer = setTimeout(() => {
+      if (state.filesLocatedPath === resolvedPath) {
+        state.filesLocatedPath = "";
+        for (const el of document.querySelectorAll(".wb-file-row-wrap.is-located")) {
+          el.classList.remove("is-located");
+        }
+      }
+    }, 4500);
+  }
+
+  render();
+  await loadWorkspaceFiles(loadCwd, loadSub);
+}
+
+document.addEventListener("contextmenu", (ev) => {
+  const target = ev.target instanceof Element ? ev.target : null;
+  if (!target || target.closest("input, textarea, #file-action-menu-portal, #session-action-menu-portal")) return;
+
+  const anchor = {
+    left: ev.clientX || 16,
+    right: ev.clientX || 16,
+    top: ev.clientY || 64,
+    bottom: ev.clientY || 64,
+    width: 0,
+    height: 0,
+  };
+
+  const mdLink = target.closest('.md-file-link[data-file-path]');
+  if (mdLink) {
+    const filePath = mdLink.dataset.filePath || "";
+    if (!filePath) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    selectionToolbarCtl?.hide?.();
+    const insideMdPreview = Boolean(mdLink.closest(".wb-md-preview"));
+    const cwdOverride = insideMdPreview && state.openFile?.path ? parentDirOfPath(state.openFile.path) : getActiveWorkspaceCwd();
+    const name = filePath.split(/[\\/]/).filter(Boolean).pop() || filePath;
+    openFileActionMenu(
+      {
+        path: filePath,
+        relPath: deriveRelativeWorkspacePath(filePath, cwdOverride) || name,
+        name,
+        kind: "file",
+        cwd: cwdOverride,
+        source: "link",
+      },
+      anchor
+    );
+    return;
+  }
+
+  const toolLink = target.closest('.tool-file-link[data-path]');
+  if (toolLink) {
+    const filePath = toolLink.dataset.path || "";
+    if (!filePath) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    selectionToolbarCtl?.hide?.();
+    const cwd = getActiveWorkspaceCwd();
+    const name = filePath.split(/[\\/]/).filter(Boolean).pop() || filePath;
+    openFileActionMenu(
+      {
+        path: filePath,
+        relPath: deriveRelativeWorkspacePath(filePath, cwd) || name,
+        name,
+        kind: "file",
+        cwd,
+        source: "link",
+      },
+      anchor
+    );
+    return;
+  }
+
+  const fileRowWrap = target.closest("#right-pane-region .wb-file-row-wrap[data-file-path]");
+  if (fileRowWrap && !state.filesSelectMode) {
+    const filePath = fileRowWrap.dataset.filePath || "";
+    if (!filePath) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    selectionToolbarCtl?.hide?.();
+    const kind = fileRowWrap.dataset.fileKind === "dir" ? "dir" : "file";
+    openFileActionMenu(
+      {
+        path: filePath,
+        relPath: fileRowWrap.dataset.fileRel || fileRowWrap.dataset.fileName || "",
+        name: fileRowWrap.dataset.fileName || "",
+        kind,
+        cwd: state.filesCwd || getActiveWorkspaceCwd(),
+        downloadUrl:
+          kind === "file"
+            ? resolveApiUrl(toActiveDeviceUiUrl(`/api/ui/workspace/file-raw?path=${encodeURIComponent(filePath)}&mode=raw&download=1`))
+            : "",
+        source: "list",
+      },
+      anchor
+    );
+    return;
+  }
+
+  const fileTab = target.closest("#right-pane-region .right-tab-item.is-file-tab");
+  if (fileTab) {
+    const tabBtn = fileTab.querySelector('[data-action="right-tab-select-file"]');
+    const filePath = tabBtn?.dataset?.path || "";
+    if (!filePath) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    selectionToolbarCtl?.hide?.();
+    const name = filePath.split(/[\\/]/).filter(Boolean).pop() || filePath;
+    openFileActionMenu(
+      {
+        path: filePath,
+        relPath: tabBtn?.dataset?.rel || name,
+        name,
+        kind: "file",
+        cwd: tabBtn?.dataset?.cwd || state.filesCwd || getActiveWorkspaceCwd(),
+        source: "header",
+      },
+      anchor
+    );
+    return;
+  }
+
+  const fileCrumb = target.closest("#right-pane-region .wb-file-crumb[data-file-path]");
+  if (fileCrumb && state.openFile?.path) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    selectionToolbarCtl?.hide?.();
+    openFileActionMenu(
+      {
+        path: state.openFile.path,
+        relPath: state.openFile.relPath || state.openFile.name,
+        name: state.openFile.name,
+        kind: "file",
+        cwd: state.filesCwd || getActiveWorkspaceCwd(),
+        downloadUrl: state.openFile.downloadUrl || "",
+        source: "header",
+      },
+      anchor
+    );
+  }
+});
+
 document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "m" && state.rightPanelOpen && !isPhoneViewport()) {
     e.preventDefault();
@@ -47584,6 +48323,11 @@ document.addEventListener("keydown", (e) => {
     closeHostUpdateOverlay();
     return;
   }
+  if (e.key === "Escape" && state.fileMenuTarget) {
+    e.preventDefault();
+    closeFileActionMenu();
+    return;
+  }
   if (e.key === "Escape" && state.sessionMenuId) {
     e.preventDefault();
     closeSessionActionMenu();
@@ -47605,14 +48349,21 @@ document.addEventListener("keydown", (e) => {
 window.addEventListener("resize", () => {
   if (state.sessionMenuId) closeSessionActionMenu();
   syncBv();
+  if (state.fileMenuTarget) closeFileActionMenu();
 });
 document.addEventListener(
   "scroll",
   (e) => {
+    const t = e.target;
+    if (state.fileMenuTarget) {
+      const fPortal = document.getElementById("file-action-menu-portal");
+      if (!fPortal?.classList.contains("is-mobile-sheet") && !(t instanceof Element && t.closest("#file-action-menu-portal"))) {
+        closeFileActionMenu();
+      }
+    }
     if (!state.sessionMenuId) return;
     const portal = document.getElementById("session-action-menu-portal");
     if (portal?.classList.contains("is-mobile-sheet")) return;
-    const t = e.target;
     if (t instanceof Element && t.closest("#session-action-menu-portal")) return;
     closeSessionActionMenu();
   },

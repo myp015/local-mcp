@@ -55,6 +55,11 @@
 | **`radix-ui`** | `1.8.1` | `MIT` | 无障碍基础交互原语组件（编译进 `desktop/renderer-dist/`） |
 | **`clsx` / `tailwind-merge` / `class-variance-authority`** | `2.1.1` / `3.7.3` / `0.7.1` | `MIT` / `MIT` / `Apache-2.0` | 样式类名合并与变体管理（编译进 `desktop/renderer-dist/`） |
 | **`tw-animate-css`** | `1.4.0` | `MIT` | CSS 动画辅助类（编译进 `desktop/renderer-dist/`） |
+| **`pdfjs-dist`** | `6.5.438` | `Apache-2.0` | 远程工作台与桌面端 PDF 按需分页画布预览（编译至 `src/ui/public/viewers/` 懒加载分包） |
+| **`docx-preview` / `jszip`** | `0.4.1` / `3.10.2` | `Apache-2.0` / `MIT` | DOCX 文档高保真排版与修订标记预览、ZIP 压缩包浏览及 ODT 解析（编译至 `src/ui/public/viewers/` 懒加载分包） |
+| **`@e965/xlsx`** | `0.20.3` | `Apache-2.0` | XLSX / XLSM / XLS / XLSB / ODS 多工作表电子表格解析预览（编译至 `src/ui/public/viewers/` 懒加载分包） |
+| **`pptxviewjs`** | `1.2.0` | `MIT` | PPTX 演示文稿多页画布渲染预览（编译至 `src/ui/public/viewers/` 懒加载分包） |
+| **`mpegts.js` / `hls.js`** | `1.8.2` / `1.7.5` | `Apache-2.0` | FLV / MPEG-TS（`.ts`/`.mts`/`.m2ts`）与 HLS（`.m3u8`）跨端流媒体播放（编译至 `src/ui/public/viewers/` 懒加载分包） |
 
 ---
 

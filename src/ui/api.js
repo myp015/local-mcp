@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -3192,7 +3192,14 @@ export function createUiRouter({
       }
       const mappedRelFile = STATIC_ROUTE_FILES.get(pathname) || staticAssets.resolveRoute?.(pathname);
       if (mappedRelFile) {
-        staticAssets.serveAsset(req, res, url, mappedRelFile, { securityHeaders: SECURITY_HEADERS });
+        const viewerCors =
+          pathname.startsWith("/assets/viewers/") && isTrustedMobileOriginHeader(req)
+            ? buildUiCorsHeaders(req, { allowOrigin: true })
+            : {};
+        staticAssets.serveAsset(req, res, url, mappedRelFile, {
+          securityHeaders: SECURITY_HEADERS,
+          ...(Object.keys(viewerCors).length > 0 ? { extraHeaders: viewerCors } : {}),
+        });
         return true;
       }
       if (pathname === "/join" || pathname.startsWith("/join/")) {
@@ -6904,13 +6911,17 @@ export function createUiRouter({
               sniff.category === "image" ||
               sniff.category === "video" ||
               sniff.category === "audio" ||
+              sniff.category === "pdf" ||
+              sniff.category === "document" ||
               sniff.category === "unsupported_media"
             ) {
-              ent.mediaKind = sniff.category;
+              ent.mediaKind = sniff.category === "pdf" ? "document" : sniff.category;
+              if (sniff.documentType) ent.docType = sniff.documentType;
             }
           } catch {
             if (extMedia.category !== "other") {
-              ent.mediaKind = extMedia.category;
+              ent.mediaKind = extMedia.category === "pdf" ? "document" : extMedia.category;
+              if (extMedia.documentType) ent.docType = extMedia.documentType;
             }
           }
         });
@@ -6945,7 +6956,11 @@ export function createUiRouter({
           return true;
         }
         const { resolveWorkspaceOrSessionMediaPath, resolveWorkspaceMediaDescriptor } = await getMediaPreview();
-        const realPath = await resolveWorkspaceOrSessionMediaPath(config, rawPath, { cwd: rawCwd });
+        const realPath = await resolveWorkspaceOrSessionMediaPath(config, rawPath, {
+          cwd: rawCwd,
+          homeDir,
+          extraTrustedAttachmentDirs: attachmentStore?.rootDir ? [attachmentStore.rootDir] : [],
+        });
         const st = await stat(realPath);
         if (!st.isFile()) {
           sendJson(res, 400, { ok: false, error: "Target is not a file" }, SECURITY_HEADERS);
@@ -7753,6 +7768,127 @@ export function createUiRouter({
         homeDir,
         extraTrustedAttachmentDirs: attachmentStore?.rootDir ? [attachmentStore.rootDir] : [],
       });
+    }
+
+    if (req.method === "GET" && pathname === "/api/ui/workspace/media-transcode") {
+      const { handleWorkspaceMediaTranscodeRequest } = await getMediaPreview();
+      return handleWorkspaceMediaTranscodeRequest(req, res, url, {
+        config,
+        securityHeaders: { ...SECURITY_HEADERS, ...(res._lmcpUiHeaders || {}) },
+        sendJson,
+        homeDir,
+        extraTrustedAttachmentDirs: attachmentStore?.rootDir ? [attachmentStore.rootDir] : [],
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/ui/workspace/reveal") {
+      try {
+        const body = await readJsonBody(req, 16384);
+        const rawPath = String(body?.path || "").trim();
+        const rawCwd = String(body?.cwd || "").trim();
+        const requestedMode = body?.mode === "open" ? "open" : "reveal";
+        const dryRun = Boolean(body?.dryRun);
+        if (!rawPath) {
+          sendJson(res, 400, { ok: false, error: "Missing path" }, SECURITY_HEADERS);
+          return true;
+        }
+        if (requestedMode === "open" && !effectiveCapabilities.open) {
+          sendJson(
+            res,
+            403,
+            { ok: false, code: "OPEN_DISABLED", error: "Opening files with external apps is disabled (ALLOW_OPEN=0)" },
+            SECURITY_HEADERS
+          );
+          return true;
+        }
+        const { resolveWorkspaceOrSessionMediaPath } = await getMediaPreview();
+        let realPath = "";
+        try {
+          realPath = await resolveWorkspaceOrSessionMediaPath(config, rawPath, {
+            cwd: rawCwd,
+            homeDir,
+            extraTrustedAttachmentDirs: attachmentStore?.rootDir ? [attachmentStore.rootDir] : [],
+          });
+        } catch (mediaErr) {
+          let targetInput = rawPath;
+          if (/^file:\/\//i.test(targetInput)) {
+            targetInput = targetInput.replace(/^file:\/\//i, "");
+            try {
+              targetInput = decodeURIComponent(targetInput);
+            } catch {}
+            if (process.platform === "win32" && /^\/[a-zA-Z]:[\\/]/.test(targetInput)) {
+              targetInput = targetInput.slice(1);
+            }
+          }
+          if (rawCwd && !path.isAbsolute(targetInput)) {
+            targetInput = path.resolve(rawCwd, targetInput);
+          }
+          realPath = await config.resolveAllowedPath(targetInput, { mustExist: true, accessMode: "read" });
+          if (!realPath) throw mediaErr;
+        }
+        const st = await stat(realPath);
+        const isDir = st.isDirectory();
+        const dangerousOpenExt =
+          /\.(?:exe|msi|bat|cmd|com|ps1|vbs|vbe|js|jse|wsf|scr|pif|sh|command|app|dmg|pkg|deb|rpm|appimage|lnk|url|hta|reg|msc|cpl|chm|jar|scf|inf|iso|vhd|vhdx|py|pyw|rb|pl|desktop)$/i;
+        let actualMode = requestedMode;
+        let downgradedToReveal = false;
+        if (actualMode === "open" && !isDir && dangerousOpenExt.test(realPath)) {
+          actualMode = "reveal";
+          downgradedToReveal = true;
+        }
+        if (/[\r\n\0"]/.test(realPath)) {
+          sendJson(res, 400, { ok: false, error: "Unsupported path characters" }, SECURITY_HEADERS);
+          return true;
+        }
+        if (!dryRun) {
+          if (process.platform === "win32") {
+            if (actualMode === "open") {
+              const child = spawn(
+                "powershell.exe",
+                ["-NoProfile", "-NonInteractive", "-Command", "Start-Process -LiteralPath $env:LMCP_OPEN_TARGET"],
+                {
+                  detached: true,
+                  stdio: "ignore",
+                  windowsHide: true,
+                  env: { ...process.env, LMCP_OPEN_TARGET: realPath },
+                }
+              );
+              child.unref();
+            } else {
+              const arg = isDir ? `"${realPath}"` : `/select,"${realPath}"`;
+              const child = spawn("explorer.exe", [arg], {
+                detached: true,
+                stdio: "ignore",
+                windowsHide: true,
+                windowsVerbatimArguments: true,
+              });
+              child.unref();
+            }
+          } else if (process.platform === "darwin") {
+            const args = actualMode === "open" || isDir ? [realPath] : ["-R", realPath];
+            const child = spawn("open", args, { detached: true, stdio: "ignore", windowsHide: true });
+            child.unref();
+          } else {
+            const target = actualMode === "open" || isDir ? realPath : path.dirname(realPath);
+            const child = spawn("xdg-open", [target], { detached: true, stdio: "ignore", windowsHide: true });
+            child.unref();
+          }
+        }
+        sendJson(
+          res,
+          200,
+          { ok: true, path: realPath, isDir, mode: actualMode, downgradedToReveal },
+          SECURITY_HEADERS
+        );
+      } catch (err) {
+        const msg = err?.message || "Failed to reveal path";
+        if (err?.code === "ENOENT") {
+          sendJson(res, 404, { ok: false, code: "NOT_FOUND", error: msg }, SECURITY_HEADERS);
+        } else {
+          sendJson(res, 403, { ok: false, error: msg }, SECURITY_HEADERS);
+        }
+      }
+      return true;
     }
 
     if (req.method === "GET" && pathname === "/api/ui/workspace/diff") {
