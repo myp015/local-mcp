@@ -67,6 +67,37 @@ function dshTextFingerprint(value) {
   return text ? createHash("sha256").update(text).digest("hex") : "";
 }
 
+function hashDshLiveStr(str) {
+  let h = 2166136261;
+  const clean = String(str || "");
+  for (let i = 0; i < clean.length; i += 1) {
+    h ^= clean.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${(h >>> 0).toString(36)}:${clean.length}`;
+}
+
+function computeDshLiveSig({ running, waiting, idle, pendingPermission, pendingQuestion, records }) {
+  const permId = pendingPermission?.requestId || "";
+  const askId = pendingQuestion?.requestId || "";
+  const tail = Array.isArray(records) ? records.slice(-24) : [];
+  const recSig = tail
+    .map((r) => {
+      if (!r || typeof r !== "object") return "";
+      const tp = String(r.type || "");
+      const tm = String(r.time || "");
+      let rawJson = "";
+      try {
+        rawJson = JSON.stringify(r.data ?? "");
+      } catch {
+        rawJson = String(r.data ?? "");
+      }
+      return `${tp}:${tm}:${hashDshLiveStr(rawJson.slice(-256))}:${rawJson.length}`;
+    })
+    .join(",");
+  return hashDshLiveStr(`${waiting ? 1 : 0}:${running ? 1 : 0}:${idle ? 1 : 0}:${permId}:${askId}|${recSig}`);
+}
+
 const DSH_EVENT_INITIAL_MAX_MESSAGES = 64;
 const DSH_EVENT_WINDOW_STEPS = [128, 256, 512];
 const DSH_EVENT_MAX_TOTAL_RECORDS = 8192;
@@ -1490,6 +1521,98 @@ export function createDshAdapter({
         // Ignore transient RPC lookup failure.
       }
       return { status: "idle", busy: false, waiting: false, authoritative: rpcConfirmedIdle };
+    },
+    async getLiveInteraction(sessionId, { includeLiveEvents = true } = {}) {
+      const cleanSid = String(sessionId || "").trim();
+      const empty = {
+        sessionId: cleanSid,
+        running: false,
+        waiting: false,
+        idle: false,
+        pendingPermission: null,
+        pendingQuestion: null,
+        liveRecords: null,
+        liveSig: "",
+        lastModifiedMs: 0,
+      };
+      if (!cleanSid) return empty;
+      const server = await probeDshServer();
+      if (!server) return empty;
+      try {
+        const canonicalId = findDshSessionCanonicalId(cleanSid, resolvedDshHome, []) || cleanSid;
+        const st = await callDshRpc(
+          server,
+          "session/state",
+          { request: { sessionId: canonicalId } },
+          runFetch,
+          { timeoutMs: 2500 }
+        );
+        if (!st || typeof st !== "object") return empty;
+        const waiting = Array.isArray(st.pendingInput) && st.pendingInput.length > 0;
+        const running = !waiting && Boolean(st.running || (Array.isArray(st.queue) && st.queue.length > 0));
+        const idle = !waiting && !running;
+        let records = null;
+        let pendingPermission = null;
+        const pendingQuestion = null;
+
+        if ((includeLiveEvents && (running || waiting)) || waiting) {
+          try {
+            const page = await callDshRpc(
+              server,
+              "session/events",
+              { request: { address: { kind: "session", sessionId: canonicalId }, maxMessages: 64 } },
+              runFetch,
+              { timeoutMs: 2500 }
+            );
+            records = Array.isArray(page?.records) ? page.records : [];
+          } catch {
+            records = [];
+          }
+        }
+        if (waiting) {
+          const dshApproval = buildDshApprovalRequest(st.pendingInput, records || []);
+          pendingPermission = {
+            engine: "dsh",
+            requestId: dshApproval.requestId || `dsh:${cleanSid}`,
+            kind: dshApproval.kind || "permission",
+            title: dshApproval.summary || "DSH waiting for approval or user answer",
+            command: dshApproval.command || "",
+            locations: Array.isArray(dshApproval.locations) ? dshApproval.locations : [],
+            options: [
+              { optionId: "allow_once", kind: "allow_once", allow: true, name: "Allow Once" },
+              { optionId: "deny", kind: "reject_once", allow: false, name: "Reject" },
+            ],
+          };
+        }
+        let maxTimeMs = 0;
+        for (const rec of records || []) {
+          const ms = Number(rec?.time || 0) || (rec?.time ? Date.parse(String(rec.time)) : 0);
+          if (Number.isFinite(ms) && ms > maxTimeMs) maxTimeMs = ms;
+        }
+        if (running && maxTimeMs === 0) maxTimeMs = Date.now();
+        const outRecords = includeLiveEvents ? records : null;
+        const liveSig = computeDshLiveSig({
+          running,
+          waiting,
+          idle,
+          pendingPermission,
+          pendingQuestion,
+          records: outRecords,
+        });
+        return {
+          sessionId: cleanSid,
+          running,
+          waiting,
+          idle,
+          pendingPermission,
+          pendingQuestion,
+          liveRecords: outRecords,
+          liveSig,
+          lastModifiedMs: maxTimeMs,
+        };
+      } catch {
+        return empty;
+      }
     },
     async cancel(task, reason = "") {
       if (task?.logPath) {

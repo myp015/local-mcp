@@ -33,6 +33,7 @@ import {
   foldTimelineItems,
   sliceTurnsPageInMemory,
 } from "./io-cache.js";
+import { mergeLiveTaskOverlayIntoSession } from "./live-task-overlay.js";
 
 const JSONL_TAIL_ENGINES = new Set(["antigravity", "codex", "claude"]);
 const MAX_TAIL_ANCHOR_SESSIONS = 200;
@@ -241,6 +242,47 @@ export function createDetailLoader({
       return Math.max(1, total - anchor.fromEnd + 1);
     }
     return Math.max(1, total - Math.max(1, Number(limit) || DEFAULT_DETAIL_PAGE_LIMIT) + 1);
+  }
+
+  function applyActiveTaskOverlayToResult(sessionObj, { engine, status, activeTaskId, before = 0, collabCtx = null, baseMtimeMs = 0, baseSize = 0 } = {}) {
+    if (
+      !sessionObj ||
+      Number(before) > 0 ||
+      engine === "antigravity" ||
+      !activeTaskId ||
+      (status !== "running" && status !== "waiting")
+    ) {
+      return { session: sessionObj, effMtime: baseMtimeMs, effSize: baseSize, detailsByStepId: null };
+    }
+    const task = agentHub?.store?.getTask?.(activeTaskId);
+    if (
+      !task ||
+      task.transport === "acp" ||
+      task.transport === "dsh_http" ||
+      task.transport === "opencode_http" ||
+      task.transport === "mimo_http"
+    ) {
+      return { session: sessionObj, effMtime: baseMtimeMs, effSize: baseSize, detailsByStepId: null };
+    }
+    const out = agentHub.store.readTaskOutput?.(activeTaskId, { cursor: null, maxChars: 16000 });
+    const prompt = task.prompt || agentHub.store.getTaskPrompt?.(activeTaskId) || "";
+    const overlaid = mergeLiveTaskOverlayIntoSession(sessionObj, {
+      task: prompt && !task.prompt ? { ...task, prompt } : task,
+      out,
+      status,
+      cwd: task.cwd || sessionObj.cwd || "",
+      collabCtx,
+      stepDetailStore,
+    });
+    if (!overlaid.applied) {
+      return { session: sessionObj, effMtime: baseMtimeMs, effSize: baseSize, detailsByStepId: null };
+    }
+    return {
+      session: overlaid.session,
+      effMtime: Math.max(Number(baseMtimeMs || 0), overlaid.liveMtimeMs || 0),
+      effSize: Math.max(Number(baseSize || 0), Number(baseSize || 0) + (overlaid.liveSize || 0)),
+      detailsByStepId: overlaid.detailsByStepId || null,
+    };
   }
 
   function loadSingleSessionDetail(
@@ -552,10 +594,6 @@ export function createDetailLoader({
       const verSize = isDoubaoNoTranscript
         ? Math.max(Number(fp.size || 0), Number(dbRow.totalTurns || 0))
         : fp.size;
-      const curVer = buildDetailVersion(merged, dbRow.totalTurns || 0, verMtime, verSize);
-      if (version && !before && version === curVer) {
-        return { unchanged: true, version: curVer, id: cleanId, session: null };
-      }
       let effectiveBefore = Number(before) || 0;
       if (effectiveBefore >= TAIL_SEQ_BASE) {
         const allDbTurns = uiDb.getSessionTurnsPage(cleanId, { before: 0, limit: 200 }).timeline;
@@ -574,15 +612,39 @@ export function createDetailLoader({
         activeBackgroundTasks,
         activeSubagents
       );
+      const baseSession = {
+        ...stripInternalSession(merged),
+        activeBackgroundTasks,
+        activeSubagents,
+        ...page,
+        timeline: hydratedTimeline,
+        hasMore: Boolean(page.hasOlder),
+      };
+      const overlaidCached = applyActiveTaskOverlayToResult(baseSession, {
+        engine,
+        status: mergedStatus,
+        activeTaskId,
+        before: Number(before) || 0,
+        collabCtx: snap.collabCtx,
+        baseMtimeMs: verMtime,
+        baseSize: verSize,
+      });
+      const curVer = buildDetailVersion(
+        merged,
+        overlaidCached.session.totalTurns || dbRow.totalTurns || 0,
+        overlaidCached.effMtime,
+        overlaidCached.effSize
+      );
+      if (stepDetailStore && overlaidCached.detailsByStepId?.size > 0) {
+        stepDetailStore.saveSessionSteps?.(cleanId, curVer, overlaidCached.detailsByStepId, { coalesceMs: 15_000 });
+      }
+      if (version && !before && version === curVer) {
+        return { unchanged: true, version: curVer, id: cleanId, session: null };
+      }
       return {
         unchanged: false,
         session: {
-          ...stripInternalSession(merged),
-          activeBackgroundTasks,
-          activeSubagents,
-          ...page,
-          timeline: hydratedTimeline,
-          hasMore: Boolean(page.hasOlder),
+          ...overlaidCached.session,
           version: curVer,
         },
       };
@@ -828,8 +890,23 @@ export function createDetailLoader({
           lastActiveTurnsFlushAt.delete(cleanId);
         }
       }
-      if (!includeStepDetails && version && !cursorBefore && version === curVer) {
-        return { unchanged: true, version: curVer, id: cleanId, session: null };
+      if (!includeStepDetails && !usedLiveTaskFallback && version && !cursorBefore) {
+        const preTaskOverlay = applyActiveTaskOverlayToResult(
+          { ...stripInternalSession(merged), timeline: slimTimeline, totalTurns: slimTimeline.length },
+          {
+            engine: merged.engine || engine,
+            status: merged.status,
+            activeTaskId: merged.activeTaskId,
+            before: cursorBefore,
+            collabCtx: snap.collabCtx,
+            baseMtimeMs: effMtime,
+            baseSize: effSize,
+          }
+        );
+        const preVer = buildDetailVersion(merged, preTaskOverlay.session.totalTurns || slimTimeline.length, preTaskOverlay.effMtime, preTaskOverlay.effSize);
+        if (version === preVer) {
+          return { unchanged: true, version: preVer, id: cleanId, session: null };
+        }
       }
       const resolvedBefore =
         cursorBefore >= TAIL_SEQ_BASE
@@ -849,23 +926,43 @@ export function createDetailLoader({
         activeBackgroundTasks,
         activeSubagents
       );
+      const baseSession = {
+        ...stripInternalSession(merged),
+        activeBackgroundTasks,
+        activeSubagents,
+        ...page,
+        timeline: hydratedTimeline,
+        hasMore: Boolean(page.hasOlder),
+      };
+      const overlaidDisk = !usedLiveTaskFallback
+        ? applyActiveTaskOverlayToResult(baseSession, {
+            engine: merged.engine || engine,
+            status: merged.status,
+            activeTaskId: merged.activeTaskId,
+            before: cursorBefore,
+            collabCtx: snap.collabCtx,
+            baseMtimeMs: effMtime,
+            baseSize: effSize,
+          })
+        : { session: baseSession, effMtime, effSize };
+      const finalVer = buildDetailVersion(
+        merged,
+        overlaidDisk.session.totalTurns || timelineForSlim.length,
+        overlaidDisk.effMtime,
+        overlaidDisk.effSize
+      );
+      if (stepDetailStore && overlaidDisk.detailsByStepId?.size > 0) {
+        stepDetailStore.saveSessionSteps?.(cleanId, finalVer, overlaidDisk.detailsByStepId, { coalesceMs: 15_000 });
+      }
       return {
         unchanged: false,
         session: {
-          ...stripInternalSession(merged),
-          activeBackgroundTasks,
-          activeSubagents,
-          ...page,
-          timeline: hydratedTimeline,
-          hasMore: Boolean(page.hasOlder),
-          version: curVer,
+          ...overlaidDisk.session,
+          version: finalVer,
         },
       };
     }
 
-    if (!includeStepDetails && version && !cursorBefore && version === curVer) {
-      return { unchanged: true, version: curVer, id: cleanId, session: null };
-    }
     const resolvedBefore =
       cursorBefore >= TAIL_SEQ_BASE
         ? resolveBeforeSeqFromTailAnchor(cleanId, cursorBefore, slimTimeline, limit)
@@ -883,16 +980,42 @@ export function createDetailLoader({
       activeBackgroundTasks,
       activeSubagents
     );
+    const baseSession = {
+      ...stripInternalSession(merged),
+      activeBackgroundTasks,
+      activeSubagents,
+      ...page,
+      timeline: hydratedTimeline,
+      hasMore: Boolean(page.hasOlder),
+    };
+    const overlaidFallback = !usedLiveTaskFallback
+      ? applyActiveTaskOverlayToResult(baseSession, {
+          engine: merged.engine || engine,
+          status: merged.status,
+          activeTaskId: merged.activeTaskId,
+          before: cursorBefore,
+          collabCtx: snap.collabCtx,
+          baseMtimeMs: effMtime,
+          baseSize: effSize,
+        })
+      : { session: baseSession, effMtime, effSize };
+    const finalVer = buildDetailVersion(
+      merged,
+      overlaidFallback.session.totalTurns || timelineForSlim.length,
+      overlaidFallback.effMtime,
+      overlaidFallback.effSize
+    );
+    if (stepDetailStore && overlaidFallback.detailsByStepId?.size > 0) {
+      stepDetailStore.saveSessionSteps?.(cleanId, finalVer, overlaidFallback.detailsByStepId, { coalesceMs: 15_000 });
+    }
+    if (!includeStepDetails && version && !cursorBefore && version === finalVer) {
+      return { unchanged: true, version: finalVer, id: cleanId, session: null };
+    }
     return {
       unchanged: false,
       session: {
-        ...stripInternalSession(merged),
-        activeBackgroundTasks,
-        activeSubagents,
-        ...page,
-        timeline: hydratedTimeline,
-        hasMore: Boolean(page.hasOlder),
-        version: curVer,
+        ...overlaidFallback.session,
+        version: finalVer,
       },
     };
   }

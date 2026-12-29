@@ -52,6 +52,8 @@ import {
 } from "../handoff.js";
 import { summarizeTitle } from "./io-cache.js";
 import { mergeAntigravityLiveStepsIntoSession } from "./antigravity.js";
+import { mergeDshLiveRecordsIntoSession } from "./dsh.js";
+import { mergeOpenCodeLiveMessagesIntoSession } from "./opencode.js";
 import { readDoubaoAcpChoices, readDoubaoDbStorageAcpMeta } from "./doubao.js";
 import { createSnapshotStore } from "./snapshot-store.js";
 import { createTurnIndexer } from "./turn-indexer.js";
@@ -778,6 +780,89 @@ export function createSessionController({
       }
       return session;
     }
+    if (session.engine === "dsh" || session.engine === "opencode" || session.engine === "mimo") {
+      const live = resolveEngineLiveRecord(session.engine, session.sessionId);
+      if (!live) return session;
+      const baseVersion = session.version ? `${session.version}|live:${live.sig}` : undefined;
+      const curUpdatedMs = Number(session.mtimeMs || 0) || (session.updatedAt ? Date.parse(session.updatedAt) : 0) || 0;
+      const freshTimePatch =
+        live.lastModifiedMs > curUpdatedMs
+          ? {
+              updatedAt: new Date(live.lastModifiedMs).toISOString(),
+              ...("mtimeMs" in session ? { mtimeMs: live.lastModifiedMs } : {}),
+            }
+          : {};
+      let overlaid;
+      if (live.waiting) {
+        overlaid = {
+          ...session,
+          ...freshTimePatch,
+          status: "waiting",
+          canStop: session.engine === "dsh" ? true : session.canStop,
+          _liveAuthoritative: true,
+          pendingPermission: live.pendingPermission || (live.pendingQuestion ? null : session.pendingPermission || null),
+          pendingQuestion: live.pendingQuestion || session.pendingQuestion || null,
+          ...(baseVersion ? { version: baseVersion } : {}),
+        };
+      } else if (live.running) {
+        overlaid = {
+          ...session,
+          ...freshTimePatch,
+          status: "running",
+          canStop: true,
+          _liveAuthoritative: true,
+          pendingPermission: null,
+          pendingQuestion: null,
+          ...(baseVersion ? { version: baseVersion } : {}),
+        };
+      } else if (live.idle && (session.status === "running" || session.status === "waiting")) {
+        const sessionFreshMs = Number(sourceMtimeMs || session.sourceMtimeMs || session.mtimeMs || 0);
+        if (live.fetchedAt >= sessionFreshMs - 1500) {
+          overlaid = {
+            ...session,
+            ...freshTimePatch,
+            status: "ready",
+            canStop: false,
+            _liveAuthoritative: true,
+            pendingPermission: null,
+            pendingQuestion: null,
+            ...(baseVersion ? { version: baseVersion } : {}),
+          };
+        } else {
+          overlaid = {
+            ...session,
+            ...freshTimePatch,
+            ...(baseVersion ? { version: baseVersion } : {}),
+          };
+        }
+      } else {
+        overlaid = {
+          ...session,
+          ...freshTimePatch,
+          ...(baseVersion ? { version: baseVersion } : {}),
+        };
+      }
+
+      if (includeLiveTimeline && Array.isArray(overlaid.timeline)) {
+        if (session.engine === "dsh" && Array.isArray(live.liveRecords) && live.liveRecords.length > 0) {
+          return mergeDshLiveRecordsIntoSession(overlaid, live, {
+            collabCtx,
+            stepDetailStore,
+          });
+        }
+        if (
+          (session.engine === "opencode" || session.engine === "mimo") &&
+          Array.isArray(live.liveMessages) &&
+          live.liveMessages.length > 0
+        ) {
+          return mergeOpenCodeLiveMessagesIntoSession(overlaid, live, {
+            collabCtx,
+            stepDetailStore,
+          });
+        }
+      }
+      return overlaid;
+    }
     if (session.engine !== "antigravity") return session;
     const live = resolveAntigravityLiveRecord(session.sessionId);
     if (isAcpBackedAntigravity(session)) return session;
@@ -881,7 +966,16 @@ export function createSessionController({
     if (!byKey || typeof byKey.entries !== "function") return [];
     const touched = [];
     for (const [id, session] of byKey.entries()) {
-      if (!session || (session.engine !== "antigravity" && session.engine !== "codex")) continue;
+      if (
+        !session ||
+        (session.engine !== "antigravity" &&
+          session.engine !== "codex" &&
+          session.engine !== "dsh" &&
+          session.engine !== "opencode" &&
+          session.engine !== "mimo")
+      ) {
+        continue;
+      }
       const next = applyAntigravityLiveOverlay(session);
       if (next === session) continue;
       const changed =
@@ -1031,6 +1125,101 @@ export function createSessionController({
       });
 
     antigravityLiveInflight.set(sid, promise);
+    return promise;
+  }
+
+  const ENGINE_LIVE_TTL_MS = 1500;
+  const ENGINE_LIVE_ACTIVE_TTL_MS = 350;
+  const ENGINE_LIVE_OVERLAY_MAX_AGE_MS = 30_000;
+  const engineLiveCache = new Map();
+  const engineLiveInflight = new Map();
+
+  function resolveEngineLiveRecord(engine, sid) {
+    const cleanEng = String(engine || "").trim().toLowerCase();
+    const cleanSid = String(sid || "").trim();
+    if (!cleanEng || !cleanSid) return null;
+    const hit = engineLiveCache.get(`${cleanEng}:${cleanSid}`);
+    if (!hit) return null;
+    if (Date.now() - hit.fetchedAt > ENGINE_LIVE_OVERLAY_MAX_AGE_MS) return null;
+    return hit;
+  }
+
+  async function refreshEngineLiveInteraction(idOrKey, { force = false, active = false, fromStreamWatcher = false } = {}) {
+    if (closed) return null;
+    const clean = String(idOrKey || "").trim();
+    if (!clean) return null;
+    if (clean.startsWith("antigravity:")) {
+      return await refreshAntigravityInteraction(clean, { force, active, fromStreamWatcher });
+    }
+    const colonIdx = clean.indexOf(":");
+    if (colonIdx <= 0) return null;
+    const engine = clean.slice(0, colonIdx).toLowerCase();
+    const sid = clean.slice(colonIdx + 1).trim();
+    if (!sid || (engine !== "dsh" && engine !== "opencode" && engine !== "mimo")) return null;
+    const provider = agentHub?.providers?.get?.(engine);
+    if (!provider || typeof provider.getLiveInteraction !== "function") return null;
+
+    const cacheKey = `${engine}:${sid}`;
+    const existing = engineLiveCache.get(cacheKey);
+    const now = Date.now();
+    const ttlMs = active || existing?.running || existing?.waiting ? ENGINE_LIVE_ACTIVE_TTL_MS : ENGINE_LIVE_TTL_MS;
+    if (!force && existing && now - existing.fetchedAt < ttlMs) {
+      return existing;
+    }
+    if (engineLiveInflight.has(cacheKey)) {
+      return engineLiveInflight.get(cacheKey);
+    }
+
+    const promise = Promise.resolve()
+      .then(() => provider.getLiveInteraction(sid, { includeLiveEvents: true, includeLiveSteps: true }))
+      .then((res) => {
+        if (!res || typeof res !== "object") return existing || null;
+        const waiting = Boolean(res.waiting);
+        const running = !waiting && Boolean(res.running);
+        const idle = !waiting && !running && Boolean(res.idle);
+        const permId = res.pendingPermission?.requestId || "";
+        const qId = res.pendingQuestion?.requestId || "";
+        const statusSig = `${waiting ? 1 : 0}:${running ? 1 : 0}:${idle ? 1 : 0}:${permId}:${qId}`;
+        const liveStepsSig = String(res.liveSig || "");
+        const sig = `${statusSig}${liveStepsSig ? `:${liveStepsSig}` : ""}`;
+        const next = {
+          fetchedAt: Date.now(),
+          waiting,
+          running,
+          idle,
+          pendingPermission: res.pendingPermission || null,
+          pendingQuestion: res.pendingQuestion || null,
+          liveRecords: Array.isArray(res.liveRecords) ? res.liveRecords : null,
+          liveMessages: Array.isArray(res.liveMessages) ? res.liveMessages : null,
+          lastModifiedMs: Number(res.lastModifiedMs || 0),
+          statusSig,
+          sig,
+        };
+        const prevStatusSig = existing?.statusSig || "";
+        const prevSig = existing?.sig || "";
+        engineLiveCache.set(cacheKey, next);
+        if (engineLiveCache.size > 64) {
+          const oldestKey = engineLiveCache.keys().next().value;
+          if (oldestKey) engineLiveCache.delete(oldestKey);
+        }
+        if (prevStatusSig !== next.statusSig) {
+          snapshotStore.applyLiveOverlayNow?.();
+          emitChange({ type: "session_live_interaction", sessionId: cacheKey });
+        } else if (!fromStreamWatcher && prevSig !== next.sig) {
+          events.emit("change", {
+            type: "task_output_chunk",
+            sessionId: cacheKey,
+            time: new Date().toISOString(),
+          });
+        }
+        return next;
+      })
+      .catch(() => existing || null)
+      .finally(() => {
+        engineLiveInflight.delete(cacheKey);
+      });
+
+    engineLiveInflight.set(cacheKey, promise);
     return promise;
   }
 
@@ -3180,22 +3369,27 @@ export function createSessionController({
   function loadSingleSessionDetailWithOverlay(targetId, snap, engines, opts = {}) {
     if (String(targetId).startsWith("opencode:")) void refreshOpenCodeReplyCapability(snap, targetId);
     const cleanTargetId = normalizeSessionLookupId(targetId);
-    const isAg = String(cleanTargetId || "").startsWith("antigravity:");
-    const agSid = isAg ? extractAntigravitySid(cleanTargetId) : "";
-    if (isAg && !opts.cacheOrTailOnly) {
-      void refreshAntigravityInteraction(cleanTargetId);
+    const colonIdx = cleanTargetId.indexOf(":");
+    const targetEngine = colonIdx > 0 ? cleanTargetId.slice(0, colonIdx).toLowerCase() : "";
+    const targetSid = colonIdx > 0 ? cleanTargetId.slice(colonIdx + 1).trim() : "";
+    const isAg = targetEngine === "antigravity";
+    const isLiveEngine = targetEngine === "dsh" || targetEngine === "opencode" || targetEngine === "mimo";
+    if (!opts.cacheOrTailOnly) {
+      if (isAg) void refreshAntigravityInteraction(cleanTargetId);
+      else if (isLiveEngine) void refreshEngineLiveInteraction(cleanTargetId);
     }
-    const liveAg = isAg ? resolveAntigravityLiveRecord(agSid) : null;
+    const liveAg = isAg ? resolveAntigravityLiveRecord(targetSid) : null;
+    const liveOther = isLiveEngine ? resolveEngineLiveRecord(targetEngine, targetSid) : null;
     const incomingVer = String(opts?.version || "");
-    const agSuffix = liveAg ? `|ag:${liveAg.sig}` : "";
+    const liveSuffix = liveAg ? `|ag:${liveAg.sig}` : liveOther ? `|live:${liveOther.sig}` : "";
     const hasLiveSigMismatch = Boolean(
-      liveAg &&
+      liveSuffix &&
         incomingVer &&
-        !incomingVer.endsWith(agSuffix)
+        !incomingVer.endsWith(liveSuffix)
     );
     const baseIncomingVer =
-      !hasLiveSigMismatch && agSuffix && incomingVer.endsWith(agSuffix)
-        ? incomingVer.slice(0, -agSuffix.length)
+      !hasLiveSigMismatch && liveSuffix && incomingVer.endsWith(liveSuffix)
+        ? incomingVer.slice(0, -liveSuffix.length)
         : hasLiveSigMismatch
         ? ""
         : incomingVer;
@@ -3205,8 +3399,8 @@ export function createSessionController({
       return { unchanged: false, skipped: true, session: null, engines };
     }
     if (res.unchanged) {
-      const unchangedVer = agSuffix && res.version && !String(res.version).endsWith(agSuffix)
-        ? `${res.version}${agSuffix}`
+      const unchangedVer = liveSuffix && res.version && !String(res.version).endsWith(liveSuffix)
+        ? `${res.version}${liveSuffix}`
         : res.version;
       return { unchanged: true, version: unchangedVer, id: res.id, engines };
     }
@@ -3216,7 +3410,7 @@ export function createSessionController({
     };
     if (isAg && res.session && liveAg && Array.isArray(liveAg.liveSteps) && liveAg.liveSteps.length > 0) {
       const existingMeta = snap?.byKey?.get?.(cleanTargetId) || uiDb?.getSession?.(cleanTargetId) || null;
-      const fp = resolveSourceFingerprint(homeDir, "antigravity", agSid, existingMeta, { env });
+      const fp = resolveSourceFingerprint(homeDir, "antigravity", targetSid, existingMeta, { env });
       overlayOpts = {
         ...overlayOpts,
         sourcePath: fp.sourcePath || "",
@@ -3740,6 +3934,7 @@ export function createSessionController({
       return { sessions, unchangedIds, skippedIds };
     },
     refreshAntigravityInteraction,
+    refreshEngineLiveInteraction,
     shouldAwaitAntigravityInteraction,
     getAntigravityPermissionSettings,
     updateAntigravityPermissionSettings,

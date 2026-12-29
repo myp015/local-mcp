@@ -6,6 +6,7 @@ import {
   buildOpenCodeLocationEnv,
   discoverOpenCodeLocations,
 } from "../../agents/embedded-runtimes.js";
+import { stripTimelineStepPayloads } from "../step-details.js";
 import {
   MAX_SESSIONS_PER_ENGINE,
   buildSessionSummary,
@@ -1072,4 +1073,143 @@ export function scanOpenCodeSessionIds(homeDir, maxItems, opts = {}) {
  */
 export function findOpenCodeSessionContext(homeDir, sessionId, opts = {}) {
   return defaultOpenCodeBackend.findSessionContext(homeDir, sessionId, opts);
+}
+
+function normOpenCodeTurnText(raw) {
+  return String(raw || "").replace(/\s+/g, " ").trim();
+}
+
+export function mergeOpenCodeLiveMessagesIntoSession(
+  session,
+  liveRecord,
+  { collabCtx = null, stepDetailStore = null } = {}
+) {
+  if (!session || !Array.isArray(session.timeline)) return session;
+  const msgs = Array.isArray(liveRecord?.liveMessages) ? liveRecord.liveMessages : [];
+  if (msgs.length === 0) return session;
+
+  const cwd = session.cwd || "";
+  const rawItems = [];
+  let livePreview = "";
+  for (const m of msgs) {
+    if (!m || (m.role !== "user" && m.role !== "assistant")) continue;
+    const t = m.time || "";
+    for (const part of Array.isArray(m.parts) ? m.parts : []) {
+      if (!part || typeof part !== "object") continue;
+      if (part.type === "text" && part.text) {
+        const clean = stripInjectedXml(part.text);
+        if (clean) {
+          livePreview = clean.replace(/\s+/g, " ").slice(0, 140);
+          rawItems.push({ kind: m.role, text: clean, time: t });
+        }
+      } else if (part.type === "reasoning" && part.text) {
+        rawItems.push({ kind: "thinking", text: part.text, time: t });
+      } else if (part.type === "tool" && part.tool) {
+        const stRaw = String(part.state?.status || "").toLowerCase();
+        const status =
+          stRaw === "pending" || stRaw === "running"
+            ? "running"
+            : stRaw === "error" || part.state?.isError
+            ? "error"
+            : "ok";
+        const step = normalizeToolStep(
+          {
+            id: part.callID || part.id || "",
+            name: part.tool,
+            arguments: part.state?.input || {},
+            output: part.state?.output || part.state?.error || "",
+            isError: status === "error",
+            time: t,
+          },
+          cwd
+        );
+        rawItems.push({ kind: "tool", ...step, status });
+      }
+    }
+  }
+  if (rawItems.length === 0) return session;
+
+  const effStatus = liveRecord.waiting ? "waiting" : liveRecord.running ? "running" : session.status || "ready";
+  const foldedLive = foldTimelineItems(rawItems, {
+    maxItems: 0,
+    sessionStatus: effStatus,
+    cwd,
+    collabCtx,
+    currentSessionId: session.id || `${session.engine || "opencode"}:${session.sessionId}`,
+  });
+  const { timeline: slimLive, detailsByStepId } = stripTimelineStepPayloads(foldedLive);
+  if (slimLive.length === 0) return session;
+
+  if (stepDetailStore && session.id && detailsByStepId.size > 0) {
+    const stepVer = String(session.version || "");
+    if (stepVer) {
+      stepDetailStore.saveSessionSteps?.(session.id, stepVer, detailsByStepId, { coalesceMs: 15_000 });
+    }
+  }
+
+  const baseTimeline = session.timeline.map((item) => (item ? { ...item } : item));
+  let matchedBaseStart = -1;
+  let matchedLiveStart = -1;
+
+  for (let li = slimLive.length - 1; li >= 0; li -= 1) {
+    const lItem = slimLive[li];
+    if (!lItem || lItem.kind !== "user") continue;
+    const lTxt = normOpenCodeTurnText(lItem.text);
+    for (let bi = baseTimeline.length - 1; bi >= 0; bi -= 1) {
+      const bItem = baseTimeline[bi];
+      if (!bItem || bItem.kind !== "user") continue;
+      if (normOpenCodeTurnText(bItem.text) === lTxt) {
+        matchedBaseStart = bi;
+        matchedLiveStart = li;
+        break;
+      }
+    }
+    if (matchedBaseStart >= 0) break;
+  }
+
+  let nextTimeline;
+  if (matchedBaseStart >= 0) {
+    const baseTail = baseTimeline.slice(matchedBaseStart);
+    const liveTail = slimLive.slice(matchedLiveStart);
+    const baseStepsCount = baseTail.reduce((acc, it) => acc + (it?.kind === "process_group" ? it.stepCount || it.count || 0 : 1), 0);
+    const liveStepsCount = liveTail.reduce((acc, it) => acc + (it?.kind === "process_group" ? it.stepCount || it.count || 0 : 1), 0);
+    const baseReplyLen = baseTail.filter((it) => it?.kind === "assistant").reduce((acc, it) => acc + String(it.text || "").length, 0);
+    const liveReplyLen = liveTail.filter((it) => it?.kind === "assistant").reduce((acc, it) => acc + String(it.text || "").length, 0);
+    if (liveTail.length < baseTail.length || (liveTail.length === baseTail.length && liveStepsCount <= baseStepsCount && liveReplyLen <= baseReplyLen)) {
+      return session;
+    }
+    const prefix = baseTimeline.slice(0, matchedBaseStart);
+    let seq = prefix.length > 0 ? Number(prefix[prefix.length - 1]?.seq || 0) : Number(session.oldestSeq || 1) - 1;
+    const patchedTail = liveTail.map((it, idx) => {
+      const existingSeq = Number(baseTail[idx]?.seq || 0);
+      seq = existingSeq > seq ? existingSeq : seq + 1;
+      return { ...it, seq };
+    });
+    nextTimeline = [...prefix, ...patchedTail];
+  } else {
+    let maxSeq = Number(session.newestSeq || 0);
+    for (const it of baseTimeline) {
+      const sq = Number(it?.seq || 0);
+      if (sq > maxSeq) maxSeq = sq;
+    }
+    nextTimeline = [...baseTimeline];
+    for (const it of slimLive) {
+      maxSeq += 1;
+      nextTimeline.push({ ...it, seq: maxSeq });
+    }
+  }
+
+  const deltaTurns = nextTimeline.length - baseTimeline.length;
+  const nextOldestSeq = Number(session.oldestSeq || nextTimeline[0]?.seq || 0);
+  const nextNewestSeq = Number(nextTimeline[nextTimeline.length - 1]?.seq || session.newestSeq || 0);
+  const nextTotalTurns = Math.max(nextTimeline.length, Number(session.totalTurns || baseTimeline.length) + Math.max(0, deltaTurns));
+
+  return {
+    ...session,
+    ...(livePreview ? { preview: livePreview } : {}),
+    timeline: nextTimeline,
+    totalTurns: nextTotalTurns,
+    oldestSeq: nextOldestSeq,
+    newestSeq: nextNewestSeq,
+  };
 }

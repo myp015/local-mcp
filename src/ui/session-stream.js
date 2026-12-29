@@ -270,17 +270,23 @@ export function createSessionStreamManager({
       }
 
       const now = Date.now();
-      const isAntigravity = w.sessionId.startsWith("antigravity:");
+      const isLiveRpcEngine =
+        w.sessionId.startsWith("antigravity:") ||
+        w.sessionId.startsWith("dsh:") ||
+        w.sessionId.startsWith("opencode:") ||
+        w.sessionId.startsWith("mimo:");
       const activeStatus = sourceInfo?.status === "running" || sourceInfo?.status === "waiting";
       isHot = Boolean(activeStatus || sourceInfo?.activeTaskId || now - w.lastActivityAt < 15_000);
 
       // Periodic lightweight detail recheck catches external desktop writes, newly materialized files,
       // live RPC streaming steps before transcript flush, and directory-backed/HTTP engines.
-      const periodicIntervalMs = isAntigravity
+      const periodicIntervalMs = isLiveRpcEngine
         ? activeStatus || now - w.lastActivityAt < 10_000
           ? 400
           : 1500
-        : !sourcePath || isDirSource || activeStatus
+        : activeStatus || sourceInfo?.activeTaskId
+        ? 600
+        : !sourcePath || isDirSource
         ? 2000
         : isSqliteSource
         ? 3000
@@ -297,12 +303,18 @@ export function createSessionStreamManager({
       );
       if (shouldQueryDetail) {
         w.lastDetailCheckAt = now;
-        if (isAntigravity && typeof sessionCtl.refreshAntigravityInteraction === "function") {
+        const refreshFn =
+          typeof sessionCtl.refreshEngineLiveInteraction === "function"
+            ? sessionCtl.refreshEngineLiveInteraction
+            : w.sessionId.startsWith("antigravity:") && typeof sessionCtl.refreshAntigravityInteraction === "function"
+            ? sessionCtl.refreshAntigravityInteraction
+            : null;
+        if (isLiveRpcEngine && refreshFn) {
           let timeoutId = null;
           await Promise.race([
             Promise.resolve()
               .then(() =>
-                sessionCtl.refreshAntigravityInteraction(w.sessionId, {
+                refreshFn(w.sessionId, {
                   active: Boolean(activeStatus || isHot),
                   fromStreamWatcher: true,
                 })

@@ -129,6 +129,7 @@
   "scripts/tests/mobile-ux-bugs-regression.test.js",
   "scripts/tests/mobile-weak-network-resilience.test.js",
   "scripts/tests/multi-device-unified-filter.test.js",
+  "scripts/tests/multi-engine-live-sync.test.js",
   "scripts/tests/multi-instance-hygiene.test.js",
   "scripts/tests/multidevice-idempotency.test.js",
   "scripts/tests/multidevice-ui-web.test.js",

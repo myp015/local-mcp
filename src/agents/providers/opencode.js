@@ -1060,6 +1060,209 @@ export function createOpenCodeAdapter({
       }
       return await baseInspector(task);
     },
+    async getLiveInteraction(sessionId, { includeLiveSteps = true } = {}) {
+      const cleanSid = String(sessionId || "").trim();
+      const empty = {
+        sessionId: cleanSid,
+        running: false,
+        waiting: false,
+        idle: false,
+        pendingPermission: null,
+        pendingQuestion: null,
+        liveMessages: null,
+        liveSig: "",
+        lastModifiedMs: 0,
+      };
+      if (!cleanSid) return empty;
+      const inMemBusy = Boolean(rpcRuntime.hasActiveSession(cleanSid));
+      const activeUrl =
+        getActiveManagedUrl() ||
+        cachedServerUrl ||
+        (typeof probeServerOverride === "function" ? await probeServerUrl().catch(() => "") : "");
+      if (!activeUrl && !inMemBusy) return empty;
+
+      const ocHeaders = {
+        accept: "application/json",
+        ...buildOcAuthHeaders(effectiveEnv),
+      };
+      const fetchWithTimeout = async (url, timeoutMs = 2000) => {
+        const ac = new AbortController();
+        const t = setTimeout(() => ac.abort(), timeoutMs);
+        t.unref?.();
+        try {
+          return await runFetch(url, { method: "GET", headers: ocHeaders, signal: ac.signal });
+        } finally {
+          clearTimeout(t);
+        }
+      };
+
+      let running = inMemBusy;
+      let waiting = false;
+      let idle = false;
+      let statusChecked = false;
+      if (activeUrl) {
+        try {
+          const stRes = await fetchWithTimeout(`${activeUrl}/session/status`, 2000);
+          if (stRes?.ok && !isHtmlResponse(stRes)) {
+            const stJson = await stRes.json().catch(() => null);
+            const rawSt =
+              stJson && typeof stJson === "object"
+                ? stJson[cleanSid] ?? stJson.data?.[cleanSid] ?? null
+                : null;
+            if (rawSt && typeof rawSt === "object") {
+              statusChecked = true;
+              const stType = String(rawSt.type || rawSt.status || "").trim().toLowerCase();
+              if (stType === "waiting" || stType === "input_required" || stType === "permission") {
+                waiting = true;
+                running = false;
+              } else if (stType === "busy" || stType === "running" || stType === "retry") {
+                running = true;
+                waiting = false;
+              } else if (stType === "idle") {
+                idle = !inMemBusy;
+              }
+            } else if (stJson && typeof stJson === "object") {
+              statusChecked = true;
+              if (!inMemBusy) idle = true;
+            }
+          }
+        } catch {
+          // Ignore transient status poll error
+        }
+      }
+
+      if (!statusChecked && !inMemBusy) {
+        return empty;
+      }
+
+      let liveMessages = null;
+      let maxTimeMs = 0;
+      if (activeUrl && includeLiveSteps && (running || waiting)) {
+        try {
+          const msgRes = await fetchWithTimeout(
+            `${activeUrl}/session/${encodeURIComponent(cleanSid)}/message?limit=12`,
+            2500
+          );
+          if (msgRes?.ok && !isHtmlResponse(msgRes)) {
+            const msgJson = await msgRes.json().catch(() => null);
+            const rawArr = Array.isArray(msgJson)
+              ? msgJson
+              : Array.isArray(msgJson?.data)
+              ? msgJson.data
+              : Array.isArray(msgJson?.messages)
+              ? msgJson.messages
+              : [];
+            liveMessages = [];
+            for (const entry of rawArr.slice(-12)) {
+              if (!entry || typeof entry !== "object") continue;
+              const info = entry.info && typeof entry.info === "object" ? entry.info : entry;
+              const msgId = String(info.id || entry.id || "").trim();
+              const role = String(info.role || entry.role || "").trim().toLowerCase();
+              if (role !== "user" && role !== "assistant") continue;
+              const timeCreated = Number(info.time?.created || info.timeCreated || entry.timeCreated || 0);
+              const timeUpdated = Number(info.time?.updated || info.timeUpdated || entry.timeUpdated || timeCreated || 0);
+              if (timeUpdated > maxTimeMs) maxTimeMs = timeUpdated;
+              const rawParts = Array.isArray(entry.parts) ? entry.parts : [];
+              const normParts = [];
+              for (const p of rawParts) {
+                if (!p || typeof p !== "object" || p.synthetic === true) continue;
+                const pType = String(p.type || "").trim().toLowerCase();
+                if (pType === "text" && typeof p.text === "string") {
+                  normParts.push({
+                    id: String(p.id || ""),
+                    type: "text",
+                    text: sanitizeSensitiveText(p.text).slice(0, 64_000),
+                  });
+                } else if (pType === "reasoning" && typeof p.text === "string") {
+                  normParts.push({
+                    id: String(p.id || ""),
+                    type: "reasoning",
+                    text: sanitizeSensitiveText(p.text).slice(0, 16_000),
+                  });
+                } else if (pType === "tool" && p.tool) {
+                  const stObj = p.state && typeof p.state === "object" ? p.state : {};
+                  const rawOut = String(stObj.output || stObj.error || "");
+                  const compactLiveToolInput = (val, depth = 0) => {
+                    if (val === null || val === undefined) return val;
+                    if (typeof val === "string") return sanitizeSensitiveText(val).slice(0, 512);
+                    if (typeof val === "number" || typeof val === "boolean") return val;
+                    if (depth >= 2) return "[truncated]";
+                    if (Array.isArray(val)) return val.slice(0, 12).map((item) => compactLiveToolInput(item, depth + 1));
+                    if (typeof val === "object") {
+                      const outObj = {};
+                      for (const [k, v] of Object.entries(val).slice(0, 20)) {
+                        outObj[k] = compactLiveToolInput(v, depth + 1);
+                      }
+                      return outObj;
+                    }
+                    return String(val).slice(0, 256);
+                  };
+                  let safeInput = compactLiveToolInput(stObj.input ?? {});
+                  try {
+                    if (JSON.stringify(safeInput).length > 4096) {
+                      safeInput = { _truncated: true, preview: sanitizeSensitiveText(JSON.stringify(safeInput)).slice(0, 2048) };
+                    }
+                  } catch {
+                    safeInput = {};
+                  }
+                  normParts.push({
+                    id: String(p.id || ""),
+                    callID: String(p.callID || p.id || ""),
+                    type: "tool",
+                    tool: String(p.tool),
+                    state: {
+                      status: String(stObj.status || "running"),
+                      input: safeInput,
+                      output: rawOut ? sanitizeSensitiveText(rawOut.length > 2000 ? rawOut.slice(-2000) : rawOut) : "",
+                      isError: String(stObj.status || "").toLowerCase() === "error",
+                    },
+                  });
+                }
+              }
+              if (normParts.length > 0) {
+                liveMessages.push({
+                  id: msgId,
+                  role,
+                  time: timeCreated ? new Date(timeCreated).toISOString() : "",
+                  parts: normParts,
+                });
+              }
+            }
+          }
+        } catch {
+          liveMessages = null;
+        }
+      }
+      if (running && maxTimeMs === 0) maxTimeMs = Date.now();
+
+      let h = 2166136261;
+      const mix = (s) => {
+        const str = String(s || "");
+        for (let i = 0; i < str.length; i += 1) {
+          h ^= str.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+      };
+      mix(`${waiting ? 1 : 0}:${running ? 1 : 0}:${idle ? 1 : 0}`);
+      for (const m of liveMessages || []) {
+        mix(`|${m.id}:${m.role}`);
+        for (const p of m.parts || []) {
+          mix(`:${p.id}:${p.type}:${(p.text || "").length}:${p.state?.status || ""}:${(p.state?.output || "").length}`);
+        }
+      }
+      const liveSig = `${(h >>> 0).toString(36)}:${(liveMessages || []).length}`;
+      return {
+        sessionId: cleanSid,
+        running,
+        waiting,
+        idle,
+        pendingPermission: null,
+        pendingQuestion: null,
+        liveMessages,
+        liveSig,
+        lastModifiedMs: maxTimeMs,
+      };
+    },
     async cancel(task, reason) {
       if (
         task?.transport === "opencode_http" ||
