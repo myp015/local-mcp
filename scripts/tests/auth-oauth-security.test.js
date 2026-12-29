@@ -1000,8 +1000,10 @@ test("transport caller identification via Mcp-Session-Id/query/header, audit log
     assert.equal(disp.task.fromAgent, "antigravity:ag-12");
     assert.equal(disp.task.fromSession, "ag-12");
     assert.equal(disp.task.replyTo, "antigravity:ag-12");
-    assert.ok(pushedMessages[0].message.includes("from: antigravity:ag-12"));
-    assert.ok(pushedMessages[0].message.includes("reply_to: antigravity:ag-12"));
+    assert.equal(
+      pushedMessages[0].message,
+      `[Task ${disp.task.taskId} | from: antigravity:ag-12 | reply_to: antigravity:ag-12]\nVerify patch\n[/Task]`
+    );
 
     const notif = await hub.notifyOrInbox(
       { action: "send", to_agent: "codex:target-99", message: "ping", reply_to: "lead-agent" },
@@ -1025,6 +1027,192 @@ test("transport caller identification via Mcp-Session-Id/query/header, audit log
   } finally {
     await manager.dispose();
   }
+});
+
+test("agent_dispatch enforces mandatory source header and [/Task] end tag across all delivery paths while keeping web-ui human relays clean", async t => {
+  const dir = await temporary(t);
+  const newDispatches = [];
+  const pushedMessages = [];
+  const steeredMessages = [];
+  const acpStarts = [];
+  let codexBusy = false;
+
+  const fakeProviders = new Map([
+    [
+      "codex",
+      {
+        probe: () => ({ engine: "codex", installed: true, available: true, supportsPush: true, transport: "codex_exec" }),
+        async dispatch(opts) {
+          newDispatches.push(opts);
+          return { transport: "codex_exec", foregroundVisible: false, sessionId: `sid_${newDispatches.length}`, status: "completed", initialOutput: "ok" };
+        },
+        async pushMessage(opts) {
+          pushedMessages.push(opts);
+          return { transport: "codex_exec", foregroundVisible: false };
+        },
+        async steer(opts) {
+          steeredMessages.push(opts);
+          return { supported: true, delivered: true, steered: true, transport: "codex_exec", steerStrategy: "native_steer" };
+        },
+        async getSessionStatus() {
+          return { busy: codexBusy };
+        },
+      },
+    ],
+    [
+      "gemini",
+      {
+        probe: () => ({ engine: "gemini", installed: true, available: true, supportsPush: true, transport: "cua_ui" }),
+        async dispatch(opts) {
+          newDispatches.push(opts);
+          return { transport: "cua_ui", foregroundVisible: false, status: "working" };
+        },
+        async pushMessage(opts) {
+          pushedMessages.push(opts);
+          return { transport: "cua_ui", foregroundVisible: false };
+        },
+      },
+    ],
+    [
+      "claude",
+      {
+        probe: () => ({ engine: "claude", installed: true, available: true, supportsPush: true, transport: "acp" }),
+      },
+    ],
+  ]);
+
+  const hub = createAgentHub({
+    baseDir: path.join(dir, "hub-envelope"),
+    defaultCwd: dir,
+    resolveAllowedCwd: async (c) => c || dir,
+    providers: fakeProviders,
+  });
+  Object.defineProperty(hub.acpManager, "hasCustomClientFactory", { value: true, configurable: true });
+  hub.acpManager.startTask = async (opts) => {
+    acpStarts.push(opts);
+    return hub.store.updateTask(opts.task.taskId, {
+      sessionId: opts.sessionId || `acp_sid_${acpStarts.length}`,
+      status: "completed",
+      result: { summary: "acp ok" },
+    });
+  };
+  t.after(async () => {
+    await hub.close();
+  });
+
+  const museCaller = {
+    id: "Muse:lmcp_sid_123456789",
+    clientName: "Muse",
+    sessionId: "lmcp_sid_1234567890abcdef1234567890abcdef",
+    mcpSessionId: "lmcp_sid_1234567890abcdef1234567890abcdef",
+    channel: "tunnel",
+    explicit: true,
+  };
+
+  // 1. Muse new-session dispatch via secret-key: enforces clean Muse source (no redundant mcpSessionId suffix) + [/Task]
+  const dNew = await hub.dispatchTask({ engine: "codex", prompt: "Inspect logs" }, { caller: museCaller });
+  assert.equal(
+    newDispatches[0].prompt,
+    `[Task ${dNew.task.taskId} | from: Muse:lmcp_sid_123456789]\nInspect logs\n[/Task]`
+  );
+
+  // 2. External MCP caller claiming from_agent="web-ui" cannot bypass source or end tag
+  const dSpoof = await hub.dispatchTask(
+    { engine: "codex", prompt: "Check prod", from_agent: "web-ui" },
+    { caller: museCaller }
+  );
+  assert.equal(
+    newDispatches[1].prompt,
+    `[Task ${dSpoof.task.taskId} | from: web-ui (via Muse)]\nCheck prod\n[/Task]`
+  );
+
+  // 3. Direct dispatch without caller or from_agent still forces fallback source + [/Task]
+  const dAnon = await hub.dispatchTask({ engine: "codex", prompt: "Anonymous check" });
+  assert.equal(
+    newDispatches[2].prompt,
+    `[Task ${dAnon.task.taskId} | from: unknown]\nAnonymous check\n[/Task]`
+  );
+
+  // 4. CUA dispatch keeps callback guidance inside the envelope and ends with [/Task]
+  const dCua = await hub.dispatchTask(
+    { engine: "gemini", prompt: "Summarize report", reply_to: "antigravity:ag-9" },
+    { caller: museCaller }
+  );
+  assert.ok(newDispatches[3].prompt.startsWith(`[Task ${dCua.task.taskId} | from: Muse:lmcp_sid_123456789 | reply_to: antigravity:ag-9]\nSummarize report`));
+  assert.ok(newDispatches[3].prompt.includes("agent_notify(to_agent=\"antigravity:ag-9\""));
+  assert.ok(newDispatches[3].prompt.endsWith("\n[/Task]"));
+
+  // 5. ACP new-session and existing-session dispatch both enforce source + [/Task]
+  const dAcpNew = await hub.dispatchTask({ engine: "claude", prompt: "ACP new task" }, { caller: museCaller });
+  assert.equal(
+    acpStarts[0].prompt,
+    `[Task ${dAcpNew.task.taskId} | from: Muse:lmcp_sid_123456789]\nACP new task\n[/Task]`
+  );
+  const dAcpFollow = await hub.dispatchTask(
+    { target: "claude:acp_sid_1", prompt: "ACP follow-up" },
+    { caller: museCaller }
+  );
+  assert.equal(
+    acpStarts[1].prompt,
+    `[Task ${dAcpFollow.task.taskId} | from: Muse:lmcp_sid_123456789]\nACP follow-up\n[/Task]`
+  );
+
+  // 6. Steer delivery on busy session enforces source + [/Task]
+  codexBusy = true;
+  const dSteer = await hub.dispatchTask(
+    { target: "codex:sid_1", prompt: "Change focus", delivery_mode: "steer" },
+    { caller: museCaller }
+  );
+  assert.equal(dSteer.steered, true);
+  assert.equal(
+    steeredMessages[0].message,
+    `[Task ${dSteer.task.taskId} | from: Muse:lmcp_sid_123456789]\nChange focus\n[/Task]`
+  );
+
+  // 7. Queued dispatch preserves caller metadata and emits source + [/Task] when drained
+  const dQueued = await hub.dispatchTask(
+    { target: "codex:sid_1", prompt: "Queued follow-up", delivery_mode: "queue" },
+    { caller: museCaller }
+  );
+  assert.equal(dQueued.queued, true);
+  codexBusy = false;
+  await hub._drainSessionQueue("session:codex:sid_1");
+  assert.equal(
+    pushedMessages[0].message,
+    `[Task ${dQueued.task.taskId} | from: Muse:lmcp_sid_123456789]\nQueued follow-up\n[/Task]`
+  );
+
+  // 8. Custom inbox target also receives source + [/Task] envelope
+  const dInbox = await hub.dispatchTask(
+    { target: "custom-worker", prompt: "Handle inbox job" },
+    { caller: museCaller }
+  );
+  assert.equal(dInbox.delivery, "inbox");
+  const inboxPage = hub.store.readInbox("custom-worker", { markRead: false });
+  assert.equal(
+    inboxPage.messages[0].content,
+    `[Task ${dInbox.task.taskId} | from: Muse:lmcp_sid_123456789]\nHandle inbox job\n[/Task]`
+  );
+
+  // 9. Genuine human web-ui / web-ui-handoff relay (no MCP caller, no reply_to) remains raw
+  hub.store.updateTask(dQueued.task.taskId, { status: "completed" });
+  const dHumanNew = await hub.dispatchTask({ engine: "codex", prompt: "Human direct message", from_agent: "web-ui" });
+  assert.equal(newDispatches[4].prompt, "Human direct message");
+  assert.equal(dHumanNew.task.fromAgent, "web-ui");
+  await hub.dispatchTask({ target: "codex:sid_1", prompt: "Human follow-up", from_agent: "web-ui" });
+  assert.equal(pushedMessages[1].message, "Human follow-up");
+  await hub.dispatchTask({ engine: "codex", prompt: "↪ @handoff/abc123\nContinue work", from_agent: "web-ui-handoff" });
+  assert.equal(newDispatches[5].prompt, "↪ @handoff/abc123\nContinue work");
+
+  // 10. External bot display name format stays intact without appending "(via ...)"
+  const dBot = await hub.dispatchTask(
+    { engine: "codex", prompt: "Bot check", from_agent: "bot:alice_1", from_display_name: "Alice Bot" },
+    { caller: museCaller }
+  );
+  assert.equal(
+    newDispatches[6].prompt,
+    `[Task ${dBot.task.taskId} | from: Alice Bot (bot:alice_1)]\nBot check\n[/Task]`
+  );
 });
 
 test("OAuth multi-instance persistence merges clients without overwrite, enforces strict redirect_uri, and keeps ?secret-key= /mcp working across restarts", async t => {

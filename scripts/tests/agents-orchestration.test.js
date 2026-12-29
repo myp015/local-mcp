@@ -613,7 +613,7 @@ test("Codex adapter prefers native codex queue --resume and degrades to codex ex
     "--thread",
     "019c0000-1111-2222-3333-444455556666",
     "--message",
-    `[Task ${queued.task.taskId}]\ncontinue step 2`,
+    `[Task ${queued.task.taskId} | from: unknown]\ncontinue step 2\n[/Task]`,
     "--resume",
   ]);
 
@@ -1055,7 +1055,10 @@ test("L2 bundled desktop runtime discovery and ZCode .cjs execution work without
   assert.equal(dispatched.transport, "zcode_cli");
   assert.equal(dispatched.task.status, "completed");
   assert.equal(dispatched.task.sessionId, "sess_z1");
-  assert.equal(dispatched.task.result.summary, "zcode ok: inspect project");
+  assert.equal(
+    dispatched.task.result.summary,
+    `zcode ok: [Task ${dispatched.task.taskId} | from: unknown]\ninspect project\n[/Task]`
+  );
 
   const pushed = await hub.notifyOrInbox({ action: "send", to_agent: "zcode:sess_z1", message: "step 2" });
   assert.equal(pushed.delivery, "push");
@@ -1167,6 +1170,16 @@ test("L3 CUA foreground injection locates chat input, escalates background_unava
   assert.equal(wbDispatched.foregroundVisible, true);
   assert.equal(wbDispatched.task.status, "input_required");
   assert.ok(wbDispatched.task.inputRequests?.result_verification);
+  assert.ok(
+    calls.some(
+      (c) =>
+        c.name === "clipboard_write" &&
+        c.args.text === `[Task ${wbDispatched.task.taskId} | from: unknown]\nhello workbuddy\n[/Task]`
+    )
+  );
+
+  // Single-line ASCII pushViaCua still exercises foreground type_text path
+  await pushViaCua({ engine: "workbuddy", message: "hello workbuddy", cuaClient: mockCuaClient });
   assert.ok(calls.some((c) => c.name === "type_text" && c.args.text === "hello workbuddy" && c.args.delivery_mode === "foreground"));
 
   await assert.rejects(() => pushViaCua({ engine: "windsurf", message: "ping", cuaClient: mockCuaClient }), /No running desktop window/);

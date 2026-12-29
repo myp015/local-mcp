@@ -437,6 +437,21 @@ export function stripRoomTaskEnvelope(raw) {
   return remaining;
 }
 
+const TASK_ENVELOPE_OPEN_RE = /^\s*\[Task\s+([^\s|\]]+)[^\]]*\]/i;
+const TASK_ENVELOPE_CLOSE_RE = /(?:\r?\n[ \t]*|[ \t]+)?\[\/Task(?:\s+([^\]]+))?\][ \t]*$/i;
+
+function stripPairedTaskEndTag(raw) {
+  const text = String(raw || "");
+  const openMatch = text.match(TASK_ENVELOPE_OPEN_RE);
+  if (!openMatch) return text;
+  const closeMatch = text.match(TASK_ENVELOPE_CLOSE_RE);
+  if (!closeMatch) return text;
+  const openTaskId = String(openMatch[1] || "").trim().toLowerCase();
+  const closeTaskId = String(closeMatch[1] || "").trim().toLowerCase();
+  if (closeTaskId && openTaskId && closeTaskId !== openTaskId) return text;
+  return text.slice(0, closeMatch.index).replace(/[ \t]+$/, "");
+}
+
 export function stripInjectedXml(raw) {
   let text = String(raw || "");
   text = text.replace(
@@ -448,6 +463,7 @@ export function stripInjectedXml(raw) {
   text = text.replace(/^Time sampled while preparing turn \d+[^\n]*(?:\nBrowser time zone[^\n]*)?(?:\nElapsed since[^\n]*)?\s*/i, "");
   const reqMatch = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
   if (reqMatch) text = reqMatch[1];
+  text = stripPairedTaskEndTag(text);
   text = stripRoomTaskEnvelope(text);
   const beforeAttachedStrip = text;
   text = parseAttachedFilesBlocks(text).cleanedText;

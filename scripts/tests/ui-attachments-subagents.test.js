@@ -31,7 +31,7 @@ import {
   summarizeTitle,
   toPreviewText,
 } from "../../src/ui/sessions/io-cache.js";
-import { normalizeToolStep } from "../../src/ui/tool-normalizer.js";
+import { normalizeToolStep, parseInboundCollabHeader } from "../../src/ui/tool-normalizer.js";
 
 async function loadTurnTimelineModuleForNodeTest() {
   const mdUrl = pathToFileURL(path.resolve("src/ui/public/markdown.js")).href;
@@ -681,13 +681,32 @@ test("stripRoomTaskEnvelope and stripInjectedXml hide raw room protocol envelope
   assert.equal(agUserTurn.attachments[0].url, "/api/ui/attachments/file?id=att_1e8255e43ae0e6f3");
   assert.equal(agParsed.title, "看下顶部导航");
 
-  // Ordinary messages mentioning [Room ...] must remain completely untouched
+  // Ordinary messages mentioning [Room ...] or [/Task] must remain completely untouched
   const ordinary1 = "[Room 101] Meeting starts at 3pm";
   const ordinary2 = "请解释为什么日志里出现 [Room room_15c9457c6ce7 (测试1) | Anchor room://room_15c9457c6ce7/msg/1]";
+  const ordinary3 = "正文里顺便提到 [/Task] 结束标签";
   assert.equal(stripRoomTaskEnvelope(ordinary1), ordinary1);
   assert.equal(stripInjectedXml(ordinary1), ordinary1);
   assert.equal(stripRoomTaskEnvelope(ordinary2), ordinary2);
   assert.equal(stripInjectedXml(ordinary2), ordinary2);
+  assert.equal(stripInjectedXml(ordinary3), ordinary3);
+
+  // Task envelope with mandatory source + trailing [/Task] strips cleanly in UI helpers & Antigravity transcripts
+  const museDispatchedText = "[Task tsk_muse_1 | from: Muse:lmcp_sid_123456789]\n帮我排查登录接口超时\n[/Task]";
+  assert.equal(summarizeTitle(museDispatchedText), "帮我排查登录接口超时");
+  assert.equal(toPreviewText(museDispatchedText), "帮我排查登录接口超时");
+  const parsedMuse = parseInboundCollabHeader(museDispatchedText);
+  assert.equal(parsedMuse?.taskId, "tsk_muse_1");
+  assert.equal(parsedMuse?.fromRef, "Muse:lmcp_sid_123456789");
+  assert.equal(parsedMuse?.bodyText, "帮我排查登录接口超时");
+
+  const taskWrappedImageOnlyWithEnd = `${taskWrappedImageOnly}\n[/Task]`;
+  assert.equal(extractAttachmentsFromTextMetadata(taskWrappedImageOnlyWithEnd).length, 1);
+  assert.equal(stripInjectedXml(taskWrappedImageOnlyWithEnd), "");
+
+  const taskWrappedWithTextAndEnd = `${taskWrappedImageOnly}\n\n看下顶部导航\n[/Task]`;
+  assert.equal(summarizeTitle(taskWrappedWithTextAndEnd), "看下顶部导航");
+  assert.equal(toPreviewText(taskWrappedWithTextAndEnd), "看下顶部导航");
 });
 
 test("send_message(Recipient=<uuid>) produces navigable subagent card with inferred engine and inherited Role/session title", () => {

@@ -1488,7 +1488,15 @@ export function parseInboundCollabHeader(rawText) {
     const meta = taskMatch[2] || "";
     const fromMatch = meta.match(/\bfrom:\s*([^|\]]+)/i);
     const replyMatch = meta.match(/\breply_to:\s*([^|\]]+)/i);
-    const bodyText = stripExternalBotCollabPrefix((taskMatch[3] || "").trim());
+    let rawBody = (taskMatch[3] || "").trim();
+    const closeMatch = rawBody.match(/(?:\r?\n[ \t]*|[ \t]+)?\[\/Task(?:\s+([^\]]+))?\][ \t]*$/i);
+    if (closeMatch) {
+      const closeTaskId = String(closeMatch[1] || "").trim().toLowerCase();
+      if (!closeTaskId || closeTaskId === taskId.toLowerCase()) {
+        rawBody = rawBody.slice(0, closeMatch.index).trim();
+      }
+    }
+    const bodyText = stripExternalBotCollabPrefix(rawBody);
     const fromRef = (fromMatch?.[1] || "").trim();
     const { fromDisplayName, fromBotId } = parseInboundFromDetails(fromRef);
     return {

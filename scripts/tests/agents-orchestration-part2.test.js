@@ -867,7 +867,7 @@ test("Claude Code live inbox wakeup (claude_inbox), per-session inboxArmed, mesh
     await writeFile(jsPath, jsBody, "utf8");
     if (process.platform === "win32") {
       const cmdPath = path.join(dir, `${name}.cmd`);
-      await writeFile(cmdPath, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`, "utf8");
+      await writeFile(cmdPath, `@echo off\r\n"${process.execPath}" "%~dp0\\${name}.mjs" %*\r\n`, "utf8");
       return cmdPath;
     }
     const shPath = path.join(dir, `${name}.sh`);
@@ -1662,7 +1662,9 @@ test("Codex custom provider credentials make the CLI ready without executing aut
         const created = await hub.dispatchTask({ engine: "codex", prompt: "fixture", cwd: home });
         assert.equal(created.transport, "codex_exec");
         assert.equal(spawnCalls.length, 1);
-        assert.ok(spawnCalls[0].args.includes("fixture"));
+        assert.ok(
+          spawnCalls[0].args.includes(`[Task ${created.task.taskId} | from: unknown]\nfixture\n[/Task]`)
+        );
       } finally {
         await hub.close();
       }

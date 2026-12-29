@@ -234,22 +234,62 @@ export function parseEngineSessionTarget(rawTarget) {
   return { engine: canonical, sessionId };
 }
 
+const TASK_DELIVERY_END_TAG = "[/Task]";
+
+function sanitizeDeliveryMetaValue(raw) {
+  return String(raw || "")
+    .replace(/[\r\n|\]]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isHumanUiRelayOrigin({ fromAgent = "", replyTo = "", caller = null, targetKind = "" } = {}) {
+  if (caller) return false;
+  if (replyTo) return false;
+  if (targetKind === "registered") return false;
+  return fromAgent === "web-ui" || fromAgent === "web-ui-handoff";
+}
+
 function resolveCallerOrigin({ from_agent = "", from_session = "", reply_to = "", from_display_name = "" } = {}, caller = null) {
   const rawFrom = String(from_agent || "").trim();
   const rawSession = String(from_session || "").trim();
   const rawReplyTo = String(reply_to || "").trim();
   const rawDisplayName = String(from_display_name || "").trim();
   const callerId = String(caller?.id || "").trim();
+  const callerClient = String(caller?.clientName || "").trim();
   const callerSession = String(caller?.sessionId || "").trim();
-  const resolvedFromAgent = rawFrom || callerId;
+  const callerMcpSession = String(caller?.mcpSessionId || "").trim();
+  const callerChannel = String(caller?.channel || "").trim();
+  const resolvedFromAgent = rawFrom || callerId || callerClient || (callerChannel ? `mcp@${callerChannel}` : "");
   const resolvedFromSession = rawSession || callerSession;
+  const isInternalMcpTransportSid = Boolean(
+    !rawSession &&
+      callerMcpSession &&
+      resolvedFromSession === callerMcpSession &&
+      resolvedFromAgent
+  );
   let resolvedSender = "";
   if (rawDisplayName && resolvedFromAgent && !resolvedFromAgent.includes(rawDisplayName)) {
     resolvedSender = `${rawDisplayName} (${resolvedFromAgent})`;
-  } else if (resolvedFromAgent && resolvedFromSession && !resolvedFromAgent.includes(resolvedFromSession)) {
+  } else if (
+    resolvedFromAgent &&
+    resolvedFromSession &&
+    !isInternalMcpTransportSid &&
+    !resolvedFromAgent.includes(resolvedFromSession)
+  ) {
     resolvedSender = `${resolvedFromAgent} (session: ${resolvedFromSession})`;
   } else {
     resolvedSender = resolvedFromAgent || resolvedFromSession;
+  }
+  if (
+    rawFrom &&
+    caller?.explicit &&
+    callerClient &&
+    !rawFrom.toLowerCase().includes(callerClient.toLowerCase()) &&
+    !/^(?:room:|bot[-:])/i.test(rawFrom) &&
+    !rawDisplayName
+  ) {
+    resolvedSender = `${resolvedSender} (via ${callerClient})`;
   }
   return {
     resolvedFromAgent,
@@ -259,9 +299,55 @@ function resolveCallerOrigin({ from_agent = "", from_session = "", reply_to = ""
   };
 }
 
-function formatTaskDeliveryHeader(taskId, sender, replyTo) {
-  return `[Task ${taskId}${sender ? ` | from: ${sender}` : ""}${replyTo ? ` | reply_to: ${replyTo}` : ""}]`;
+function resolveTaskDeliverySource({ sender = "", fromAgent = "", fromSession = "", replyTo = "", caller = null } = {}) {
+  const candidates = [
+    sender,
+    fromAgent,
+    caller?.id,
+    caller?.clientName,
+    fromSession,
+    caller?.sessionId,
+    caller?.channel ? `mcp@${caller.channel}` : "",
+    replyTo,
+  ];
+  for (const item of candidates) {
+    const clean = sanitizeDeliveryMetaValue(item);
+    if (clean) return clean;
+  }
+  return "unknown";
 }
+
+function formatTaskDeliveryHeader(taskId, sender, replyTo, { fromAgent = "", fromSession = "", caller = null } = {}) {
+  const effectiveSource = resolveTaskDeliverySource({ sender, fromAgent, fromSession, replyTo, caller });
+  const cleanReplyTo = sanitizeDeliveryMetaValue(replyTo);
+  return `[Task ${taskId} | from: ${effectiveSource}${cleanReplyTo ? ` | reply_to: ${cleanReplyTo}` : ""}]`;
+}
+
+function formatTaskDeliveryEnvelope({
+  taskId = "",
+  prompt = "",
+  sender = "",
+  fromAgent = "",
+  fromSession = "",
+  replyTo = "",
+  caller = null,
+  cuaCallbackHint = false,
+  targetKind = "",
+} = {}) {
+  const body = String(prompt || "");
+  if (isHumanUiRelayOrigin({ fromAgent, replyTo, caller, targetKind })) {
+    return body;
+  }
+  const header = formatTaskDeliveryHeader(taskId, sender, replyTo, { fromAgent, fromSession, caller });
+  const callbackSuffix = cuaCallbackHint ? formatCuaMcpCallbackHint({ taskId, replyTo }) : "";
+  const trimmedBody = body.replace(/\s+$/, "");
+  if (trimmedBody.startsWith(header) && trimmedBody.endsWith(TASK_DELIVERY_END_TAG)) {
+    return trimmedBody;
+  }
+  return `${header}\n${trimmedBody}${callbackSuffix}\n${TASK_DELIVERY_END_TAG}`;
+}
+
+export { TASK_DELIVERY_END_TAG, formatTaskDeliveryHeader, formatTaskDeliveryEnvelope };
 
 function formatCuaMcpCallbackHint({ taskId = "", replyTo = "" } = {}) {
   if (replyTo) {
@@ -2009,6 +2095,20 @@ export class AgentHub {
             spec.sessionId && typeof provider?.resolveSessionContext === "function"
               ? provider.resolveSessionContext(spec.sessionId)
               : null;
+          const queuedOutboundMessage =
+            spec.deliveryKind === "notify"
+              ? spec.message || spec.prompt
+              : formatTaskDeliveryEnvelope({
+                  taskId: task.taskId,
+                  prompt: spec.prompt,
+                  sender: spec.sender,
+                  fromAgent: spec.fromAgent,
+                  fromSession: spec.fromSession,
+                  replyTo: spec.replyTo,
+                  caller: spec.caller || null,
+                  cuaCallbackHint: Boolean(spec.cuaCallbackHint),
+                  targetKind: spec.targetKind,
+                });
           if (spec.useAcp) {
             const hasExplicitMode = Boolean(
               String(spec.mode || "").trim() || (spec.profile && spec.profile !== "acp")
@@ -2024,7 +2124,7 @@ export class AgentHub {
               (await this.acpManager.startTask({
                 task,
                 engine: spec.engine,
-                prompt: spec.prompt,
+                prompt: queuedOutboundMessage,
                 cwd: spec.cwd,
                 sessionId: spec.sessionId,
                 modeId: acpModeCfg.modeId,
@@ -2038,12 +2138,7 @@ export class AgentHub {
             const pushRes = await this.pushTask(provider, task, {
               targetId: spec.sessionId,
               title: spec.title || `Task ${task.taskId}`,
-              message:
-                spec.deliveryKind === "notify"
-                  ? spec.message || spec.prompt
-                  : spec.targetKind === "registered" || spec.fromAgent || spec.replyTo
-                  ? `${formatTaskDeliveryHeader(task.taskId, spec.sender, spec.replyTo)}\n${spec.prompt}`
-                  : spec.prompt,
+              message: queuedOutboundMessage,
               cwd: spec.cwd,
               model: spec.model || "",
               effort: spec.effort || "",
@@ -3199,6 +3294,18 @@ export class AgentHub {
             sender: resolvedSender,
             replyTo: resolvedReplyTo,
             fromAgent: resolvedFromAgent,
+            fromSession: resolvedFromSession,
+            caller: caller
+              ? {
+                  id: caller.id || "",
+                  clientName: caller.clientName || "",
+                  sessionId: caller.sessionId || "",
+                  mcpSessionId: caller.mcpSessionId || "",
+                  channel: caller.channel || "",
+                  explicit: Boolean(caller.explicit),
+                }
+              : null,
+            cuaCallbackHint: Boolean(!useAcp && probe?.transport === "cua_ui" && resolvedReplyTo),
             ttlMs,
             blockingTaskId,
           },
@@ -3264,11 +3371,16 @@ export class AgentHub {
             ttlMs,
             remoteStopSupported: resolveSessionControlCapabilities({ engine: targetEngine, probe, useAcp }).interruptSupported,
           });
-          const isHumanUiRelay = resolvedFromAgent === "web-ui" && !resolvedReplyTo && targetKind !== "registered";
-          const formattedMsg =
-            !isHumanUiRelay && (targetKind === "registered" || resolvedSender || resolvedReplyTo)
-              ? `${formatTaskDeliveryHeader(steerTask.taskId, resolvedSender, resolvedReplyTo)}\n${prompt}`
-              : prompt;
+          const formattedMsg = formatTaskDeliveryEnvelope({
+            taskId: steerTask.taskId,
+            prompt,
+            sender: resolvedSender,
+            fromAgent: resolvedFromAgent,
+            fromSession: resolvedFromSession,
+            replyTo: resolvedReplyTo,
+            caller,
+            targetKind,
+          });
           const steerRes = await provider
             .steer({
               targetId: targetSessionId,
@@ -3419,7 +3531,17 @@ export class AgentHub {
           const pushRes = await this.pushTask(provider, task, {
             targetId: effectiveTargetId,
             title: title || `Task ${task.taskId}`,
-            message: `${formatTaskDeliveryHeader(task.taskId, resolvedSender, resolvedReplyTo)}\n${prompt}`,
+            message: formatTaskDeliveryEnvelope({
+              taskId: task.taskId,
+              prompt,
+              sender: resolvedSender,
+              fromAgent: resolvedFromAgent,
+              fromSession: resolvedFromSession,
+              replyTo: resolvedReplyTo,
+              caller,
+              cuaCallbackHint: Boolean(regProbe?.transport === "cua_ui" && resolvedReplyTo),
+              targetKind: "registered",
+            }),
             cwd: regCwd,
             model,
             effort,
@@ -3464,7 +3586,16 @@ export class AgentHub {
           toAgent: registeredTarget.agentId,
           fromAgent: resolvedFromAgent || "orchestrator",
           title: title || `Task ${task.taskId}`,
-          content: resolvedReplyTo ? `[reply_to: ${resolvedReplyTo}]\n${prompt}` : prompt,
+          content: formatTaskDeliveryEnvelope({
+            taskId: task.taskId,
+            prompt,
+            sender: resolvedSender,
+            fromAgent: resolvedFromAgent,
+            fromSession: resolvedFromSession,
+            replyTo: resolvedReplyTo,
+            caller,
+            targetKind: "registered",
+          }),
           taskId: task.taskId,
           delivery: "inbox",
         });
@@ -3578,11 +3709,21 @@ export class AgentHub {
                 profile,
               })
             : { modeId: "", policyMode: "" };
+          const acpOutboundPrompt = formatTaskDeliveryEnvelope({
+            taskId: task.taskId,
+            prompt,
+            sender: resolvedSender,
+            fromAgent: resolvedFromAgent,
+            fromSession: resolvedFromSession,
+            replyTo: resolvedReplyTo,
+            caller,
+            targetKind: "session",
+          });
           task =
             (await this.acpManager.startTask({
               task,
               engine: chosenEngine,
-              prompt,
+              prompt: acpOutboundPrompt,
               cwd: effectiveSessionCwd,
               sessionId: sessionSpec.sessionId,
               modeId: acpModeCfg.modeId,
@@ -3609,13 +3750,20 @@ export class AgentHub {
           foregroundVisible = false;
           delivery = "push";
         } else {
-          const isHumanUiRelay = resolvedFromAgent === "web-ui" && !resolvedReplyTo;
           const pushRes = await this.pushTask(provider, task, {
             targetId: sessionSpec.sessionId,
             title: title || `Task ${task.taskId}`,
-            message: isHumanUiRelay
-              ? prompt
-              : `${formatTaskDeliveryHeader(task.taskId, resolvedSender, resolvedReplyTo)}\n${prompt}`,
+            message: formatTaskDeliveryEnvelope({
+              taskId: task.taskId,
+              prompt,
+              sender: resolvedSender,
+              fromAgent: resolvedFromAgent,
+              fromSession: resolvedFromSession,
+              replyTo: resolvedReplyTo,
+              caller,
+              cuaCallbackHint: Boolean(latestProbe?.transport === "cua_ui" && resolvedReplyTo),
+              targetKind: "session",
+            }),
             cwd: effectiveSessionCwd,
             model,
             effort,
@@ -3668,7 +3816,16 @@ export class AgentHub {
         toAgent: resolvedSpec.target,
         fromAgent: resolvedFromAgent || "orchestrator",
         title: title || `Task ${task.taskId}`,
-        content: resolvedReplyTo ? `[reply_to: ${resolvedReplyTo}]\n${prompt}` : prompt,
+        content: formatTaskDeliveryEnvelope({
+          taskId: task.taskId,
+          prompt,
+          sender: resolvedSender,
+          fromAgent: resolvedFromAgent,
+          fromSession: resolvedFromSession,
+          replyTo: resolvedReplyTo,
+          caller,
+          targetKind: "custom",
+        }),
         taskId: task.taskId,
         delivery: "inbox",
       });
@@ -3760,11 +3917,21 @@ export class AgentHub {
             mode,
             profile,
           });
+          const acpOutboundPrompt = formatTaskDeliveryEnvelope({
+            taskId: task.taskId,
+            prompt,
+            sender: resolvedSender,
+            fromAgent: resolvedFromAgent,
+            fromSession: resolvedFromSession,
+            replyTo: resolvedReplyTo,
+            caller,
+            targetKind: registeredTarget ? "registered" : "engine",
+          });
           task =
             (await this.acpManager.startTask({
               task,
               engine: resolvedEngine,
-              prompt,
+              prompt: acpOutboundPrompt,
               cwd: task.cwd,
               modeId: acpModeCfg.modeId,
               model: effectiveDispatchModel,
@@ -3777,13 +3944,17 @@ export class AgentHub {
           foregroundVisible = false;
         } else {
           const isCuaDispatch = latestProbe?.transport === "cua_ui";
-          const outboundPrompt =
-            isCuaDispatch && (resolvedReplyTo || resolvedSender)
-              ? `${formatTaskDeliveryHeader(task.taskId, resolvedSender, resolvedReplyTo)}\n${prompt}${formatCuaMcpCallbackHint({
-                  taskId: task.taskId,
-                  replyTo: resolvedReplyTo,
-                })}`
-              : prompt;
+          const outboundPrompt = formatTaskDeliveryEnvelope({
+            taskId: task.taskId,
+            prompt,
+            sender: resolvedSender,
+            fromAgent: resolvedFromAgent,
+            fromSession: resolvedFromSession,
+            replyTo: resolvedReplyTo,
+            caller,
+            cuaCallbackHint: Boolean(isCuaDispatch && (resolvedReplyTo || resolvedSender)),
+            targetKind: registeredTarget ? "registered" : "engine",
+          });
           const launched = await provider.dispatch({
             prompt: outboundPrompt,
             cwd: task.cwd,
