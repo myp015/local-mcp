@@ -1,78 +1,78 @@
 {
-  "version": "0.3.1",
-  "releasedAt": "2026-12-28",
+  "version": "0.3.2",
+  "releasedAt": "2026-12-29",
   "releasePage": "https://github.com/ssesweb/local-mcp/releases/latest",
   "notes": [
-    "安全与权限边界全面加固：加固 Android 安全存储防解密覆写、禁重定向流式下载、严格同源与反代隔离校验，修复多处权限收紧与外链/SSRF 边界；桌面端新增可选可信客户端注解放宽开关（默认关闭）",
-    "Bot 外部协作与自动化升级：支持本地 Bot 对外受控分享、外部 Bot 直连收件箱（Webhook / 轮询信号）与联系人管理、独立 git worktree 编码工人与定时记忆整理",
-    "多引擎稳定与跨端体验修复：修复 Codex 跨端续聊写入权收尾、VS Code 独立续聊、DSH 长任务回执核验、Cursor 无头流解析、Pi 并发派发竞态与 OpenCode 残留清理，修复 Windows 冷启动渲染目录误监听导致误入恢复救生艇问题（#146）",
-    "Linux 桌面正式包与 Android Kotlin 经典版：新增 Linux 桌面版正式构建（AppImage / DEB），Android 正式版回归轻快稳定的 Kotlin 原生薄壳 + 经典 Web 界面并保持配对数据无损升级，新增可选客户端中立云端连续性技能包"
+    "核心稳定性与终端弹窗修复：修复 OpenCode 大库配额扫描全表读取引发的 OOM，后端堆上限提升至 512 MB 并补齐不断隧道崩溃自愈（#149）；修复 Windows 下 npm 版 @openai/codex 弹出空白终端的问题，改为直调原生 codex.exe（#148）",
+    "常见文档/音视频多端预览与文件定位：内置支持 PDF、DOCX（含修订/洁本视图切换）、XLSX/ODS、PPTX、ZIP/ODT、RTF 与 MKV/FLV/HLS/音频预览（含宿主机 ffmpeg 兜底转码），新增右键与···菜单在文件浏览器定位，read_file 自动提取 Office/ZIP 纯文本并标注内嵌图片",
+    "多引擎实时流式同步与底层修复：为 Antigravity、DSH、OpenCode/MiMo 及全引擎活跃任务接入未落盘步骤实时同步；修复 Windows NTFS 亚毫秒时间戳误判、WorkBuddy 续聊路径隔离与路由模型名投递问题",
+    "协作信封、设备互信与 macOS 锁屏保护：任务派发统一强制附带 [Task ... | from: ...] ... [/Task] 来源与结束标签，修复替身旧失败记录误显阻塞，放行自有设备/手机节点连接信息代理，并新增 macOS 锁屏探测（MAC_SCREEN_LOCKED）阻止无效截图与桌面操作"
   ],
   "notesI18n": {
     "zh": [
-      "安全与权限边界全面加固：加固 Android 安全存储防解密覆写、禁重定向流式下载、严格同源与反代隔离校验，修复多处权限收紧与外链/SSRF 边界；桌面端新增可选可信客户端注解放宽开关（默认关闭）",
-      "Bot 外部协作与自动化升级：支持本地 Bot 对外受控分享、外部 Bot 直连收件箱（Webhook / 轮询信号）与联系人管理、独立 git worktree 编码工人与定时记忆整理",
-      "多引擎稳定与跨端体验修复：修复 Codex 跨端续聊写入权收尾、VS Code 独立续聊、DSH 长任务回执核验、Cursor 无头流解析、Pi 并发派发竞态与 OpenCode 残留清理，修复 Windows 冷启动渲染目录误监听导致误入恢复救生艇问题（#146）",
-      "Linux 桌面正式包与 Android Kotlin 经典版：新增 Linux 桌面版正式构建（AppImage / DEB），Android 正式版回归轻快稳定的 Kotlin 原生薄壳 + 经典 Web 界面并保持配对数据无损升级，新增可选客户端中立云端连续性技能包"
+      "核心稳定性与终端弹窗修复：修复 OpenCode 大库配额扫描全表读取引发的 OOM，后端堆上限提升至 512 MB 并补齐不断隧道崩溃自愈（#149）；修复 Windows 下 npm 版 @openai/codex 弹出空白终端的问题，改为直调原生 codex.exe（#148）",
+      "常见文档/音视频多端预览与文件定位：内置支持 PDF、DOCX（含修订/洁本视图切换）、XLSX/ODS、PPTX、ZIP/ODT、RTF 与 MKV/FLV/HLS/音频预览（含宿主机 ffmpeg 兜底转码），新增右键与···菜单在文件浏览器定位，read_file 自动提取 Office/ZIP 纯文本并标注内嵌图片",
+      "多引擎实时流式同步与底层修复：为 Antigravity、DSH、OpenCode/MiMo 及全引擎活跃任务接入未落盘步骤实时同步；修复 Windows NTFS 亚毫秒时间戳误判、WorkBuddy 续聊路径隔离与路由模型名投递问题",
+      "协作信封、设备互信与 macOS 锁屏保护：任务派发统一强制附带 [Task ... | from: ...] ... [/Task] 来源与结束标签，修复替身旧失败记录误显阻塞，放行自有设备/手机节点连接信息代理，并新增 macOS 锁屏探测（MAC_SCREEN_LOCKED）阻止无效截图与桌面操作"
     ],
     "zh-Hant": [
-      "安全與權限邊界全面加固：加固 Android 安全儲存防解密覆寫、禁重新導向串流下載、嚴格同源與反代隔離校驗，修復多處權限收緊與外鏈/SSRF 邊界；桌面端新增可選可信用戶端註解放寬開關（預設關閉）",
-      "Bot 外部協作與自動化升級：支援本機 Bot 對外受控分享、外部 Bot 直連收件匣（Webhook / 輪詢訊號）與聯絡人管理、獨立 git worktree 編碼工人與定時記憶整理",
-      "多引擎穩定與跨端體驗修復：修復 Codex 跨端續聊寫入權收尾、VS Code 獨立續聊、DSH 長任務回執核驗、Cursor 無頭串流解析、Pi 並發派發競態與 OpenCode 殘留清理，修復 Windows 冷啟動渲染目錄誤監聽導致誤入恢復救生艇問題（#146）",
-      "Linux 桌面正式版與 Android Kotlin 經典版：新增 Linux 桌面版正式建置（AppImage / DEB），Android 正式版回歸輕快穩定的 Kotlin 原生薄殼 + 經典 Web 介面並保持配對資料無損升級，新增可選用戶端中立雲端連續性技能包"
+      "核心穩定性與終端彈窗修復：修復 OpenCode 大庫配額掃描全表讀取引發的 OOM，後端堆積上限提升至 512 MB 並補齊不斷隧道當機自癒（#149）；修復 Windows 下 npm 版 @openai/codex 彈出空白終端的問題，改為直呼叫原生 codex.exe（#148）",
+      "常見文件/影音多端預覽與檔案定位：內建支援 PDF、DOCX（含修訂/潔本檢視切換）、XLSX/ODS、PPTX、ZIP/ODT、RTF 與 MKV/FLV/HLS/音訊預覽（含主機 ffmpeg 轉碼備援），新增右鍵與···選單在檔案瀏覽器定位，read_file 自動擷取 Office/ZIP 純文字並標註內嵌圖片",
+      "多引擎即時串流同步與底層修復：為 Antigravity、DSH、OpenCode/MiMo 及全引擎活躍任務接入未落盤步驟即時同步；修復 Windows NTFS 亞毫秒時間戳誤判、WorkBuddy 續聊路徑隔離與路由模型名稱投遞問題",
+      "協作信封、裝置互信與 macOS 鎖屏保護：任務派發統一強制附帶 [Task ... | from: ...] ... [/Task] 來源與結束標籤，修復替身舊失敗紀錄誤顯阻塞，放行自有裝置/手機節點連線資訊代理，並新增 macOS 鎖屏偵測（MAC_SCREEN_LOCKED）阻止無效截圖與桌面操作"
     ],
     "en": [
-      "Comprehensive security & permission hardening: hardened Android Keystore anti-overwrite protection, redirect-free streaming downloads, strict same-origin and reverse-proxy isolation, tighter SSRF/external-link boundaries, and an opt-in desktop trusted-client annotation toggle (off by default)",
-      "Bot external collaboration & automation upgrades: added scoped local Bot sharing, external Bot direct inbox (Webhook / signal polling) and contacts management, isolated git worktree coding workers, and scheduled memory consolidation",
-      "Multi-engine stability & cross-device fixes: fixed Codex cross-device handoff write-lease cleanup, standalone VS Code resume, DSH long-task verification, Cursor headless stream parsing, Pi concurrent dispatch races, and OpenCode orphan cleanup, and fixed Windows cold-start renderer-watch reload triggering the recovery lifeboat (#146)",
-      "Linux desktop & Android Kotlin classic release: added official Linux desktop packages (AppImage / DEB), restored Android stable to the fast Kotlin shell + classic Web UI with lossless paired-device preservation, and added an opt-in client-neutral cloud-continuity skill pack"
+      "Core stability & console-popup fixes: eliminated OpenCode large-DB quota scan OOM via streaming reads and incremental caching, raised desktop backend heap ceiling to 512 MB with tunnel-preserving crash auto-recovery (#149), and invoked native codex.exe directly on Windows to stop blank @openai/codex console popups (#148)",
+      "Multi-device document/media preview & file reveal: added built-in preview for PDF, DOCX (with Track Changes / Clean view toggle), XLSX/ODS, PPTX, ZIP/ODT, RTF, and MKV/FLV/HLS/audio (with host ffmpeg fallback transcoding), added right-click and ... file reveal menus, and added Office/ZIP plain-text extraction with image markers to read_file",
+      "Live streaming sync & engine fixes: added live unflushed step streaming for Antigravity, DSH, OpenCode/MiMo, and active tasks across all engines; fixed Windows NTFS sub-millisecond timestamp races and WorkBuddy resume path isolation / routed model delivery",
+      "Dispatch envelopes, peer trust & macOS lock guard: enforced [Task ... | from: ...] ... [/Task] source and boundary envelopes across dispatches, stopped stale failures from blocking Bot avatars, enabled owner connection-info proxying for trusted internal/mobile-node peers, and added macOS screen-lock detection (MAC_SCREEN_LOCKED) to block invalid desktop/screenshot calls"
     ],
     "ja": [
-      "セキュリティと権限境界の全面強化：Android 安全ストレージの復号失敗時上書き防止、リダイレクト禁止ストリーミングダウンロード、厳格な同一オリジン・リバースプロキシ隔離、SSRF/外部リンク境界を強化し、デスクトップに任意のアノテーション緩和設定（既定無効）を追加",
-      "Bot 外部連携と自動化の強化：制御付きローカル Bot 共有、外部 Bot 直接受信箱（Webhook / シグナルポーリング）と連絡先管理、独立 git worktree コーディングワーカー、定期メモリ整理に対応",
-      "マルチエンジン安定性とクロスデバイス修正：Codex クロスデバイス引継ぎの書込権終了処理、VS Code 単独再開、DSH 長時間タスク検証、Cursor ヘッドレスストリーム解析、Pi 並列ディスパッチ競合、OpenCode 残骸クリーンアップを修正、Windows コールドスタート時のレンダラー監視による誤再読込・復旧画面遷移（#146）を修正",
-      "Linux デスクトップ正式版と Android Kotlin クラシック版：Linux デスクトップ公式ビルド（AppImage / DEB）を追加し、Android 正式版はペアリング済み端末を無損失維持したまま軽快な Kotlin シェル＋クラシック Web UI を採用。任意のクライアント中立クラウド継続スキルパックも追加"
+      "安定性とコンソール表示の修正：OpenCode 大規模 DB のクォータ走査による全表 OOM をストリーミング読込と差分キャッシュで解消し、バックエンドのヒープ上限を 512 MB へ引き上げ、トンネルを維持したクラッシュ自動復旧を追加（#149）。Windows の npm 版 @openai/codex で空白端末が出る問題をネイティブ codex.exe 直接起動で修正（#148）",
+      "文書・メディアのマルチデバイスプレビューとファイル表示：PDF、DOCX（変更履歴／クリーン表示切替）、XLSX/ODS、PPTX、ZIP/ODT、RTF、MKV/FLV/HLS/音声の内蔵プレビュー（ホスト ffmpeg 変換フォールバック付き）と右クリック／···メニューのファイルマネージャー表示を追加。read_file も Office/ZIP のテキスト抽出と埋込画像マーカーに対応",
+      "マルチエンジンリアルタイム同期と基盤修正：Antigravity、DSH、OpenCode/MiMo および全エンジンの実行中タスクで未保存ステップの即時同期を追加し、Windows NTFS サブミリ秒タイムスタンプ誤判定と WorkBuddy 再開パス隔離／ルーティングモデル名配信を修正",
+      "タスク封筒・端末信頼・macOS ロック保護：タスク配送に [Task ... | from: ...] ... [/Task] の送信元・終了タグを必須化し、古い失敗記録による Bot アバター誤ブロックを解消。自社端末／モバイルノードの接続情報プロキシを許可し、macOS 画面ロック検知（MAC_SCREEN_LOCKED）で無効なスクリーンショット・操作を防止"
     ],
     "es": [
-      "Refuerzo integral de seguridad y permisos: protección antisoobrescritura en almacenamiento Android, descargas sin redirección, aislamiento estricto de mismo origen/proxy, límites SSRF reforzados y conmutador opcional de anotaciones en escritorio (desactivado por defecto)",
-      "Colaboración externa de Bots y automatización: compartición controlada de Bots locales, bandeja directa de Bots externos (Webhook / sondeo) y gestión de contactos, trabajadores git worktree aislados y consolidación programada de memoria",
-      "Estabilidad multimotor y correcciones entre dispositivos: cierre de escritura en relevo de Codex, reanudación independiente en VS Code, verificación de tareas largas DSH, análisis stream de Cursor, carreras en Pi y limpieza en OpenCode, y corrección del recargado en frío en Windows que disparaba la pantalla de recuperación (#146)",
-      "Paquetes oficiales Linux y Android Kotlin clásico: nuevas compilaciones Linux (AppImage / DEB), Android estable en shell Kotlin ligero + interfaz Web clásica preservando dispositivos vinculados, y paquete opcional de continuidad en la nube"
+      "Estabilidad y corrección de consola: eliminado el OOM al escanear bases OpenCode grandes con lectura en flujo y caché incremental, elevado el límite de heap del backend a 512 MB con autorecuperación sin cortar el túnel (#149), y ejecución directa de codex.exe nativo en Windows para evitar ventanas vacías de @openai/codex (#148)",
+      "Vista previa multidispositivo y localización de archivos: soporte integrado para PDF, DOCX (con alternancia de control de cambios / vista limpia), XLSX/ODS, PPTX, ZIP/ODT, RTF y MKV/FLV/HLS/audio (con transcodificación ffmpeg de respaldo), menús de clic derecho y ... para revelar archivos, y extracción de texto plano con marcas de imagen en read_file para Office/ZIP",
+      "Sincronización en vivo multimotor y correcciones: transmisión en tiempo real de pasos no volcados en Antigravity, DSH, OpenCode/MiMo y tareas activas en todos los motores; corregida la carrera de marcas de tiempo submilisegundo en NTFS y el aislamiento de ruta y modelo en WorkBuddy",
+      "Sobres de tarea, confianza entre equipos y bloqueo macOS: encabezados y etiquetas de cierre [Task ... | from: ...] ... [/Task] obligatorios al despachar tareas, corregido el falso estado bloqueado de avatares Bot, proxy de conexión para nodos propios/móviles y detección de pantalla bloqueada en macOS (MAC_SCREEN_LOCKED)"
     ],
     "ko": [
-      "보안 및 권한 경계 전면 강화: Android 보안 저장소 덮어쓰기 방지, 리다이렉트 차단 스트리밍 다운로드, 엄격한 동일 출처/리버스 프록시 격리, SSRF/외부 링크 보호 및 데스크톱 선택형 주석 완화 토글(기본 비활성) 추가",
-      "Bot 외부 협업 및 자동화 업그레이드: 제어된 로컬 Bot 공유, 외부 Bot 직통 수신함(Webhook/신호 폴링) 및 연락처 관리, 독립 git worktree 코딩 워커와 정기 메모리 정리 지원",
-      "멀티 엔진 안정성 및 크로스 디바이스 수정: Codex 크로스 디바이스 이어하기 쓰기 권한 정리, VS Code 단독 재개, DSH 장기 작업 검증, Cursor 헤드리스 스트림 파싱, Pi 동시 디스패치 경합 및 OpenCode 잔여 정리 수정, Windows 콜드 스타트 시 렌더러 감시 오동작으로 복구 화면에 진입하던 문제(#146) 수정",
-      "Linux 데스크톱 정식 패키지 및 Android Kotlin 클래식 버전: 공식 Linux 데스크톱 빌드(AppImage / DEB) 추가, 페어링 기기를 무손실 유지한 경량 Kotlin 셸 + 클래식 Web UI 정식 출시, 선택형 클라우드 연속성 스킬 팩 추가"
+      "안정성 및 콘솔 팝업 수정: 스트리밍 읽기와 증분 캐시로 대용량 OpenCode DB 할당량 스캔 OOM을 해결하고, 백엔드 힙 한도를 512 MB로 상향하며 터널을 유지하는 크래시 자동 복구를 추가했습니다(#149). Windows에서 npm @openai/codex 실행 시 빈 콘솔 창이 뜨는 문제를 네이티브 codex.exe 직접 호출로 수정했습니다(#148)",
+      "문서·미디어 멀티 디바이스 미리보기 및 파일 위치 열기: PDF, DOCX(변경 내용 추적/클린 보기 전환), XLSX/ODS, PPTX, ZIP/ODT, RTF 및 MKV/FLV/HLS/오디오 내장 미리보기(호스트 ffmpeg 폴백 트랜스코딩 포함)와 우클릭/··· 파일 탐색기 열기 메뉴를 추가했으며, read_file에서 Office/ZIP 텍스트 자동 추출 및 이미지 마커를 지원합니다",
+      "멀티 엔진 실시간 동기화 및 기반 수정: Antigravity, DSH, OpenCode/MiMo 및 전체 엔진 활성 작업의 미저장 단계 실시간 동기화를 추가하고, Windows NTFS 서브밀리초 타임스탬프 오판과 WorkBuddy 이어하기 경로 격리 및 라우팅 모델 전달 문제를 수정했습니다",
+      "작업 봉투, 기기 신뢰 및 macOS 잠금 보호: 작업 전달 시 [Task ... | from: ...] ... [/Task] 출처/종료 태그를 강제하고, 이전 실패 기록으로 인한 Bot 아바타 오블록을 수정했으며, 소유 내부/모바일 노드 연결 정보 프록시 허용 및 macOS 화면 잠금 감지(MAC_SCREEN_LOCKED)로 무효 스크린샷/데스크톱 작업을 차단합니다"
     ],
     "fr": [
-      "Renforcement complet de la sécurité et des permissions : protection anti-écrasement du stockage Android, téléchargements sans redirection, isolation stricte même-origine/proxy, garde-fous SSRF renforcés et option d'annotations sur bureau (désactivée par défaut)",
-      "Collaboration externe des Bots et automatisation : partage contrôlé de Bots locaux, boîte directe pour Bots externes (Webhook / signal) et contacts, workers git worktree isolés et consolidation planifiée de mémoire",
-      "Stabilité multi-moteurs et correctifs multi-appareils : reprise Codex multi-appareils, reprise autonome VS Code, vérification des tâches longues DSH, flux headless Cursor, concurrence Pi et nettoyage OpenCode, ainsi que le rechargement parasite au démarrage à froid Windows déclenchant l'écran de récupération (#146)",
-      "Paquets Linux officiels et Android Kotlin classique : paquets bureau Linux (AppImage / DEB), version stable Android sur coque Kotlin légère + interface Web classique avec préservation sans perte des appareils appairés, et pack optionnel de continuité cloud"
+      "Stabilité et correction de console : suppression de l'OOM lors de l'analyse des grosses bases OpenCode via lecture en flux et cache incrémental, limite de tas backend portée à 512 Mo avec reprise automatique sans couper le tunnel (#149), et appel direct à codex.exe natif sous Windows pour éviter les consoles vides @openai/codex (#148)",
+      "Aperçu documents/médias multi-appareils et révélation de fichiers : aperçu intégré pour PDF, DOCX (avec bascule suivi des modifications / vue propre), XLSX/ODS, PPTX, ZIP/ODT, RTF et MKV/FLV/HLS/audio (avec transcodage ffmpeg de secours), menus clic droit et ... pour afficher dans l'explorateur, et extraction texte + marqueurs d'image Office/ZIP dans read_file",
+      "Synchronisation temps réel multi-moteurs et correctifs : suivi instantané des étapes non encore écrites pour Antigravity, DSH, OpenCode/MiMo et toutes les tâches actives ; correction de la course d'horodatage sous la milliseconde NTFS et de l'isolation des chemins/modèles WorkBuddy",
+      "Enveloppes de tâches, confiance et garde macOS : enveloppe obligatoire [Task ... | from: ...] ... [/Task] lors des distributions de tâches, correction des faux blocages d'avatar Bot, proxy d'informations de connexion pour pairs internes/mobiles de confiance et détection de verrouillage d'écran macOS (MAC_SCREEN_LOCKED)"
     ],
     "de": [
-      "Umfassende Sicherheits- und Berechtigungshärtung: Android-Schlüsselspeicher-Überschreibschutz, weiterleitungsfreie Downloads, strikte Same-Origin-/Proxy-Isolation, SSRF-/Link-Grenzen sowie optionale Desktop-Annotationslockerung (standardmäßig aus)",
-      "Externe Bot-Kollaboration und Automatisierung: kontrolliertes Teilen lokaler Bots, Direkt-Posteingang für externe Bots (Webhook / Signal-Polling), Kontaktverwaltung, isolierte git-worktree-Worker und geplante Speicherkonsolidierung",
-      "Multi-Engine-Stabilität und Geräte-Fixes: Codex-Schreibfreigabe bei geräteübergreifender Fortsetzung, eigenständiges VS-Code-Fortsetzen, DSH-Langläuferprüfung, Cursor-Stream-Parsing, Pi-Dispatch-Races und OpenCode-Bereinigung sowie Behebung des Windows-Kaltstart-Fehlneuladens mit Recovery-Seite (#146)",
-      "Offizielle Linux-Pakete & Android Kotlin Classic: neue Linux-Desktop-Builds (AppImage / DEB), stabiles Android auf schlanker Kotlin-Shell + klassischer Web-UI mit verlustfreier Geräteübernahme sowie optionales Cloud-Kontinuitäts-Skill-Paket"
+      "Stabilität & Konsolen-Fixes: OOM beim Scannen großer OpenCode-Datenbanken durch Streaming und inkrementellen Cache behoben, Backend-Heap-Limit auf 512 MB erhöht inkl. tunnel-erhaltendem Absturz-Neustart (#149) und direkter Aufruf von nativem codex.exe unter Windows gegen leere @openai/codex-Konsolenfenster (#148)",
+      "Dokument-/Medienvorschau & Dateianzeige: integrierte Vorschau für PDF, DOCX (mit Änderungsverfolgung / Reinsicht), XLSX/ODS, PPTX, ZIP/ODT, RTF sowie MKV/FLV/HLS/Audio (mit Host-ffmpeg-Transkodierungs-Fallback), Rechtsklick-/...-Menüs zum Anzeigen im Dateimanager und Office/ZIP-Textextraktion samt Bildmarkern in read_file",
+      "Live-Synchronisierung & Engine-Fixes: Echtzeit-Überlagerung noch nicht gespeicherter Schritte für Antigravity, DSH, OpenCode/MiMo und alle aktiven Aufgaben; Korrektur der Submillisekunden-NTFS-Zeitstempel sowie der Pfadisolation und Routing-Modellzustellung in WorkBuddy",
+      "Aufgaben-Umschläge, Vertrauen & macOS-Sperrschutz: verpflichtender [Task ... | from: ...] ... [/Task]-Umschlag bei Task-Zustellungen, Behebung falscher Bot-Avatar-Blockierungen, Verbindungsinfo-Proxy für vertrauenswürdige interne/mobile Knoten und macOS-Bildschirmsperrerkennung (MAC_SCREEN_LOCKED)"
     ],
     "pt": [
-      "Reforço completo de segurança e permissões: proteção contra sobrescrita no armazenamento Android, downloads sem redirecionamento, isolamento estrito de mesma origem/proxy, limites SSRF reforçados e opção de anotações no desktop (desativada por padrão)",
-      "Colaboração externa de Bots e automação: compartilhamento controlado de Bots locais, caixa direta para Bots externos (Webhook / sinal) e contatos, workers git worktree isolados e consolidação agendada de memória",
-      "Estabilidade multimotor e correções entre dispositivos: liberação de escrita na retomada Codex entre dispositivos, retomada isolada no VS Code, verificação de tarefas longas DSH, stream headless Cursor, concorrência Pi e limpeza OpenCode e correção do recarregamento a frio no Windows que acionava a tela de recuperação (#146)",
-      "Pacotes Linux oficiais e Android Kotlin clássico: novos pacotes desktop Linux (AppImage / DEB), Android estável em shell Kotlin leve + Web UI clássica preservando dispositivos pareados sem perdas, e pacote opcional de continuidade na nuvem"
+      "Estabilidade e correção de console: eliminado o OOM na varredura de bancos OpenCode grandes com leitura em fluxo e cache incremental, limite de heap do backend elevado para 512 MB com autorecuperação sem derrubar o túnel (#149) e chamada direta a codex.exe nativo no Windows para evitar janelas vazias do @openai/codex (#148)",
+      "Prévia multidispositivo e localização de arquivos: visualização integrada para PDF, DOCX (com alternância de controle de alterações / visão limpa), XLSX/ODS, PPTX, ZIP/ODT, RTF e MKV/FLV/HLS/áudio (com transcodificação ffmpeg de reserva), menus de clique direito e ... para revelar arquivos e extração de texto com marcadores de imagem Office/ZIP no read_file",
+      "Sincronização em tempo real e correções: exibição imediata de etapas ainda não gravadas para Antigravity, DSH, OpenCode/MiMo e tarefas ativas em todos os motores; corrigida a corrida de carimbo de tempo submilissegundo no NTFS e o isolamento de rota/modelo no WorkBuddy",
+      "Envelopes de tarefas, confiança e proteção macOS: envelope obrigatório [Task ... | from: ...] ... [/Task] no despacho de tarefas, correção de falsos bloqueios de avatar Bot, proxy de conexão para nós internos/móveis confiáveis e detecção de bloqueio de tela no macOS (MAC_SCREEN_LOCKED)"
     ]
   },
   "downloads": {
-    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-win-x64.msi",
-    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-win-x64-portable.zip",
-    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-mac-arm64.zip",
-    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-mac-arm64.dmg",
-    "linuxAppImage": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-linux-x64.AppImage",
-    "linuxDeb": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-linux-x64.deb",
-    "appDeltaZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-0.3.1-app.zip",
-    "appManifest": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/LocalMCP-app-manifest.json",
-    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.1/SHA256SUMS.txt"
+    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.2/LocalMCP-0.3.2-win-x64.msi",
+    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.2/LocalMCP-0.3.2-win-x64-portable.zip",
+    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.2/LocalMCP-0.3.2-mac-arm64.zip",
+    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.2/LocalMCP-0.3.2-mac-arm64.dmg",
+    "linuxAppImage": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.2/LocalMCP-0.3.2-linux-x64.AppImage",
+    "linuxDeb": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.2/LocalMCP-0.3.2-linux-x64.deb",
+    "appDeltaZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.2/LocalMCP-0.3.2-app.zip",
+    "appManifest": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.2/LocalMCP-app-manifest.json",
+    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.3.2/SHA256SUMS.txt"
   }
 }
