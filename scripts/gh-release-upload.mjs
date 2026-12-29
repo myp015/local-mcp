@@ -24,11 +24,21 @@ export function stripUploadUrlTemplate(uploadUrl) {
   return String(uploadUrl || "").replace(/\{[^{}]*\}$/, "");
 }
 
+export function computeAssetUploadTimeoutMs(sizeBytes, overrideMs = 0) {
+  const override = Number(overrideMs);
+  if (Number.isFinite(override) && override > 0) {
+    return Math.floor(override);
+  }
+  const safeSize = Math.max(0, Number(sizeBytes) || 0);
+  return Math.max(45000, Math.min(180000, Math.ceil(safeSize / 1048576) * 500));
+}
+
 export function parseCliArgs(argv) {
   const opts = {
     prerelease: false,
     latest: false,
     concurrency: 6,
+    "upload-timeout-ms": 0,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const tok = argv[i];
@@ -49,6 +59,8 @@ export function parseCliArgs(argv) {
     }
   }
   opts.concurrency = Math.max(1, Math.min(10, Number.parseInt(String(opts.concurrency || "6"), 10) || 6));
+  const parsedTimeout = Number.parseInt(String(opts["upload-timeout-ms"] || "0"), 10);
+  opts["upload-timeout-ms"] = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 0;
   return opts;
 }
 
@@ -70,11 +82,17 @@ function isRetryableStatus(status) {
   return status === 408 || status === 429 || status >= 500;
 }
 
-async function fetchJsonWithRetry(fetchImpl, url, init, { retries = 4, baseDelayMs = 800, sleepImpl = sleep } = {}) {
+async function fetchJsonWithRetry(
+  fetchImpl,
+  url,
+  init,
+  { retries = 4, baseDelayMs = 800, timeoutMs = 30000, sleepImpl = sleep } = {}
+) {
   let lastErr = null;
   for (let attempt = 1; attempt <= retries; attempt += 1) {
     try {
-      const res = await fetchImpl(url, init);
+      const reqInit = init && init.signal ? init : { ...init, signal: AbortSignal.timeout(timeoutMs) };
+      const res = await fetchImpl(url, reqInit);
       const raw = await res.text();
       if (res.ok || res.status === 404) {
         let data = null;
@@ -111,6 +129,8 @@ export async function publishGitHubReleaseParallel({
   prerelease = false,
   latest = false,
   concurrency = 6,
+  uploadTimeoutMs = 0,
+  apiTimeoutMs = 30000,
   token = "",
   apiBase = DEFAULT_API_BASE,
   fetchImpl = globalThis.fetch,
@@ -160,7 +180,12 @@ export async function publishGitHubReleaseParallel({
   // 1. Look up existing published release by tag, or fall back to matching draft release.
   const tagUrl = `${baseApi}/repos/${cleanRepo}/releases/tags/${encodeURIComponent(cleanTag)}`;
   let existing = null;
-  const byTag = await fetchJsonWithRetry(fetchImpl, tagUrl, { method: "GET", headers: commonHeaders }, { sleepImpl });
+  const byTag = await fetchJsonWithRetry(
+    fetchImpl,
+    tagUrl,
+    { method: "GET", headers: commonHeaders },
+    { timeoutMs: apiTimeoutMs, sleepImpl }
+  );
   if (byTag.ok && byTag.data && typeof byTag.data === "object") {
     existing = byTag.data;
   } else {
@@ -168,7 +193,7 @@ export async function publishGitHubReleaseParallel({
       fetchImpl,
       `${baseApi}/repos/${cleanRepo}/releases?per_page=100`,
       { method: "GET", headers: commonHeaders },
-      { sleepImpl }
+      { timeoutMs: apiTimeoutMs, sleepImpl }
     );
     if (listRes.ok && Array.isArray(listRes.data)) {
       existing = listRes.data.find((r) => r && r.tag_name === cleanTag) || null;
@@ -194,7 +219,7 @@ export async function publishGitHubReleaseParallel({
         headers: { ...commonHeaders, "content-type": "application/json" },
         body: JSON.stringify(createPayload),
       },
-      { sleepImpl }
+      { timeoutMs: apiTimeoutMs, sleepImpl }
     );
     release = createRes.data;
     log(`[gh-release] Created draft release ${cleanTag} (id=${release.id})`);
@@ -212,7 +237,7 @@ export async function publishGitHubReleaseParallel({
       fetchImpl,
       `${baseApi}/repos/${cleanRepo}/releases/${release.id}/assets?per_page=100`,
       { method: "GET", headers: commonHeaders },
-      { sleepImpl }
+      { timeoutMs: apiTimeoutMs, sleepImpl }
     );
     return Array.isArray(res.data) ? res.data : [];
   }
@@ -222,7 +247,7 @@ export async function publishGitHubReleaseParallel({
       fetchImpl,
       `${baseApi}/repos/${cleanRepo}/releases/assets/${assetId}`,
       { method: "DELETE", headers: commonHeaders },
-      { sleepImpl }
+      { timeoutMs: apiTimeoutMs, sleepImpl }
     );
     if (!res.ok && res.status !== 404) {
       throw new Error(`Failed deleting release asset ${assetId} (HTTP ${res.status})`);
@@ -247,11 +272,13 @@ export async function publishGitHubReleaseParallel({
   await runPool(localAssets, concurrency, async (asset) => {
     const uploadUrl = `${uploadBase}?name=${encodeURIComponent(asset.name)}`;
     const contentType = guessAssetContentType(asset.name);
+    const perAssetTimeoutMs = computeAssetUploadTimeoutMs(asset.size, uploadTimeoutMs);
     const t0 = Date.now();
     let lastErr = null;
     for (let attempt = 1; attempt <= 4; attempt += 1) {
+      let stream = null;
       try {
-        const stream = fs.createReadStream(asset.filePath);
+        stream = fs.createReadStream(asset.filePath);
         const res = await fetchImpl(uploadUrl, {
           method: "POST",
           headers: {
@@ -261,6 +288,7 @@ export async function publishGitHubReleaseParallel({
           },
           body: stream,
           duplex: "half",
+          signal: AbortSignal.timeout(perAssetTimeoutMs),
         });
         const raw = await res.text().catch(() => "");
         if (res.ok) {
@@ -272,6 +300,7 @@ export async function publishGitHubReleaseParallel({
         }
         // GitHub returns 422 already_exists if a previous attempt partially created an asset.
         if ((res.status === 422 || isRetryableStatus(res.status)) && attempt < 4) {
+          log(`[gh-release] Retry ${attempt}/4 for ${asset.name}: HTTP ${res.status}`);
           const freshAssets = await listReleaseAssets().catch(() => []);
           const stuck = freshAssets.find((a) => a && a.name === asset.name);
           if (stuck) {
@@ -284,10 +313,17 @@ export async function publishGitHubReleaseParallel({
       } catch (err) {
         lastErr = err;
         if (attempt === 4) throw err;
+        log(`[gh-release] Retry ${attempt}/4 for ${asset.name}: ${err && err.message ? err.message : String(err)}`);
         const freshAssets = await listReleaseAssets().catch(() => []);
         const stuck = freshAssets.find((a) => a && a.name === asset.name);
         if (stuck) {
           await deleteAssetById(stuck.id).catch(() => {});
+        }
+      } finally {
+        if (stream && !stream.destroyed) {
+          try {
+            stream.destroy();
+          } catch {}
         }
       }
       await sleepImpl(Math.min(15000, 1000 * 2 ** (attempt - 1)));
@@ -311,7 +347,7 @@ export async function publishGitHubReleaseParallel({
       headers: { ...commonHeaders, "content-type": "application/json" },
       body: JSON.stringify(patchPayload),
     },
-    { sleepImpl }
+    { timeoutMs: apiTimeoutMs, sleepImpl }
   );
   const totalSec = ((Date.now() - startedAll) / 1000).toFixed(1);
   log(
@@ -343,6 +379,7 @@ async function main() {
     prerelease: opts.prerelease,
     latest: opts.latest,
     concurrency: opts.concurrency,
+    uploadTimeoutMs: opts["upload-timeout-ms"],
     token,
   });
 }

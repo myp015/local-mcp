@@ -721,14 +721,59 @@ with sync_playwright() as p:
     page.wait_for_timeout(220)
     assert page.evaluate("() => document.getElementById('cockpit-shell').classList.contains('is-mobile-detail')"), "Swipe inside textarea must not trigger navigation"
 
-    # 5. Spatial 3-column swipes on Phone Detail (pick a clear non-code/non-table vertical zone after auto-scroll-to-bottom):
-    safe_swipe_y = page.evaluate("""() => {
-        const tbl = document.querySelector('#timeline-region .md-table-wrap')?.getBoundingClientRect();
-        const tl = document.getElementById('timeline-region')?.getBoundingClientRect();
-        const cand = tbl ? Math.round(tbl.bottom + 36) : 340;
-        if (tl && cand + 20 < tl.bottom) return cand;
-        return 76;
-    }""")
+    # 5. Spatial 3-column swipes on Phone Detail (pick a clear non-code/non-table/non-image vertical zone):
+    def compute_safe_swipe_y(probe_x=60):
+        return page.evaluate("""(px) => {
+            const blockedSel = 'pre, code, table, .md-table-wrap, textarea, input, button, a, .md-img, img';
+            const tl = document.getElementById('timeline-region')?.getBoundingClientRect();
+            const tbl = document.querySelector('#timeline-region .md-table-wrap')?.getBoundingClientRect();
+            const cands = [];
+            if (tbl) {
+                cands.push(Math.round(tbl.bottom + 36));
+                cands.push(Math.round(tbl.top - 24));
+            }
+            if (tl) {
+                cands.push(Math.round(tl.top + 24));
+                cands.push(Math.round(tl.bottom - 24));
+                cands.push(Math.round((tl.top + tl.bottom) / 2));
+                for (let y = Math.round(tl.top + 20); y < Math.round(tl.bottom - 12); y += 20) {
+                    cands.push(y);
+                }
+            }
+            cands.push(76);
+            for (const y of cands) {
+                if (tl && (y <= tl.top + 4 || y >= tl.bottom - 4)) continue;
+                const el = document.elementFromPoint(px, y);
+                if (el && !el.closest(blockedSel)) return y;
+            }
+            return 76;
+        }""", probe_x)
+
+    def wait_detail_closed(label, px, py):
+        try:
+            page.wait_for_function("""() => {
+                const shell = document.getElementById('cockpit-shell');
+                return Boolean(shell)
+                    && !shell.classList.contains('is-mobile-detail')
+                    && !shell.classList.contains('is-swiping-master-detail')
+                    && !document.querySelector('.is-gesture-settling');
+            }""", timeout=3000)
+        except Exception:
+            diag = page.evaluate("""([x, y]) => {
+                const el = document.elementFromPoint(x, y);
+                return {
+                    lastBlock: window.__lmcpLastSwipeBlock || null,
+                    isDetail: document.getElementById('cockpit-shell')?.classList.contains('is-mobile-detail'),
+                    rightOpen: document.getElementById('cockpit-body')?.classList.contains('right-panel-open'),
+                    hasLightbox: Boolean(document.querySelector('.lightbox-modal-card')),
+                    hasModal: Boolean(document.querySelector('.modal-backdrop:not(.exiting-shade)')),
+                    hitTag: el ? el.tagName : null,
+                    hitClass: el ? el.className : null,
+                };
+            }""", [px, py])
+            raise AssertionError(f"{label} (swipe_y={py}, diag={diag})")
+
+    safe_swipe_y = compute_safe_swipe_y(60)
     # 5a. Swipe left -> opens right workspace panel
     touch_swipe(cdp, 310, safe_swipe_y, 120, safe_swipe_y + 4)
     page.wait_for_timeout(240)
@@ -744,14 +789,15 @@ with sync_playwright() as p:
     page.click('#timeline-region .md-img')
     page.wait_for_selector('.lightbox-modal-card', timeout=4000)
     page.evaluate("() => history.back()")
-    page.wait_for_timeout(120)
+    page.wait_for_function("() => !document.querySelector('.lightbox-modal-card') && !document.querySelector('.modal-backdrop:not(.exiting-shade)')", timeout=3000)
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
     assert not page.evaluate("() => Boolean(document.querySelector('.lightbox-modal-card'))"), "Back should close image lightbox"
     assert page.evaluate("() => document.getElementById('cockpit-shell').classList.contains('is-mobile-detail')"), "Closing lightbox must stay on chat detail"
 
     # 5c. Swipe right on detail -> exits to session list
+    safe_swipe_y = compute_safe_swipe_y(60)
     touch_swipe(cdp, 60, safe_swipe_y, 260, safe_swipe_y + 4)
-    page.wait_for_timeout(260)
-    assert not page.evaluate("() => document.getElementById('cockpit-shell').classList.contains('is-mobile-detail')"), "Right swipe in detail should return to list"
+    wait_detail_closed("Right swipe in detail should return to list", 60, safe_swipe_y)
 
     # 5d. Unified full-screen slide animation on click enter & Android edge back + zero overflow mid-frame + reduced motion
     page.evaluate("""() => {
@@ -785,9 +831,9 @@ with sync_playwright() as p:
         }
     }""")
     # Slightly diagonal right swipe (dx=125, dy=100, ratio=1.25 > 1.18) must close detail even with hidden selection
+    safe_swipe_y = compute_safe_swipe_y(60)
     touch_swipe(cdp, 60, safe_swipe_y, 185, safe_swipe_y + 100)
-    page.wait_for_timeout(280)
-    assert not page.evaluate("() => document.getElementById('cockpit-shell').classList.contains('is-mobile-detail')"), "1.25x diagonal swipe should close detail and ignore hidden-pane selection"
+    wait_detail_closed("1.25x diagonal swipe should close detail and ignore hidden-pane selection", 60, safe_swipe_y)
     page.evaluate("() => window.getSelection()?.removeAllRanges?.()")
     # Re-enter via click, then trigger Android edge back (__lmcpHandleNativeBack)
     page.click(f'.session-item[data-id="{sid1_full}"]')

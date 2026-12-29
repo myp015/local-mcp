@@ -299,18 +299,18 @@ jobs:
           fi
           MISSING_LIBS=0
           LD_CACHE="$(ldconfig -p)"
-          for lib in libgbm.so.1 libnss3.so libasound.so.2 libatk-bridge-2.0.so.0 libxkbcommon.so.0 libcups.so.2 libdrm.so.2 libxcomposite.so.1 libxdamage.so.1 libxrandr.so.2 libpango-1.0.so.0 libcairo.so.2; do
-            if ! grep -Fq "$lib" <<< "$LD_CACHE"; then
+          for lib in libgbm.so.1 libnss3.so libasound.so.2 libatk-bridge-2.0.so.0 libxkbcommon.so.0 libcups.so.2 libdrm.so.2 libXcomposite.so.1 libXdamage.so.1 libXrandr.so.2 libpango-1.0.so.0 libcairo.so.2; do
+            if ! grep -Fiq "$lib" <<< "$LD_CACHE"; then
               echo "Missing Chromium shared library: $lib"
               MISSING_LIBS=1
             fi
           done
           if [ -n "$MISSING_PKGS" ]; then
-            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get ${APT_OPTS} update
-            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get ${APT_OPTS} install -y --no-install-recommends ${MISSING_PKGS}
+            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive timeout 180 apt-get ${APT_OPTS} update
+            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive timeout 180 apt-get ${APT_OPTS} install -y --no-install-recommends ${MISSING_PKGS}
           fi
           if [ "$MISSING_LIBS" = "1" ]; then
-            sudo NEEDRESTART_SUSPEND=1 npx playwright install-deps chromium
+            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive timeout 180 npx playwright install-deps chromium
           else
             echo "All required Chromium shared libraries are preinstalled; skipped playwright install-deps."
           fi
