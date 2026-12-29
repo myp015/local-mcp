@@ -1213,6 +1213,10 @@ export function runPostCommitMergeNotify({ rootDir = REPO_ROOT, env = process.en
   if (!conversationId && !agentId) {
     return { queued: false, skipped: "missing_target" };
   }
+  const callerIds = extractCallerAgentSessionIds(env);
+  if (masterCfg?.skipMasterSelf !== false && callerIds.length > 0 && isMasterSessionIdMatch(callerIds, masterCfg)) {
+    return { queued: false, skipped: "merge_master_self" };
+  }
   const branch = gitOutput(rootDir, ["rev-parse", "--abbrev-ref", "HEAD"]);
   const sha = gitOutput(rootDir, ["rev-parse", "--short", "HEAD"]);
   const subject = gitOutput(rootDir, ["log", "-1", "--pretty=%s"]);

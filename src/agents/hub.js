@@ -234,6 +234,60 @@ export function parseEngineSessionTarget(rawTarget) {
   return { engine: canonical, sessionId };
 }
 
+function isSameAgentNotifyTarget({
+  resolvedFromAgent = "",
+  resolvedFromSession = "",
+  caller = null,
+  cleanTo = "",
+  pushEngine = "",
+  pushTargetId = "",
+  registeredTarget = null,
+} = {}) {
+  const cleanTargetRaw = String(cleanTo || "").trim();
+  const targetEngine = normalizeEngineName(pushEngine || "");
+  const targetSid = String(pushTargetId || "").trim().toLowerCase();
+  const targetAgentId = String(registeredTarget?.agentId || "").trim().toLowerCase();
+  const targetCanonical = targetEngine && targetSid ? `${targetEngine}:${targetSid}` : "";
+  const targetBare = cleanTargetRaw.toLowerCase();
+
+  const senderCandidates = [];
+  const addCandidate = (raw) => {
+    const val = String(raw || "").trim();
+    if (!val) return;
+    const lower = val.toLowerCase();
+    if (lower === "web-ui" || lower === "web-ui-handoff" || lower === "orchestrator" || lower === "unknown") return;
+    if (caller?.mcpSessionId && val === String(caller.mcpSessionId).trim()) return;
+    senderCandidates.push(val);
+  };
+  addCandidate(resolvedFromAgent);
+  addCandidate(resolvedFromSession);
+  if (caller?.explicit) {
+    addCandidate(caller.id);
+    if (caller.sessionId && caller.sessionId !== caller.mcpSessionId) {
+      addCandidate(caller.sessionId);
+    }
+  }
+
+  const isUuidTarget = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetSid);
+  for (const cand of senderCandidates) {
+    const lower = cand.toLowerCase();
+    if (targetAgentId && lower === targetAgentId) return true;
+    if (!targetSid && targetBare && lower === targetBare) return true;
+    if (targetCanonical && lower === targetCanonical) return true;
+    if (targetSid && lower === targetSid) return true;
+    const parsed = parseEngineSessionTarget(cand);
+    if (parsed && targetSid) {
+      const parsedEngine = normalizeEngineName(parsed.engine || "");
+      const parsedSid = String(parsed.sessionId || "").trim().toLowerCase();
+      const sameEngine = !targetEngine || !parsedEngine || parsedEngine === targetEngine;
+      if (sameEngine && (parsedSid === targetSid || (isUuidTarget && parsedSid.length >= 8 && targetSid.startsWith(parsedSid)))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 const TASK_DELIVERY_END_TAG = "[/Task]";
 
 function sanitizeDeliveryMetaValue(raw) {
@@ -4665,6 +4719,37 @@ export class AgentHub {
         : resolvedTarget.kind === "session"
         ? resolvedTarget.sessionId
         : "";
+
+    if (
+      isSameAgentNotifyTarget({
+        resolvedFromAgent,
+        resolvedFromSession,
+        caller,
+        cleanTo,
+        pushEngine,
+        pushTargetId,
+        registeredTarget: reg,
+      })
+    ) {
+      const selfToAgent = reg?.agentId || cleanTo;
+      await this.audit({
+        tool: "agent_notify",
+        action: mode,
+        toAgent: selfToAgent,
+        delivery: "skipped_self",
+        reason: "self_notify_blocked",
+      });
+      return {
+        ok: true,
+        skipped: true,
+        action: mode,
+        toAgent: selfToAgent,
+        sessionId: pushTargetId || "",
+        delivery: "skipped_self",
+        reason: "self_notify_blocked",
+        message: "Skipped self-notification: sender and target resolve to the same session.",
+      };
+    }
 
     const existingTaskBefore = task_id ? this.store.getTask(task_id) : null;
     const targetMatchesTask = Boolean(

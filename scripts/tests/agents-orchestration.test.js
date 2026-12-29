@@ -1480,4 +1480,83 @@ test("agent_notify(send) and agent_dispatch support event-driven wait_ms, after_
   assert.equal(Number.isInteger(dQueued.after_seq), true);
 });
 
+test("agent_notify skips self-notifications when sender and target resolve to the same session", async (t) => {
+  const dir = await temporary(t);
+  const selfSid = randomUUID();
+  const otherSid = randomUUID();
+  const pushed = [];
+  const mockProvider = {
+    engine: "antigravity",
+    probe: () => ({
+      engine: "antigravity",
+      available: true,
+      installed: true,
+      running: true,
+      foregroundPush: true,
+      queueSupported: false,
+      transport: "agentapi_connectrpc",
+    }),
+    getSessionStatus: async () => ({ status: "idle", busy: false, waiting: false, authoritative: true }),
+    pushMessage: async (opts) => {
+      pushed.push(opts);
+      return { delivered: true, transport: "agentapi_connectrpc", foregroundVisible: true };
+    },
+    inspect: async () => null,
+  };
+  const hub = createAgentHub({
+    baseDir: path.join(dir, "hub-self-notify"),
+    defaultCwd: dir,
+    providers: new Map([["antigravity", mockProvider]]),
+  });
+  t.after(() => hub.close?.());
+
+  // 1. Exact canonical match is blocked without pushing or enqueueing inbox
+  const rExact = await hub.notifyOrInbox({
+    action: "send",
+    from_agent: `antigravity:${selfSid}`,
+    to_agent: `antigravity:${selfSid}`,
+    message: "self ping exact",
+  });
+  assert.equal(rExact.ok, true);
+  assert.equal(rExact.skipped, true);
+  assert.equal(rExact.delivery, "skipped_self");
+  assert.equal(rExact.reason, "self_notify_blocked");
+
+  // 2. Alias prefix match (ag: vs antigravity:) is also blocked
+  const rAlias = await hub.notifyOrInbox({
+    action: "send",
+    from_agent: `ag:${selfSid}`,
+    to_agent: `antigravity:${selfSid}`,
+    message: "self ping alias",
+  });
+  assert.equal(rAlias.skipped, true);
+  assert.equal(rAlias.delivery, "skipped_self");
+
+  // 3. Explicit caller identity matching target session is blocked
+  const rCaller = await hub.notifyOrInbox(
+    {
+      action: "send",
+      to_agent: `antigravity:${selfSid}`,
+      message: "self ping caller",
+    },
+    { caller: { explicit: true, id: `antigravity:${selfSid}`, sessionId: selfSid } }
+  );
+  assert.equal(rCaller.skipped, true);
+  assert.equal(rCaller.reason, "self_notify_blocked");
+  assert.equal(pushed.length, 0);
+  const selfInbox = await hub.notifyOrInbox({ action: "inbox", from_agent: `antigravity:${selfSid}`, include_read: true });
+  assert.equal(selfInbox.messages.length, 0);
+
+  // 4. Sending to a different session still delivers normally
+  const rOther = await hub.notifyOrInbox({
+    action: "send",
+    from_agent: `antigravity:${selfSid}`,
+    to_agent: `antigravity:${otherSid}`,
+    message: "cross session ping",
+  });
+  assert.equal(rOther.ok, true);
+  assert.equal(rOther.delivery, "push");
+  assert.equal(pushed.length, 1);
+});
+
 

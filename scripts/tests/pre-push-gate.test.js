@@ -346,6 +346,38 @@ test("runPostCommitMergeNotify records shared worktree merge queue only when .me
   assert.equal(queue[0].branch, "feat/demo");
   assert.equal(queue[0].worktree, path.resolve(wtDir));
 
+  // Merge Master committing directly is skipped to prevent self-enqueue notifications
+  writeFileSync(path.join(wtDir, "master.txt"), "master\n", "utf8");
+  commitAll(wtDir, "chore(release): bump version");
+  const selfSpawned = [];
+  const selfRes = runPostCommitMergeNotify({
+    rootDir: wtDir,
+    env: { ANTIGRAVITY_CONVERSATION_ID: "master-uuid-1" },
+    spawnFn: (cmd, args, opts) => {
+      selfSpawned.push({ cmd, args, opts });
+      return { unref: () => {} };
+    },
+  });
+  assert.equal(selfRes.queued, false);
+  assert.equal(selfRes.skipped, "merge_master_self");
+  assert.equal(selfSpawned.length, 0);
+  const queueAfterSelf = JSON.parse(readFileSync(path.join(commonDir, MERGE_QUEUE_FILE), "utf8"));
+  assert.equal(queueAfterSelf.length, 1);
+
+  // Worker session with non-matching ID still enqueues and notifies
+  const workerSpawned = [];
+  const workerRes = runPostCommitMergeNotify({
+    rootDir: wtDir,
+    env: { ANTIGRAVITY_CONVERSATION_ID: "worker-uuid-2" },
+    spawnFn: (cmd, args, opts) => {
+      workerSpawned.push({ cmd, args, opts });
+      return { unref: () => {} };
+    },
+  });
+  assert.equal(workerRes.queued, true);
+  assert.equal(workerRes.notified, true);
+  assert.equal(workerSpawned.length, 1);
+
   // Preview branch is ignored
   git(wtDir, ["checkout", "-b", "preview"]);
   const prevRes = runPostCommitMergeNotify({ rootDir: wtDir, env: {} });
