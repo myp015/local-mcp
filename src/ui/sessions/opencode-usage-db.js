@@ -5,11 +5,197 @@ import { DatabaseSync } from "node:sqlite";
 import { discoverMiMoLocations, discoverOpenCodeLocations } from "../../agents/embedded-runtimes.js";
 import { aggregateOpenCodeUsage } from "./opencode-usage.js";
 
+const MAX_USAGE_CACHE_ENTRIES = 8;
+const MAX_FALLBACK_RAW_DATA_BYTES = 2 * 1024 * 1024;
+const usageScanCache = new Map();
+
 function signature(file) {
   try {
     const stat = statSync(file);
-    return `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
   } catch { return "missing"; }
+}
+
+function buildScanCacheKey(dbPaths, { includeRequests = false } = {}) {
+  return JSON.stringify([
+    Boolean(includeRequests),
+    ...dbPaths.map((dbPath) => `${dbPath}=${signature(dbPath)}|${signature(`${dbPath}-wal`)}`),
+  ]);
+}
+
+function cloneOpenCodeScanResult(result) {
+  if (!result || typeof result !== "object") return result;
+  const bySession = Object.create(null);
+  if (result.bySession && typeof result.bySession === "object") {
+    for (const [k, v] of Object.entries(result.bySession)) {
+      bySession[k] = v && typeof v === "object" ? { ...v } : v;
+    }
+  }
+  const byProvider = Object.create(null);
+  if (result.byProvider && typeof result.byProvider === "object") {
+    for (const [k, v] of Object.entries(result.byProvider)) {
+      byProvider[k] = v && typeof v === "object" ? { ...v } : v;
+    }
+  }
+  const cloned = {
+    ...result,
+    bySession,
+    byProvider,
+  };
+  if (result.requests instanceof Map) {
+    const requests = new Map();
+    for (const [k, v] of result.requests.entries()) {
+      requests.set(k, v && typeof v === "object" ? { ...v } : v);
+    }
+    cloned.requests = requests;
+  }
+  return cloned;
+}
+
+function getCachedScan(cacheKey) {
+  if (!usageScanCache.has(cacheKey)) return null;
+  const entry = usageScanCache.get(cacheKey);
+  usageScanCache.delete(cacheKey);
+  usageScanCache.set(cacheKey, entry);
+  return cloneOpenCodeScanResult(entry);
+}
+
+function setCachedScan(cacheKey, result) {
+  if (!result?.complete) return;
+  if (usageScanCache.has(cacheKey)) usageScanCache.delete(cacheKey);
+  usageScanCache.set(cacheKey, cloneOpenCodeScanResult(result));
+  while (usageScanCache.size > MAX_USAGE_CACHE_ENTRIES) {
+    const oldest = usageScanCache.keys().next().value;
+    if (oldest === undefined) break;
+    usageScanCache.delete(oldest);
+  }
+}
+
+export function clearOpenCodeUsageScanCache() {
+  usageScanCache.clear();
+}
+
+function firstTruthy(a, b, c) {
+  return a || b || c || "";
+}
+
+function buildProjectedUsageMessageSql({ table, hasType }) {
+  const typeSelect = hasType ? "type" : "NULL AS type";
+  const typeWhere = hasType ? "type IN ('assistant', 'compaction') AND " : "";
+  return `
+    SELECT
+      id,
+      session_id,
+      ${typeSelect},
+      time_created,
+      time_updated,
+      json_type(data, '$.time') AS time_type,
+      json_type(data, '$.time.completed') AS time_completed_type,
+      json_extract(
+        data,
+        '$.role',
+        '$.status',
+        '$.time.created',
+        '$.tokens.input',
+        '$.tokens.output',
+        '$.tokens.reasoning',
+        '$.tokens.cache.read',
+        '$.tokens.cache.write',
+        '$.providerID',
+        '$.model.providerID',
+        '$.provider.id',
+        '$.modelID',
+        '$.model.modelID',
+        '$.model.id'
+      ) AS projected
+    FROM ${table}
+    WHERE ${typeWhere}(
+      CASE WHEN json_valid(data) = 1 THEN json_type(data, '$.tokens') ELSE NULL END
+    ) = 'object'
+  `;
+}
+
+function buildCompactUsageRow(row, source) {
+  if (!row || typeof row.projected !== "string") return null;
+  let arr;
+  try { arr = JSON.parse(row.projected); } catch { return null; }
+  if (!Array.isArray(arr)) return null;
+  const data = {
+    role: arr[0],
+    status: arr[1],
+    tokens: {
+      input: arr[3],
+      output: arr[4],
+      reasoning: arr[5],
+      cache: {
+        read: arr[6],
+        write: arr[7],
+      },
+    },
+    providerID: firstTruthy(arr[8], arr[9], arr[10]),
+    modelID: firstTruthy(arr[11], arr[12], arr[13]),
+  };
+  if (row.time_type === "object") {
+    data.time = {};
+    if (arr[2] !== null && arr[2] !== undefined) data.time.created = arr[2];
+    if (row.time_completed_type !== null && row.time_completed_type !== undefined) {
+      data.time.completed = true;
+    }
+  }
+  return {
+    id: row.id,
+    session_id: row.session_id,
+    ...(source === "v2" ? { type: row.type } : {}),
+    time_created: row.time_created,
+    time_updated: row.time_updated,
+    source,
+    data,
+  };
+}
+
+function upsertLatestRow(latestRows, row) {
+  if (!row?.id || !row?.session_id) return;
+  if (row.source === "v2" && row.type !== "assistant" && row.type !== "compaction") return;
+  const key = JSON.stringify([String(row.session_id), String(row.id)]);
+  const previous = latestRows.get(key);
+  const nextUpdated = Number(row.time_updated || 0);
+  const prevUpdated = Number(previous?.time_updated || 0);
+  const newer = nextUpdated > prevUpdated;
+  const v2Tie = nextUpdated === prevUpdated && row.source === "v2" && previous?.source !== "v2";
+  if (!previous || newer || v2Tie) latestRows.set(key, row);
+}
+
+function isMissingJsonFunctionError(err) {
+  return /no such function:\s*json_/i.test(String(err?.message || err || ""));
+}
+
+function streamUsageRowsFromTable(db, { table, source, hasType, sessionIds, latestRows }) {
+  const projectedSql = buildProjectedUsageMessageSql({ table, hasType });
+  try {
+    const stmt = db.prepare(projectedSql);
+    for (const row of stmt.iterate()) {
+      if (!sessionIds.has(String(row.session_id))) continue;
+      const compact = buildCompactUsageRow(row, source);
+      if (compact) upsertLatestRow(latestRows, compact);
+    }
+    return;
+  } catch (err) {
+    if (!isMissingJsonFunctionError(err)) throw err;
+  }
+
+  // Fallback for stripped SQLite builds without JSON1: stream rows and cap raw JSON size.
+  const typeSelect = hasType ? "type, " : "";
+  const typeWhere = hasType ? " AND type IN ('assistant', 'compaction')" : "";
+  const fallbackSql = `
+    SELECT id, session_id, ${typeSelect}data, time_created, time_updated
+    FROM ${table}
+    WHERE data IS NOT NULL AND LENGTH(CAST(data AS BLOB)) <= ${MAX_FALLBACK_RAW_DATA_BYTES}${typeWhere}
+  `;
+  const fallbackStmt = db.prepare(fallbackSql);
+  for (const row of fallbackStmt.iterate()) {
+    if (!sessionIds.has(String(row.session_id))) continue;
+    upsertLatestRow(latestRows, { ...row, source });
+  }
 }
 
 export function resolveOpenCodeDbPaths(homeDir, env = {}) {
@@ -67,7 +253,13 @@ export function scanOpenCodeUsage(homeDir, env = {}, options = {}) {
     .filter((dbPath) => dbPath && existsSync(dbPath));
   if (dbPaths.length === 0) return { available: false, complete: false, hasUsage: false };
 
-  const rows = [];
+  const cacheKey = buildScanCacheKey(dbPaths, options);
+  if (!options?.bypassCache) {
+    const cached = getCachedScan(cacheKey);
+    if (cached) return cached;
+  }
+
+  const latestRows = new Map();
   let hasV1 = false;
   let hasV2 = false;
   let sessionCount = 0;
@@ -123,7 +315,7 @@ export function scanOpenCodeUsage(homeDir, env = {}, options = {}) {
           cols.has("time_updated") ? "time_updated" : "0 AS time_updated",
           cols.has("time_archived") ? "time_archived" : "NULL AS time_archived",
         ].join(", ");
-        for (const row of db.prepare(`SELECT ${selectFields} FROM session`).all()) {
+        for (const row of db.prepare(`SELECT ${selectFields} FROM session`).iterate()) {
           sessionIds.add(String(row.id));
           if (row.time_archived == null || Number(row.time_archived) === 0) {
             sessionCount += 1;
@@ -148,20 +340,28 @@ export function scanOpenCodeUsage(homeDir, env = {}, options = {}) {
           "id",
           cols.has("time_archived") ? "time_archived" : "NULL AS time_archived",
         ].join(", ");
-        for (const row of db.prepare(`SELECT ${selectFields} FROM session_v2`).all()) {
+        for (const row of db.prepare(`SELECT ${selectFields} FROM session_v2`).iterate()) {
           sessionIds.add(String(row.id));
           if (row.time_archived == null || Number(row.time_archived) === 0) sessionCount += 1;
         }
       }
       if (v1) {
-        for (const row of db.prepare("SELECT id, session_id, data, time_created, time_updated FROM message").all()) {
-          if (sessionIds.has(String(row.session_id))) rows.push({ ...row, source: "v1" });
-        }
+        streamUsageRowsFromTable(db, {
+          table: "message",
+          source: "v1",
+          hasType: false,
+          sessionIds,
+          latestRows,
+        });
       }
       if (v2) {
-        for (const row of db.prepare("SELECT id, session_id, type, data, time_created, time_updated FROM session_message WHERE type IN ('assistant', 'compaction')").all()) {
-          if (sessionIds.has(String(row.session_id))) rows.push({ ...row, source: "v2" });
-        }
+        streamUsageRowsFromTable(db, {
+          table: "session_message",
+          source: "v2",
+          hasType: true,
+          sessionIds,
+          latestRows,
+        });
       }
       db.exec("COMMIT");
       const after = `${signature(dbPath)}|${signature(`${dbPath}-wal`)}`;
@@ -174,7 +374,7 @@ export function scanOpenCodeUsage(homeDir, env = {}, options = {}) {
   }
 
   const schema = hasV1 && hasV2 ? "mixed" : hasV1 ? "v1" : hasV2 ? "v2" : "unknown";
-  if (readError && rows.length === 0) {
+  if (readError && latestRows.size === 0) {
     return {
       available: true,
       complete: false,
@@ -188,12 +388,12 @@ export function scanOpenCodeUsage(homeDir, env = {}, options = {}) {
     };
   }
 
-  const usage = aggregateOpenCodeUsage(rows, options);
+  const usage = aggregateOpenCodeUsage(latestRows.values(), options);
   const resolvedModel = usage.latestModel || fallbackLatestModel;
   const resolvedUpdatedAt = usage.latestUpdatedAt || (fallbackLatestUpdatedMs > 0 ? new Date(fallbackLatestUpdatedMs).toISOString() : "");
   const complete = !readError && !changedDuringRead && usage.requestCount > 0;
 
-  return complete
+  const result = complete
     ? {
         ...usage,
         latestModel: resolvedModel,
@@ -220,4 +420,6 @@ export function scanOpenCodeUsage(homeDir, env = {}, options = {}) {
         changedDuringRead,
         schema,
       };
+  if (complete) setCachedScan(cacheKey, result);
+  return result;
 }

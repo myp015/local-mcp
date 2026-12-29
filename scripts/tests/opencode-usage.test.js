@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { collectOpenCodeQuota } from "../../src/ui/engine-quota.js";
 import { aggregateOpenCodeUsage } from "../../src/ui/sessions/opencode-usage.js";
-import { scanOpenCodeUsage } from "../../src/ui/sessions/opencode-usage-db.js";
+import { clearOpenCodeUsageScanCache, scanOpenCodeUsage } from "../../src/ui/sessions/opencode-usage-db.js";
 import { createOpenCodeUsageObserver } from "../../src/ui/sessions/opencode-usage-observer.js";
 import { openUiDb } from "../../src/ui/ui-db.js";
 import { removeUsageFixture } from "./helpers/usage-fixture.mjs";
@@ -118,4 +118,106 @@ test("OpenCode observer and uiDb replace unversioned totals cleanly", async (t) 
     assert.equal(uiDb.replaceObservedUsage("opencode", result.bySession), 1);
     assert.equal(uiDb.getSession("opencode:s1").usage.totalTokens, 20);
   } finally { uiDb.close(); }
+});
+
+test("Issue #149: OpenCode streams JSON1 projections on multi-MB rows, handles malformed JSON and caches unchanged DBs", (t) => {
+  clearOpenCodeUsageScanCache();
+  const home = mkdtempSync(path.join(os.tmpdir(), "opencode-big-"));
+  const dbPath = path.join(home, "opencode.db");
+  const db = new DatabaseSync(dbPath);
+  t.after(() => {
+    clearOpenCodeUsageScanCache();
+    db.close();
+    removeUsageFixture(home, ["opencode-big-"]);
+  });
+  db.exec(`
+    CREATE TABLE session (id TEXT PRIMARY KEY, model TEXT, time_updated INTEGER, time_archived INTEGER);
+    CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_archived INTEGER);
+    CREATE TABLE message (id TEXT, session_id TEXT, data TEXT, time_created INTEGER, time_updated INTEGER);
+    CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, data TEXT, time_created INTEGER, time_updated INTEGER);
+    INSERT INTO session VALUES ('s1', 'claude-sonnet', 100, NULL);
+    INSERT INTO session_v2 VALUES ('s2', NULL);
+  `);
+
+  // 6 rows * ~6 MB raw JSON padding (~36 MB raw payload)
+  const bloat = "x".repeat(6 * 1024 * 1024);
+  const insertV1 = db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)");
+  const insertV2 = db.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)");
+  for (let i = 0; i < 3; i += 1) {
+    insertV1.run(
+      `v1-${i}`,
+      "s1",
+      JSON.stringify({
+        role: "assistant",
+        providerID: "",
+        model: { providerID: "p-v1", modelID: "m-v1" },
+        time: { created: 100 + i, completed: null },
+        tokens: { input: 10, output: 5, reasoning: true, cache: { read: 2, write: 1 } },
+        bloat,
+      }),
+      100 + i,
+      200 + i
+    );
+    insertV2.run(
+      `v2-${i}`,
+      "s2",
+      "assistant",
+      JSON.stringify({
+        providerID: "p-v2",
+        modelID: "m-v2",
+        time: { created: 300 + i, completed: 400 + i },
+        tokens: { input: 20, output: 2.5, reasoning: 3, cache: { read: 4, write: 0 } },
+        bloat,
+      }),
+      300 + i,
+      400 + i
+    );
+  }
+  insertV1.run("bad-json", "s1", "{broken", 1, 1);
+  insertV1.run("null-data", "s1", null, 1, 1);
+
+  globalThis.gc?.();
+  const heapBefore = process.memoryUsage().heapUsed;
+  const first = scanOpenCodeUsage(home, { OPENCODE_DB: dbPath }, { includeRequests: true });
+  const heapDelta = process.memoryUsage().heapUsed - heapBefore;
+  assert.equal(first.complete, true);
+  assert.equal(first.requestCount, 6);
+  // v1: 3 * (10 + 5 + 2 + 1) = 54 (reasoning:true ignored), v2: 3 * (20 + 3 + 4) = 81 (output:2.5 ignored)
+  assert.equal(first.inputTokens, 90);
+  assert.equal(first.outputTokens, 24);
+  assert.equal(first.cacheReadTokens, 18);
+  assert.equal(first.cacheCreationTokens, 3);
+  assert.equal(first.totalTokens, 135);
+  assert.equal(first.byProvider["p-v1"].calls, 3);
+  assert.equal(first.byProvider["p-v2"].calls, 3);
+  assert.equal(first.latestModel, "m-v2");
+  assert.equal(first.requests.size, 6);
+  assert.ok(heapDelta < 24 * 1024 * 1024, `expected bounded heap delta < 24 MB, got ${heapDelta} bytes`);
+
+  // Mutating returned object must not pollute the signature cache
+  first.byProvider["p-v1"].calls = 999;
+  const second = scanOpenCodeUsage(home, { OPENCODE_DB: dbPath }, { includeRequests: true });
+  assert.equal(second.totalTokens, 135);
+  assert.equal(second.byProvider["p-v1"].calls, 3);
+  assert.equal(second.requests.size, 6);
+
+  // Writing a new completed row invalidates the signature cache cleanly
+  insertV2.run(
+    "v2-extra",
+    "s2",
+    "assistant",
+    JSON.stringify({
+      providerID: "p-v2",
+      modelID: "m-v2-new",
+      time: { created: 500, completed: 600 },
+      tokens: { input: 5, output: 5 },
+    }),
+    500,
+    600
+  );
+  const third = scanOpenCodeUsage(home, { OPENCODE_DB: dbPath });
+  assert.equal(third.complete, true);
+  assert.equal(third.requestCount, 7);
+  assert.equal(third.totalTokens, 145);
+  assert.equal(third.latestModel, "m-v2-new");
 });

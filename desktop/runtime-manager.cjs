@@ -172,6 +172,21 @@ const COMMUNITY_PROMPT_SNOOZE_MS = 3 * 24 * 60 * 60 * 1000;
 const ENGAGEMENT_PROMPT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const STICKY_PORT_MIN = 20000;
 const STICKY_PORT_MAX = 45000;
+const DEFAULT_BACKEND_MAX_OLD_SPACE_MB = 512;
+const MIN_BACKEND_MAX_OLD_SPACE_MB = 192;
+const MAX_BACKEND_MAX_OLD_SPACE_MB = 4096;
+
+function resolveBackendMaxOldSpaceMb(env = process.env) {
+  const raw = env?.LOCALMCP_BACKEND_MAX_OLD_SPACE_MB;
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return DEFAULT_BACKEND_MAX_OLD_SPACE_MB;
+  }
+  const parsed = Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_BACKEND_MAX_OLD_SPACE_MB;
+  }
+  return Math.max(MIN_BACKEND_MAX_OLD_SPACE_MB, Math.min(MAX_BACKEND_MAX_OLD_SPACE_MB, parsed));
+}
 
 function isExcludedStickyPort(port) {
   return port === 22083 || (port >= 20241 && port <= 20249);
@@ -1259,6 +1274,18 @@ class RuntimeManager extends EventEmitter {
     this.autoRecoverableError = false;
     this.errorRecoveryAttempt = 0;
     this._errorRecoveryInFlight = false;
+    this.backendCrashRestartDelaysMs =
+      Array.isArray(options.backendCrashRestartDelaysMs) && options.backendCrashRestartDelaysMs.length > 0
+        ? options.backendCrashRestartDelaysMs.map((n) => Math.max(10, Number(n) || 2000))
+        : [2000, 5000, 15000];
+    this.backendCrashWindowMs =
+      Number(options.backendCrashWindowMs) > 0 ? Number(options.backendCrashWindowMs) : 5 * 60 * 1000;
+    this.backendCrashMaxRestarts =
+      Number(options.backendCrashMaxRestarts) > 0
+        ? Math.floor(Number(options.backendCrashMaxRestarts))
+        : this.backendCrashRestartDelaysMs.length;
+    this.backendCrashRestartTimestamps = [];
+    this.backendRestartTimer = null;
     this.cfAutoProbeTimeoutMs =
       Number(options.cfAutoProbeTimeoutMs) > 0
         ? Number(options.cfAutoProbeTimeoutMs)
@@ -6855,6 +6882,8 @@ class RuntimeManager extends EventEmitter {
 
   async stopSession() {
     this.clearErrorRecovery();
+    this.clearBackendRestartTimer();
+    this.backendCrashRestartTimestamps = [];
     if (
       this.phase === "idle" &&
       !this.attachedHeadless &&
@@ -7018,8 +7047,105 @@ class RuntimeManager extends EventEmitter {
     return pidsToKill.length;
   }
 
+  clearBackendRestartTimer() {
+    if (this.backendRestartTimer) {
+      clearTimeout(this.backendRestartTimer);
+      this.backendRestartTimer = null;
+    }
+  }
+
+  buildBackendServerArgs(env = process.env) {
+    const maxOldSpaceMb = resolveBackendMaxOldSpaceMb(env);
+    return ["--optimize-for-size", `--max-old-space-size=${maxOldSpaceMb}`, path.join(this.rootDir, "src", "server.js")];
+  }
+
+  handleUnexpectedBackendExit(gen, exitDetail = "code=0") {
+    if (this.disposed || this.generation !== gen || this.backendHotSwapping) return;
+    const now = Date.now();
+    this.backendCrashRestartTimestamps = (this.backendCrashRestartTimestamps || []).filter(
+      (ts) => now - ts <= this.backendCrashWindowMs
+    );
+    const maxRestarts = Math.max(0, Number(this.backendCrashMaxRestarts) || 0);
+    if (
+      this.backendCrashRestartTimestamps.length < maxRestarts &&
+      this.sessionPort &&
+      this.sessionSecret
+    ) {
+      this.backendCrashRestartTimestamps.push(now);
+      const attempt = this.backendCrashRestartTimestamps.length;
+      const delays = this.backendCrashRestartDelaysMs || [2000, 5000, 15000];
+      const delayMs = delays[Math.min(attempt - 1, delays.length - 1)];
+      this.stopBackendSse();
+      this.phase = "connecting";
+      this.phaseDetail = `本地服务意外退出 (${exitDetail}), 正在自动重启 (${attempt}/${maxRestarts})`;
+      this.errorMessage = "";
+      this.writeAppLog(
+        "warn",
+        `Backend exited unexpectedly (${exitDetail}); scheduling auto-restart ${attempt}/${maxRestarts} in ${delayMs}ms while preserving tunnel ${this.publicOrigin || "local"}`
+      );
+      this.emitState();
+      this.clearBackendRestartTimer();
+      this.backendRestartTimer = setTimeout(async () => {
+        this.backendRestartTimer = null;
+        if (this.disposed || this.generation !== gen || !this.sessionPort || !this.sessionSecret) return;
+        try {
+          this.writeSessionEnvFile(this.sessionPort, this.sessionSecret, {
+            tunnelMode: this.isSessionLocalMode() ? "local" : this.activeProvider || "cloudflare_quick",
+            publicMcpUrl: this.isSessionLocalMode() || !this.publicOrigin ? "" : `${this.publicOrigin}/mcp`,
+          });
+          await this.spawnBackend(gen, this.sessionPort);
+          if (this.disposed || this.generation !== gen) return;
+          registerActiveInstancePort({
+            coordDir: this.coordDir,
+            instanceKey: this.dataDir,
+            pid: process.pid,
+            backendPid: this.backendChild?.pid || 0,
+            mode: "desktop",
+            instanceId: this.instanceId,
+            deviceId: this._deviceId || "",
+            dataDir: this.dataDir,
+            port: this.sessionPort,
+            publicOrigin: this.isSessionLocalMode() ? "" : this.publicOrigin || "",
+            provider: this.isSessionLocalMode() ? "local" : this.activeProvider || "",
+          });
+          this.ensureBackendSse(this.sessionPort, this.sessionSecret);
+          this.phase = "connected";
+          this.phaseDetail = "";
+          this.errorMessage = "";
+          if (!this.isSessionLocalMode()) {
+            this.startTunnelWatchdog(gen);
+          }
+          this.writeAppLog(
+            "info",
+            `Backend auto-restarted on port ${this.sessionPort} (pid=${this.backendChild?.pid || 0}) after ${exitDetail}, preserving tunnel ${this.publicOrigin || "local"}`
+          );
+          this.emitState();
+        } catch (err) {
+          if (this.disposed || this.generation !== gen) return;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          this.writeAppLog("warn", `Backend auto-restart attempt ${attempt}/${maxRestarts} failed: ${errMsg}`);
+          this.handleUnexpectedBackendExit(gen, errMsg || exitDetail);
+        }
+      }, delayMs);
+      this.backendRestartTimer.unref?.();
+      return;
+    }
+
+    this.phase = "error";
+    this.phaseDetail = "";
+    this.errorMessage = `本地 MCP 服务意外退出 (${exitDetail}), 自动重启已熔断 (${maxRestarts}/${maxRestarts})`;
+    this.writeAppLog("error", this.errorMessage);
+    void this.cleanupChildrenOnly();
+    if (!this.disposed && this.settings.connectionMode !== "local") {
+      this.autoRecoverableError = true;
+      this.scheduleErrorRecovery(this.errorMessage);
+    }
+    this.emitState();
+  }
+
   async cleanupChildrenOnly() {
     this.stopTunnelWatchdog();
+    this.clearBackendRestartTimer();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -7158,7 +7284,7 @@ class RuntimeManager extends EventEmitter {
       env.ELECTRON_RUN_AS_NODE = "1";
     }
 
-    const serverArgs = ["--optimize-for-size", "--max-old-space-size=192", path.join(this.rootDir, "src", "server.js")];
+    const serverArgs = this.buildBackendServerArgs();
     const child = spawn(bin, serverArgs, {
       cwd: this.dataDir,
       env,
@@ -7173,14 +7299,12 @@ class RuntimeManager extends EventEmitter {
       void this.handleBackendIpcMessage(child, msg);
     });
 
-    child.once("exit", (code) => {
-      if (this.generation !== gen || this.backendHotSwapping || this.backendChild !== child) return;
+    child.once("exit", (code, signal) => {
+      if (this.disposed || this.generation !== gen || this.backendHotSwapping || this.backendChild !== child) return;
       this.backendChild = null;
       if (this.phase === "connected") {
-        this.phase = "error";
-        this.errorMessage = `本地 MCP 服务意外退出 (code=${code ?? 0})`;
-        void this.cleanupChildrenOnly();
-        this.emitState();
+        const exitDetail = signal ? `signal=${signal}` : `code=${code ?? 0}`;
+        this.handleUnexpectedBackendExit(gen, exitDetail);
       }
     });
 
@@ -12177,7 +12301,7 @@ class RuntimeManager extends EventEmitter {
       const useElectronAsNode =
         Boolean(process.versions.electron) && (this.isBundled || !this.isNodeBinarySupported(this.nodeBinary));
       const bin = useElectronAsNode ? process.execPath : this.nodeBinary;
-      const serverArgs = ["--optimize-for-size", "--max-old-space-size=192", path.join(this.rootDir, "src", "server.js")];
+      const serverArgs = this.buildBackendServerArgs();
 
       let launchedChild = null;
       for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -13913,6 +14037,8 @@ class RuntimeManager extends EventEmitter {
 module.exports = {
   RuntimeManager,
   adoptDownloadedCloudflareCert,
+  DEFAULT_BACKEND_MAX_OLD_SPACE_MB,
+  resolveBackendMaxOldSpaceMb,
   STICKY_PORT_MIN,
   STICKY_PORT_MAX,
   isExcludedStickyPort,
