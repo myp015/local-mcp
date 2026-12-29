@@ -80,7 +80,7 @@ import { detectActiveTunAdapter } from "../core/tun-diagnostics.cjs";
 import { scrubSecretsFromText } from "./public/about-feedback.js";
 import { createLanDiscovery } from "../peers/lan-discovery.js";
 import { createPeersRouter } from "../peers/router.js";
-import { createPeerStore } from "../peers/store.js";
+import { createPeerStore, hasDirectOwnDeviceTrust } from "../peers/store.js";
 import { createRoomsHttpHandler } from "../rooms/router.js";
 import { createRoomService } from "../rooms/service.js";
 import { createBotsHttpHandler, renderBotContext, buildBotDispatchContext } from "../bots/router.js";
@@ -8295,9 +8295,7 @@ export function createUiRouter({
 
     if (req.method === "GET" && pathname === "/api/ui/connection-info") {
       const trustedPeer = peerContext?.localRecord;
-      const trustedForward = Boolean(peerContext && trustedPeer && peerContext.permission === "readwrite" &&
-        trustedPeer.contactType === "device" && trustedPeer.permission === "full" && trustedPeer.peerTokenHash &&
-        trustedPeer.ownerAccessBinding === trustedPeer.peerTokenHash);
+      const trustedForward = Boolean(peerContext && peerContext.permission === "readwrite" && hasDirectOwnDeviceTrust(trustedPeer));
       if ((!isOwner && !trustedForward) || internalP2pAuth) {
         sendJson(res, 403, { ok: false, code: peerContext ? "OWNER_DEVICE_NOT_CONFIRMED" : "OWNER_REQUIRED", error: "Owner authorization required." }, SECURITY_HEADERS);
         return true;
@@ -8353,13 +8351,7 @@ export function createUiRouter({
     if (req.method === "POST" && pathname === "/api/ui/direct-session") {
       const trustedPeer = peerContext?.localRecord;
       const trustedForward = Boolean(
-        peerContext &&
-          trustedPeer &&
-          peerContext.permission === "readwrite" &&
-          trustedPeer.contactType === "device" &&
-          trustedPeer.permission === "full" &&
-          trustedPeer.peerTokenHash &&
-          trustedPeer.ownerAccessBinding === trustedPeer.peerTokenHash
+        peerContext && peerContext.permission === "readwrite" && hasDirectOwnDeviceTrust(trustedPeer)
       );
       if ((!isOwner && !trustedForward) || internalP2pAuth) {
         sendJson(

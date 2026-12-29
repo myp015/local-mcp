@@ -729,7 +729,8 @@ export function renderMobileConnectTabMarkup({
     const canSwitch = !dActive && !detailIsLocalNode && Boolean(dRowId || dPeerId);
     const switchAction = detailDev.savedMobile ? "connect-switch-saved-device" : "select-peer-device";
     const switchTargetId = detailDev.savedMobile ? dRowId : dPeerId;
-    const canManageTrust = isDevManagedPeer(detailDev) && detailDev.contactType !== "contact" && detailDev.permission !== "readonly";
+    const isMobileNodeDev = String(detailDev?.role || "").trim().toLowerCase() === "mobile-node";
+    const canManageTrust = isDevManagedPeer(detailDev) && !isMobileNodeDev && detailDev.contactType !== "contact" && detailDev.permission !== "readonly";
     const canRemovePeer = isDevManagedPeer(detailDev);
     const canRemoveSaved = isDevRemovableSaved(detailDev);
     const dPerm = detailDev.permission === "readonly" ? "readonly" : "full";
@@ -2413,6 +2414,7 @@ export function renderPairedDevicesSectionMarkup({
               const actionId = dev.savedMobile ? savedId : dev.deviceId;
               const canManageTrust =
                 !dev.isSelf &&
+                String(dev.role || "").trim().toLowerCase() !== "mobile-node" &&
                 dev.contactType !== "contact" &&
                 dev.permission !== "readonly" &&
                 (!dev.savedMobile || dev.peerMerged);

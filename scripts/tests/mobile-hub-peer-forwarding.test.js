@@ -529,11 +529,28 @@ test("Mobile Hub-and-Spoke transitive forwarding: single hub Bearer token lists,
     authorization: `Bearer ${hubBearer}`,
   };
 
-  // A full peer invitation alone does not establish common ownership.
+  // A full-control own internal device is directly trusted without extra confirmation.
   const infoUrl = `${nodeA.origin}/api/peers/${nodeB.deviceId}/ui/connection-info`;
-  const beforeTrust = await fetch(infoUrl, { headers: mobileHeaders });
-  assert.equal(beforeTrust.status, 403);
-  assert.equal((await beforeTrust.json()).code, "OWNER_DEVICE_NOT_CONFIRMED");
+  const directInfo = await fetch(infoUrl, { headers: mobileHeaders });
+  assert.equal(directInfo.status, 200);
+  assert.match(directInfo.headers.get("cache-control") || "", /no-store/);
+  const directInfoJson = await directInfo.json();
+  assert.equal(directInfoJson.deviceId, nodeB.deviceId);
+  assert.equal(directInfoJson.secretKey, nodeB.secret);
+  assert.equal(new URL(directInfoJson.url).origin, nodeB.origin);
+
+  // Explicit revocation blocks forwarded connection-info until re-enabled.
+  const revokeTrust = await fetch(`${nodeB.origin}/api/peers/${nodeA.deviceId}`, {
+    method: "PATCH",
+    headers: { "x-secret-key": nodeB.secret, "content-type": "application/json" },
+    body: JSON.stringify({ ownerAccess: false }),
+  });
+  assert.equal(revokeTrust.status, 200);
+  assert.equal((await revokeTrust.json()).peer.ownerAccess, false);
+  const afterRevoke = await fetch(infoUrl, { headers: mobileHeaders });
+  assert.equal(afterRevoke.status, 403);
+  assert.equal((await afterRevoke.json()).code, "OWNER_DEVICE_NOT_CONFIRMED");
+
   const confirm = await fetch(`${nodeB.origin}/api/peers/${nodeA.deviceId}`, {
     method: "PATCH",
     headers: { "x-secret-key": nodeB.secret, "content-type": "application/json" },
@@ -579,13 +596,14 @@ test("Mobile Hub-and-Spoke transitive forwarding: single hub Bearer token lists,
   });
   assert.equal(downgrade.status, 200);
   assert.equal((await downgrade.json()).peer.ownerAccess, false);
+  assert.equal((await fetch(infoUrl, { headers: mobileHeaders })).status, 403);
   const restore = await fetch(`${nodeB.origin}/api/peers/${nodeA.deviceId}`, {
     method: "PATCH",
     headers: { "x-secret-key": nodeB.secret, "content-type": "application/json" },
     body: JSON.stringify({ permission: "full" }),
   });
-  assert.equal((await restore.json()).peer.ownerAccess, false);
-  assert.equal((await fetch(infoUrl, { headers: mobileHeaders })).status, 403);
+  assert.equal((await restore.json()).peer.ownerAccess, true);
+  assert.equal((await fetch(infoUrl, { headers: mobileHeaders })).status, 200);
 
   // 3. CORS preflight & GET /api/ui/peers discovers both Hub A and Remote B
   const peersPreflight = await fetch(`${nodeA.origin}/api/ui/peers`, {
@@ -993,12 +1011,16 @@ with sync_playwright() as p:
     page.click(f'#filter-device-list .filter-device-option[data-action="filter-device"][data-device-id="{remote_id}"]')
     page.click('.mobile-filter-toggle-btn')
     page.wait_for_selector(f'.session-item[data-session-key="{remote_sid}"]', timeout=10000)
+    # Own full-control peer starts directly trusted; revoking key access blocks copy with explicit message until re-enabled.
+    owner_page.wait_for_selector(f'[data-me-paired-devices="1"] [data-action="peer-toggle-owner-access"][data-device-id="{hub_id}"][data-enabled="1"]', timeout=10000)
+    owner_page.click(f'[data-me-paired-devices="1"] [data-action="peer-toggle-owner-access"][data-device-id="{hub_id}"]')
+    owner_page.wait_for_selector(f'[data-me-paired-devices="1"] [data-action="peer-toggle-owner-access"][data-device-id="{hub_id}"][data-enabled="0"]', timeout=10000)
     page.click('#mobile-bottom-nav [data-mobile-tab="connect"]')
     page.click(f'[data-action="connect-open-device-detail"][data-device-id="{remote_id}"]')
     page.wait_for_selector(f'[data-action="connect-copy-device-key"][data-device-id="{remote_id}"]', timeout=10000)
     page.click(f'[data-action="connect-copy-device-key"][data-device-id="{remote_id}"]')
     page.wait_for_function("() => document.body.textContent.includes('Confirm your device on the target first')")
-    assert page.evaluate("window.__bridgeEvents.copied.length") == 0, 'unconfirmed target copied a key'
+    assert page.evaluate("window.__bridgeEvents.copied.length") == 0, 'revoked target copied a key'
     owner_page.click(f'[data-me-paired-devices="1"] [data-action="peer-toggle-owner-access"][data-device-id="{hub_id}"]')
     owner_page.wait_for_selector(f'[data-me-paired-devices="1"] [data-action="peer-toggle-owner-access"][data-device-id="{hub_id}"][data-enabled="1"]', timeout=10000)
     owner_ctx.close()

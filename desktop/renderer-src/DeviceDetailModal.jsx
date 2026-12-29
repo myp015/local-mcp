@@ -38,6 +38,7 @@ export function DeviceDetailModal({
   isFullControlTier = false,
   canOpenSelfWorkbench = false,
   dCopy = {},
+  roomsCopy = null,
   pushToast,
   onClose,
   onSaveSelfMeta,
@@ -104,8 +105,9 @@ export function DeviceDetailModal({
     device.transportMode === "direct" ||
     (device.transportMode !== "relay" && Boolean(device.directLan));
   const perm = device.permission === "readonly" ? "readonly" : "full";
+  const isMobileNode = String(device?.role || "").trim().toLowerCase() === "mobile-node";
   const canManageTrust =
-    !isSelf && device.contactType !== "contact" && perm !== "readonly";
+    !isSelf && !isMobileNode && device.contactType !== "contact" && perm !== "readonly";
 
   const statusParts = [];
   if (isSelf) statusParts.push(copy.thisDeviceTag || "Local");
@@ -234,8 +236,14 @@ export function DeviceDetailModal({
             : String(selfConnectionInfo?.url || "").trim();
       } else {
         const res = await onFetchPeerConnectionInfo?.(devId);
-        if (!res?.ok) {
-          pushToast?.(res?.error || copy.infoUnavailableToast || "Unavailable", true);
+        if (!res?.ok || (res.deviceId && String(res.deviceId) !== devId)) {
+          const errMsg =
+            res?.code === "OWNER_DEVICE_NOT_CONFIRMED"
+              ? roomsCopy?.connectInfoNotConfirmed || copy.infoUnavailableToast || "Unavailable"
+              : Number(res?.status) === 404 && String(res?.peerDeviceId || "") === devId
+                ? roomsCopy?.connectInfoUpgrade || copy.infoUnavailableToast || "Unavailable"
+                : res?.error || copy.infoUnavailableToast || "Unavailable";
+          pushToast?.(errMsg, true);
           return;
         }
         value =
@@ -790,7 +798,7 @@ export function DeviceDetailModal({
                     )}
                   </>
                 )}
-                {onOpenPeerWorkbench && (
+                {onOpenPeerWorkbench && !isMobileNode && (
                   <button
                     type="button"
                     data-device-detail-open-remote-workbench="true"

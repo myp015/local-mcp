@@ -1024,6 +1024,38 @@ func TestOAuthDiscoveryDCRPKCEAndTokenRotation(t *testing.T) {
 		t.Fatalf("OAuth token must not control /api/node/tunnel, got %d", tunRec.Code)
 	}
 
+	// OAuth token must NOT read /api/ui/connection-info (which contains root secretKey)
+	for _, infoPath := range []string{"/api/ui/connection-info", "/api/peers/inbound/ui/connection-info"} {
+		oauthInfoReq := httptest.NewRequest(http.MethodGet, infoPath, nil)
+		oauthInfoReq.Header.Set("Authorization", "Bearer "+tokDoc.AccessToken)
+		oauthInfoRec := httptest.NewRecorder()
+		h.ServeHTTP(oauthInfoRec, oauthInfoReq)
+		if oauthInfoRec.Code != http.StatusUnauthorized {
+			t.Fatalf("OAuth token must not access %s, got %d", infoPath, oauthInfoRec.Code)
+		}
+
+		secretInfoReq := httptest.NewRequest(http.MethodGet, infoPath, nil)
+		secretInfoReq.Host = "phone.example.com"
+		secretInfoReq.Header.Set("X-Forwarded-Proto", "https")
+		secretInfoReq.Header.Set("x-secret-key", s.secretKey)
+		secretInfoRec := httptest.NewRecorder()
+		h.ServeHTTP(secretInfoRec, secretInfoReq)
+		if secretInfoRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on %s with secret key, got %d body=%s", infoPath, secretInfoRec.Code, secretInfoRec.Body.String())
+		}
+		var infoDoc map[string]any
+		if err := json.Unmarshal(secretInfoRec.Body.Bytes(), &infoDoc); err != nil {
+			t.Fatal(err)
+		}
+		if infoDoc["deviceId"] != s.deviceID || infoDoc["secretKey"] != s.secretKey {
+			t.Fatalf("unexpected connection-info payload on %s: %+v", infoPath, infoDoc)
+		}
+		wantURL := "https://phone.example.com/mcp?secret-key=" + url.QueryEscape(s.secretKey)
+		if infoDoc["url"] != wantURL {
+			t.Fatalf("expected url=%q on %s, got %q", wantURL, infoPath, infoDoc["url"])
+		}
+	}
+
 	// 6. refresh_token rotates tokens and revokes old pair
 	refForm := url.Values{
 		"grant_type":    {"refresh_token"},

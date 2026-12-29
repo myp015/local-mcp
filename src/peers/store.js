@@ -46,6 +46,21 @@ function normalizeContactType(raw, fallback = "device") {
   return fallback;
 }
 
+export function hasDirectOwnDeviceTrust(peer) {
+  if (!peer || typeof peer !== "object") return false;
+  const contactType = String(peer.contactType || "device").trim().toLowerCase();
+  if (contactType === "contact") return false;
+  const permission = String(peer.permission || "").trim().toLowerCase();
+  if (permission !== "full" && permission !== "readwrite") return false;
+  const hasAuth = Boolean(peer.peerTokenHash || peer.hasInboundAuth);
+  if (!hasAuth) return false;
+  if (peer.ownerAccessRevoked === true) return false;
+  if (typeof peer.ownerAccess === "boolean" && !peer.peerTokenHash) {
+    return peer.ownerAccess;
+  }
+  return true;
+}
+
 function normalizeAuthScheme(raw, fallback = "shared_secret") {
   const clean = String(raw || "").trim().toLowerCase();
   if (clean === "ed25519" || clean === "shared_secret") return clean;
@@ -718,6 +733,7 @@ export function createPeerStore({
       rateLimitPerMin,
       peerTokenHash: String(raw.peerTokenHash || "").trim(),
       ownerAccessBinding: String(raw.ownerAccessBinding || "").trim(),
+      ownerAccessRevoked: Boolean(raw.ownerAccessRevoked),
       outboundToken: String(raw.outboundToken || "").trim(),
       endpoints: normalizeEndpoints(raw.endpoints || {}),
       pairedAt: String(raw.pairedAt || nowIso),
@@ -976,7 +992,7 @@ export function createPeerStore({
       role: peer.role,
       contactType: peer.contactType || "device",
       permission: peer.contactType === "contact" ? "readonly" : peer.permission,
-      ownerAccess: Boolean(peer.ownerAccessBinding && peer.peerTokenHash && peer.ownerAccessBinding === peer.peerTokenHash && peer.contactType !== "contact" && peer.permission === "full"),
+      ownerAccess: hasDirectOwnDeviceTrust(peer),
       contactProfile: peer.contactProfile || normalizeContactProfile(),
       authScheme: peer.authScheme || "shared_secret",
       ...(peer.publicKey ? { publicKey: peer.publicKey } : {}),
@@ -1052,12 +1068,7 @@ export function createPeerStore({
       platform: found.platform || "",
       permission: found.permission,
       contactType: found.contactType === "contact" ? "contact" : "device",
-      ownerAccessGranted: Boolean(
-        found.contactType !== "contact" &&
-          found.permission === "full" &&
-          found.peerTokenHash &&
-          found.ownerAccessBinding === found.peerTokenHash
-      ),
+      ownerAccessGranted: hasDirectOwnDeviceTrust(found),
       outboundToken: found.outboundToken || "",
       hasInboundAuth: Boolean(found.peerTokenHash),
       endpoints: { ...found.endpoints },
@@ -1126,6 +1137,13 @@ export function createPeerStore({
     const nextRateNum = Number(rateLimitPerMin !== undefined ? rateLimitPerMin : prev?.rateLimitPerMin);
     const nextRateLimit = Number.isFinite(nextRateNum) && nextRateNum > 0 ? Math.min(Math.floor(nextRateNum), 10000) : 0;
 
+    const nextPermission =
+      nextContactType === "contact" ? "readonly" : normalizePermission(permission, prev?.permission || "readonly");
+    const nextOwnerAccessRevoked =
+      nextContactType === "contact"
+        ? false
+        : Boolean(prev?.ownerAccessRevoked && prev?.peerTokenHash && prev.peerTokenHash === nextHash);
+
     const record = {
       deviceId: cleanId,
       alias: sanitizeDisplayName(alias || prev?.alias || peerHostname || cleanId, cleanId),
@@ -1133,7 +1151,7 @@ export function createPeerStore({
       platform: String(peerPlatform || prev?.platform || "linux").trim().slice(0, 24) || "linux",
       role: String(role || prev?.role || "peer").trim().slice(0, 24) || "peer",
       contactType: nextContactType,
-      permission: nextContactType === "contact" ? "readonly" : normalizePermission(permission, prev?.permission || "readonly"),
+      permission: nextPermission,
       contactProfile: {
         ...nextProfile,
         allowedEngines: nextAllowedEngines,
@@ -1143,9 +1161,9 @@ export function createPeerStore({
       allowedEngines: nextAllowedEngines,
       rateLimitPerMin: nextRateLimit,
       peerTokenHash: nextHash,
-      ownerAccessBinding: nextContactType === "device" && normalizePermission(permission, prev?.permission || "readonly") === "full" && prev?.ownerAccessBinding && prev.peerTokenHash === nextHash &&
-        normalizeAuthScheme(authScheme !== undefined ? authScheme : prev?.authScheme, "shared_secret") === prev?.authScheme &&
-        String(publicKey !== undefined ? publicKey : prev?.publicKey || "").trim().slice(0, 256) === prev?.publicKey ? prev.ownerAccessBinding : "",
+      ownerAccessBinding:
+        nextContactType === "device" && nextPermission === "full" && nextHash && !nextOwnerAccessRevoked ? nextHash : "",
+      ownerAccessRevoked: nextOwnerAccessRevoked,
       outboundToken: String(outboundToken || prev?.outboundToken || "").trim(),
       endpoints: mergedEndpoints,
       pairedAt: prev?.pairedAt || nowIso,
@@ -1186,12 +1204,15 @@ export function createPeerStore({
       }
       current.permission = current.contactType === "contact" ? "readonly" : perm;
     }
-    if (current.contactType === "contact" || current.permission !== "full") current.ownerAccessBinding = "";
+    if (current.contactType === "contact" || current.permission !== "full") {
+      current.ownerAccessBinding = "";
+    }
     if (patch.ownerAccess !== undefined) {
       if (typeof patch.ownerAccess !== "boolean") throw new Error("ownerAccess must be a boolean.");
       if (patch.ownerAccess && (current.contactType === "contact" || current.permission !== "full" || !current.peerTokenHash)) {
         throw new Error("Owner access requires a fully authorized paired device.");
       }
+      current.ownerAccessRevoked = !patch.ownerAccess;
       current.ownerAccessBinding = patch.ownerAccess ? current.peerTokenHash : "";
     }
     if (patch.contactProfile !== undefined) {
@@ -1210,14 +1231,13 @@ export function createPeerStore({
     }
     if (patch.authScheme !== undefined) {
       const nextAuthScheme = normalizeAuthScheme(patch.authScheme, current.authScheme || "shared_secret");
-      if (nextAuthScheme !== current.authScheme) current.ownerAccessBinding = "";
       current.authScheme = nextAuthScheme;
     }
     if (patch.publicKey !== undefined) {
       const nextPublicKey = String(patch.publicKey || "").trim().slice(0, 256);
-      if (nextPublicKey !== current.publicKey) current.ownerAccessBinding = "";
       current.publicKey = nextPublicKey;
     }
+    current.ownerAccessBinding = hasDirectOwnDeviceTrust(current) ? current.peerTokenHash : "";
     if (patch.rateLimitPerMin !== undefined) {
       const rNum = Number(patch.rateLimitPerMin);
       current.rateLimitPerMin = Number.isFinite(rNum) && rNum > 0 ? Math.min(Math.floor(rNum), 10000) : 0;
