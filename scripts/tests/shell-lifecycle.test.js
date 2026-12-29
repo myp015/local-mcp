@@ -109,13 +109,28 @@ test("desktop_inspect and desktop_act enforce permissions and call bundled Cua D
     );
     assert.equal(blockedTool.isError, true);
 
+    const macDesktop =
+      process.platform === "darwin"
+        ? await (await import("../../src/tools/mac-desktop.js")).readMacDesktop()
+        : null;
     const listed = await enabledRegistry.callTool(
       { params: { name: "desktop_inspect", arguments: { action: "list_windows" } } },
       { kind: "secret-key" }
     );
-    assert.notEqual(listed.isError, true, JSON.stringify(listed));
-    const text = listed.content?.[0]?.text || "";
-    assert.ok(text.length > 10);
+    if (macDesktop && macDesktop.state !== "unlocked") {
+      const expectedIssue =
+        macDesktop.state === "locked"
+          ? "MAC_SCREEN_LOCKED"
+          : macDesktop.state === "inactive"
+          ? "MAC_SESSION_INACTIVE"
+          : "MAC_SESSION_UNKNOWN";
+      assert.equal(listed.isError, true, JSON.stringify(listed));
+      assert.equal(listed.structuredContent?.issue, expectedIssue);
+    } else {
+      assert.notEqual(listed.isError, true, JSON.stringify(listed));
+      const text = listed.content?.[0]?.text || "";
+      assert.ok(text.length > 10);
+    }
   }
 });
 

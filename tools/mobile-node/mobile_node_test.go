@@ -1037,7 +1037,7 @@ func TestOAuthDiscoveryDCRPKCEAndTokenRotation(t *testing.T) {
 		secretInfoReq := httptest.NewRequest(http.MethodGet, infoPath, nil)
 		secretInfoReq.Host = "phone.example.com"
 		secretInfoReq.Header.Set("X-Forwarded-Proto", "https")
-		secretInfoReq.Header.Set("x-secret-key", s.secretKey)
+		secretInfoReq.Header.Set("x-secret-key", srv.secretKey)
 		secretInfoRec := httptest.NewRecorder()
 		h.ServeHTTP(secretInfoRec, secretInfoReq)
 		if secretInfoRec.Code != http.StatusOK {
@@ -1047,10 +1047,10 @@ func TestOAuthDiscoveryDCRPKCEAndTokenRotation(t *testing.T) {
 		if err := json.Unmarshal(secretInfoRec.Body.Bytes(), &infoDoc); err != nil {
 			t.Fatal(err)
 		}
-		if infoDoc["deviceId"] != s.deviceID || infoDoc["secretKey"] != s.secretKey {
+		if infoDoc["deviceId"] != srv.deviceID || infoDoc["secretKey"] != srv.secretKey {
 			t.Fatalf("unexpected connection-info payload on %s: %+v", infoPath, infoDoc)
 		}
-		wantURL := "https://phone.example.com/mcp?secret-key=" + url.QueryEscape(s.secretKey)
+		wantURL := "https://phone.example.com/mcp?secret-key=" + url.QueryEscape(srv.secretKey)
 		if infoDoc["url"] != wantURL {
 			t.Fatalf("expected url=%q on %s, got %q", wantURL, infoPath, infoDoc["url"])
 		}
