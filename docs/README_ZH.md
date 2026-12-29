@@ -42,7 +42,7 @@
 | **Windows x64** | 安装版（推荐） | [LocalMCP-win-x64.msi](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64.msi) |
 | **Windows x64** | 便携版 | [LocalMCP-win-x64-portable.zip](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64-portable.zip) |
 | **macOS** | Apple Silicon | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
-| **Linux x64** | 桌面版（即将正式发布） | [正式版](https://github.com/ssesweb/local-mcp/releases/latest) · [预览版](https://github.com/ssesweb/local-mcp/releases/tag/preview) |
+| **Linux x64** | 桌面版（AppImage / DEB） | [LocalMCP-linux-x64.AppImage](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-linux-x64.AppImage) · [LocalMCP-linux-x64.deb](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-linux-x64.deb) |
 | **Android** | 客户端（预览版） | [LocalMCP-android.apk](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-android.apk) |
 
 - **AI 一键安装与配置（Win / macOS / Linux）**（[AGENT_SETUP.md](AGENT_SETUP.md)）— 一句话自动安装、锁死固定地址或排查故障：
@@ -72,6 +72,8 @@
     </td>
   </tr>
 </table>
+
+详细图文教程：[Gemini 控制电脑](https://localmcp.net/zh/guides/gemini-control-pc/) · [Muse 控制电脑](https://localmcp.net/zh/guides/muse-control-pc/) · [Grok Bot 控制电脑](https://localmcp.net/zh/guides/grok-control-pc/)
 
 <details>
 <summary><strong>手机连接与 Android 安装</strong></summary>
@@ -114,6 +116,7 @@
 - **本地智能体互通**：Claude Code、Codex、Cursor、Gemini CLI 等 60+ 本地 AI 互相发消息、派任务、接力协作。
 - **手机网页都能连**：用浏览器或 Android 随时连上电脑、看图片视频、收发消息。
 - **记住你的习惯**：自动同步个人规则与内置技能（协作、日历、PowerShell）。
+- **开机无头自启与可选扩展**：支持跨平台可选开机预登录无头自启（Win / macOS / Linux）、桌面端可信客户端注解放宽开关（`LOCALMCP_RELAX_TOOL_ANNOTATIONS`，默认关闭）以及可选客户端中立云端连续性技能包（`cloud-continuity`）。
 
 <details>
 <summary><strong>查看全部工具清单（21 项）</strong></summary>
@@ -138,6 +141,7 @@
 | 内置技能包 | `localmcp-mesh` | 多智能体跨会话协同技能包 |
 | 内置技能包 | `localmcp-calendar` | 兼容 Windows 与 macOS：写入日程提醒、查询近期安排、生成标准 ICS 日历项 |
 | 内置技能包 | `powershell-windows` | Windows 专属：PowerShell 安全调用（`-File`、`LiteralPath`、递归删除校验）与 coreutils 替代指南 |
+| 内置技能包 | `cloud-continuity` | 可选（默认关闭）：客户端中立的云端连续性技能包 |
 
 </details>
 

@@ -42,7 +42,7 @@
 | **Windows x64** | 설치형 (권장) | [LocalMCP-win-x64.msi](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64.msi) |
 | **Windows x64** | 포터블 | [LocalMCP-win-x64-portable.zip](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64-portable.zip) |
 | **macOS** | Apple Silicon | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
-| **Linux x64** | 데스크톱 (곧 정식 출시) | [정식 버전](https://github.com/ssesweb/local-mcp/releases/latest) · [프리뷰](https://github.com/ssesweb/local-mcp/releases/tag/preview) |
+| **Linux x64** | 데스크톱 (AppImage / DEB) | [LocalMCP-linux-x64.AppImage](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-linux-x64.AppImage) · [LocalMCP-linux-x64.deb](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-linux-x64.deb) |
 | **Android** | 앱 (프리뷰) | [LocalMCP-android.apk](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-android.apk) |
 
 - **AI 원클릭 자동 설치 및 설정 (Win / macOS / Linux)** ([AGENT_SETUP.md](AGENT_SETUP.md)) — 한 번의 프롬프트로 설치·고정 주소 설정·문제 해결:
@@ -72,6 +72,8 @@ https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.md 문
     </td>
   </tr>
 </table>
+
+단계별 가이드: [Gemini PC 제어](https://localmcp.net/guides/gemini-control-pc/) · [Muse PC 제어](https://localmcp.net/guides/muse-control-pc/) · [Grok Bot PC 제어](https://localmcp.net/guides/grok-control-pc/)
 
 <details>
 <summary><strong>휴대폰 연결 및 Android 설치</strong></summary>
@@ -114,6 +116,7 @@ https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.md 문
 - **로컬 AI 상호 연동**: Claude Code, Codex, Cursor, Gemini CLI 등 60+ AI가 서로 메시지를 주고받고 작업을 위임·협업.
 - **웹과 휴대폰에서 연결**: 브라우저나 Android로 접속해 미디어 확인과 메시지 송수신을 처리.
 - **내 규칙 유지**: 개인 규칙과 내장 스킬(협업, 캘린더, PowerShell)을 자동 동기화.
+- **로그인 전 헤드리스 자동 시작 및 선택형 확장**: 크로스 플랫폼 선택형 로그인 전 자동 시작(Win / macOS / Linux), 신뢰 클라이언트 주석 완화 토글(`LOCALMCP_RELAX_TOOL_ANNOTATIONS`, 기본 꺼짐), 선택형 클라이언트 중립 `cloud-continuity` 스킬 팩 지원.
 
 <details>
 <summary><strong>전체 도구 목록 보기 (21개)</strong></summary>
@@ -138,6 +141,7 @@ https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.md 문
 | 스킬 팩 | `localmcp-mesh` | 로컬 멀티 에이전트 협업 스킬 팩 |
 | 스킬 팩 | `localmcp-calendar` | Windows 및 macOS 호환: 일정 생성, 미리 알림 설정, 예정된 일정 조회 및 RFC 5545 ICS 내보내기 |
 | 스킬 팩 | `powershell-windows` | Windows 전용: PowerShell 안전 호출(`-File`, `LiteralPath`, 재귀 삭제 검증) 및 coreutils 대체 가이드 |
+| 스킬 팩 | `cloud-continuity` | 선택형(기본 꺼짐): 클라이언트 중립 클라우드 연속성 스킬 팩 |
 
 </details>
 

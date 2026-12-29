@@ -42,7 +42,7 @@
 | **Windows x64** | Installer (Recommended) | [LocalMCP-win-x64.msi](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64.msi) |
 | **Windows x64** | Portable | [LocalMCP-win-x64-portable.zip](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64-portable.zip) |
 | **macOS** | Apple Silicon | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
-| **Linux x64** | Desktop (Coming soon) | [Stable releases](https://github.com/ssesweb/local-mcp/releases/latest) · [Preview](https://github.com/ssesweb/local-mcp/releases/tag/preview) |
+| **Linux x64** | Desktop (AppImage / DEB) | [LocalMCP-linux-x64.AppImage](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-linux-x64.AppImage) · [LocalMCP-linux-x64.deb](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-linux-x64.deb) |
 | **Android** | App (Preview) | [LocalMCP-android.apk](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-android.apk) |
 
 - **AI Auto-Setup & Config (Win / macOS / Linux)** ([AGENT_SETUP.md](docs/AGENT_SETUP.md)) — install, lock a fixed domain, or troubleshoot in one prompt:
@@ -72,6 +72,8 @@ Read https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.m
     </td>
   </tr>
 </table>
+
+Step-by-step guides: [Gemini Control PC](https://localmcp.net/guides/gemini-control-pc/) · [Muse Control PC](https://localmcp.net/guides/muse-control-pc/) · [Grok Bot Control PC](https://localmcp.net/guides/grok-control-pc/)
 
 <details>
 <summary><strong>Connect Phone & Install Android</strong></summary>
@@ -114,6 +116,7 @@ Open **Workbench** after connecting and scan via camera for web, or tap **Scan Q
 - **Local agent mesh**: Claude Code, Codex, Cursor, Gemini CLI, and 60+ local AIs message, delegate, and collaborate directly.
 - **Access from web or phone**: Connect via browser or Android to view media and send or receive messages.
 - **Keep your habits**: Auto-sync personal rules and built-in skills (mesh, calendar & PowerShell).
+- **Headless auto-start & opt-in extensions**: Supports optional pre-login headless auto-start (Win / macOS / Linux), an opt-in trusted-client annotation toggle (`LOCALMCP_RELAX_TOOL_ANNOTATIONS`, off by default), and the opt-in client-neutral `cloud-continuity` skill pack.
 
 <details>
 <summary><strong>Full tool list (21 built-in tools & skills)</strong></summary>
@@ -138,6 +141,7 @@ Open **Workbench** after connecting and scan via camera for web, or tap **Scan Q
 | Skill Packs | `localmcp-mesh` | Universal local multi-agent collaboration skill pack |
 | Skill Packs | `localmcp-calendar` | Windows & macOS compatible: create events, set reminders, query upcoming schedules, and export RFC 5545 ICS |
 | Skill Packs | `powershell-windows` | Windows: safe PowerShell invocation (`-File`, `LiteralPath`, guarded recursive delete) and coreutils fallback guide |
+| Skill Packs | `cloud-continuity` | Opt-in (off by default): client-neutral cloud continuity skill pack |
 
 </details>
 

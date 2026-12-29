@@ -42,7 +42,7 @@
 | **Windows x64** | 安裝版（推薦） | [LocalMCP-win-x64.msi](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64.msi) |
 | **Windows x64** | 可攜版 | [LocalMCP-win-x64-portable.zip](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64-portable.zip) |
 | **macOS** | Apple Silicon | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
-| **Linux x64** | 桌面版（即將正式發布） | [正式版](https://github.com/ssesweb/local-mcp/releases/latest) · [預覽版](https://github.com/ssesweb/local-mcp/releases/tag/preview) |
+| **Linux x64** | 桌面版（AppImage / DEB） | [LocalMCP-linux-x64.AppImage](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-linux-x64.AppImage) · [LocalMCP-linux-x64.deb](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-linux-x64.deb) |
 | **Android** | 用戶端（預覽版） | [LocalMCP-android.apk](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-android.apk) |
 
 - **AI 一鍵安裝與設定（Win / macOS / Linux）**（[AGENT_SETUP.md](AGENT_SETUP.md)）— 一句話自動安裝、鎖定固定網址或排查問題：
@@ -72,6 +72,8 @@
     </td>
   </tr>
 </table>
+
+詳細圖文教學：[Gemini 控制電腦](https://localmcp.net/zh/guides/gemini-control-pc/) · [Muse 控制電腦](https://localmcp.net/zh/guides/muse-control-pc/) · [Grok Bot 控制電腦](https://localmcp.net/zh/guides/grok-control-pc/)
 
 <details>
 <summary><strong>手機連線與 Android 安裝</strong></summary>
@@ -114,6 +116,7 @@
 - **本機代理互通**：Claude Code、Codex、Cursor、Gemini CLI 等 60+ 本機 AI 互相傳訊息、派任務、接力協作。
 - **手機網頁都能連**：用瀏覽器或 Android 隨時連上電腦、看圖片影片、收發訊息。
 - **記住你的習慣**：自動同步個人規則與內建技能（協作、行事曆、PowerShell）。
+- **開機無頭自啟與可選擴充**：支援跨平台可選開機預登入無頭自啟（Win / macOS / Linux）、桌面端可信用戶端註解放寬開關（`LOCALMCP_RELAX_TOOL_ANNOTATIONS`，預設關閉）以及可選用戶端中立雲端連續性技能包（`cloud-continuity`）。
 
 <details>
 <summary><strong>查看全部工具清單（21 項）</strong></summary>
@@ -138,6 +141,7 @@
 | 內建技能包 | `localmcp-mesh` | 多代理跨工作階段協同技能包 |
 | 內建技能包 | `localmcp-calendar` | 相容 Windows 與 macOS：寫入行事曆提醒、查詢近期安排、產生標準 ICS 行事曆項目 |
 | 內建技能包 | `powershell-windows` | Windows 專屬：PowerShell 安全呼叫（`-File`、`LiteralPath`、遞迴刪除校驗）與 coreutils 替代指南 |
+| 內建技能包 | `cloud-continuity` | 可選（預設關閉）：用戶端中立的雲端連續性技能包 |
 
 </details>
 

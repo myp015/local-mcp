@@ -42,7 +42,7 @@
 | **Windows x64** | Installateur (Recommandé) | [LocalMCP-win-x64.msi](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64.msi) |
 | **Windows x64** | Portable | [LocalMCP-win-x64-portable.zip](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64-portable.zip) |
 | **macOS** | Apple Silicon | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
-| **Linux x64** | Bureau (Bientôt disponible) | [Versions stables](https://github.com/ssesweb/local-mcp/releases/latest) · [Aperçu](https://github.com/ssesweb/local-mcp/releases/tag/preview) |
+| **Linux x64** | Bureau (AppImage / DEB) | [LocalMCP-linux-x64.AppImage](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-linux-x64.AppImage) · [LocalMCP-linux-x64.deb](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-linux-x64.deb) |
 | **Android** | App (Aperçu) | [LocalMCP-android.apk](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-android.apk) |
 
 - **Auto-Installation & Config par IA (Win / macOS / Linux)** ([AGENT_SETUP.md](AGENT_SETUP.md)) — installez, fixez un domaine ou dépannez en 1 prompt :
@@ -72,6 +72,8 @@ Lis https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.md
     </td>
   </tr>
 </table>
+
+Guides pas à pas : [Gemini contrôle votre PC](https://localmcp.net/guides/gemini-control-pc/) · [Muse contrôle votre PC](https://localmcp.net/guides/muse-control-pc/) · [Grok Bot contrôle votre PC](https://localmcp.net/guides/grok-control-pc/)
 
 <details>
 <summary><strong>Connecter le Mobile & Installer Android</strong></summary>
@@ -114,6 +116,7 @@ Une fois connecté, ouvrez **Console** et scannez via l'appareil photo pour le w
 - **Agents locaux interconnectés** : Claude Code, Codex, Cursor, Gemini CLI et 60+ IA s'échangent des messages, délèguent et collaborent.
 - **Depuis le web ou mobile** : Connectez-vous via navigateur ou Android pour voir vos médias et échanger des messages.
 - **Gardez vos habitudes** : Synchronise automatiquement vos règles et skills intégrées (mesh, calendrier et PowerShell).
+- **Démarrage headless et extensions optionnelles** : Prend en charge le démarrage automatique avant connexion (Win / macOS / Linux), l'option d'assouplissement des annotations (`LOCALMCP_RELAX_TOOL_ANNOTATIONS`, désactivée par défaut) et le pack optionnel `cloud-continuity`.
 
 <details>
 <summary><strong>Liste complète des outils (21)</strong></summary>
@@ -138,6 +141,7 @@ Une fois connecté, ouvrez **Console** et scannez via l'appareil photo pour le w
 | Packs de Skills | `localmcp-mesh` | Pack de collaboration multi-agents inter-sessions locales |
 | Packs de Skills | `localmcp-calendar` | Compatible Windows et macOS : créez des événements, rappels, consultez l'agenda et exportez au format ICS RFC 5545 |
 | Packs de Skills | `powershell-windows` | Windows : exécution PowerShell sûre (`-File`, `LiteralPath`, suppression récursive protégée) et guide coreutils |
+| Packs de Skills | `cloud-continuity` | Optionnel (désactivé par défaut) : pack neutre de continuité cloud |
 
 </details>
 

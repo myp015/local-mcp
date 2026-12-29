@@ -42,7 +42,7 @@
 | **Windows x64** | Installer (Empfohlen) | [LocalMCP-win-x64.msi](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64.msi) |
 | **Windows x64** | Portabel | [LocalMCP-win-x64-portable.zip](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-win-x64-portable.zip) |
 | **macOS** | Apple Silicon | [LocalMCP-mac-arm64.dmg](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-mac-arm64.dmg) |
-| **Linux x64** | Desktop (Bald verfügbar) | [Stabile Versionen](https://github.com/ssesweb/local-mcp/releases/latest) · [Vorschau](https://github.com/ssesweb/local-mcp/releases/tag/preview) |
+| **Linux x64** | Desktop (AppImage / DEB) | [LocalMCP-linux-x64.AppImage](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-linux-x64.AppImage) · [LocalMCP-linux-x64.deb](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-linux-x64.deb) |
 | **Android** | App (Vorschau) | [LocalMCP-android.apk](https://github.com/ssesweb/local-mcp/releases/latest/download/LocalMCP-android.apk) |
 
 - **KI-Auto-Setup & Konfiguration (Win / macOS / Linux)** ([AGENT_SETUP.md](AGENT_SETUP.md)) — installieren, feste Adresse setzen oder Fehler beheben mit einem Prompt:
@@ -72,6 +72,8 @@ Lies https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.m
     </td>
   </tr>
 </table>
+
+Schritt-für-Schritt-Anleitungen: [Gemini steuert PC](https://localmcp.net/guides/gemini-control-pc/) · [Muse steuert PC](https://localmcp.net/guides/muse-control-pc/) · [Grok Bot steuert PC](https://localmcp.net/guides/grok-control-pc/)
 
 <details>
 <summary><strong>Handy verbinden & Android installieren</strong></summary>
@@ -114,6 +116,7 @@ Lies https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.m
 - **Lokale Agenten vernetzt**: Claude Code, Codex, Cursor, Gemini CLI und 60+ KIs schreiben sich, delegieren Aufgaben und arbeiten zusammen.
 - **Per Web oder Handy**: Im Browser oder auf Android verbinden, Medien ansehen und Nachrichten senden oder empfangen.
 - **Eigene Regeln behalten**: Persönliche Regeln und integrierte Skills (Mesh, Kalender & PowerShell) automatisch synchronisieren.
+- **Headless-Autostart & optionale Erweiterungen**: Unterstützt optionalen Autostart vor der Anmeldung (Win / macOS / Linux), den Schalter zur Annotationslockerung (`LOCALMCP_RELAX_TOOL_ANNOTATIONS`, standardmäßig aus) und das optionale Skill-Paket `cloud-continuity`.
 
 <details>
 <summary><strong>Alle Tools anzeigen (21)</strong></summary>
@@ -138,6 +141,7 @@ Lies https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.m
 | Skill-Pakete | `localmcp-mesh` | Lokales Multi-Agent-Kollaborations-Skill-Paket |
 | Skill-Pakete | `localmcp-calendar` | Kompatibel mit Windows & macOS: Termine anlegen, Erinnerungen setzen, anstehende Termine abrufen & ICS exportieren |
 | Skill-Pakete | `powershell-windows` | Windows: sicherer PowerShell-Aufruf (`-File`, `LiteralPath`, geschütztes Löschen) & coreutils-Alternativen |
+| Skill-Pakete | `cloud-continuity` | Optional (standardmäßig aus): client-neutrales Cloud-Kontinuitäts-Paket |
 
 </details>
 
