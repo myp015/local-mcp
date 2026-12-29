@@ -8,6 +8,7 @@ import { createMacQuarantineError, inspectMacAppQuarantine } from "../agents/pro
 import { childEnvironment } from "../core/config.js";
 import { CONTROL_SECURITY_SCHEMES, okResult, toolMeta } from "../core/protocol.js";
 import { actLinuxDesktop, inspectLinuxDesktop, useLinuxDesktop } from "./linux-desktop.js";
+import { readMacDesktop, requireMacDesktop } from "./mac-desktop.js";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(MODULE_DIR, "..", "..");
@@ -319,7 +320,8 @@ export function resolveCuaDriverBinary({ binDir = process.env.LOCAL_MCP_BIN_DIR 
 }
 
 export class CuaDriverClient {
-  constructor({ resolveBinary, checkQuarantine, spawnFn, idleTimeoutMs } = {}) {
+  constructor({ resolveBinary, checkQuarantine, spawnFn, idleTimeoutMs, readDesktop = process.platform === "darwin" ? readMacDesktop : null } = {}) {
+    this._readDesktop = readDesktop;
     this.child = null;
     this.rl = null;
     this.readyPromise = null;
@@ -490,8 +492,15 @@ export class CuaDriverClient {
   }
 
   async callTool(name, args = {}, timeoutMs = 45000) {
+    // Guard every driver request, including retries and paced substeps.
+    const read = name === "check_permissions" ? null : this._readDesktop;
+    const cold = !this.readyPromise || !this.child || this.child.killed;
+    if (read) await requireMacDesktop(read);
     await this.ensureStarted();
-    return await this.request("tools/call", { name, arguments: args || {} }, timeoutMs);
+    if (read && cold) await requireMacDesktop(read);
+    const result = await this.request("tools/call", { name, arguments: args || {} }, timeoutMs);
+    if (read && Object.values(INSPECT_ACTION_TO_TOOL).includes(name)) await requireMacDesktop(read);
+    return result;
   }
 }
 

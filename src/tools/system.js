@@ -11,6 +11,7 @@ import { CONTROL_SECURITY_SCHEMES, okResult, toolMeta, truncateText } from "../c
 import { buildRemoteWorkbenchLinks } from "../core/remote-links.js";
 import { resolveElectronNodeExecPath, shouldInjectElectronRunAsNode } from "../agents/process-utils.js";
 import { captureLinuxScreenshot, resolveLinuxDisplayEnv } from "./linux-desktop.js";
+import { readMacDesktop, requireMacDesktop } from "./mac-desktop.js";
 import {
   captureMacWindowScreenshot,
   captureWin32WindowScreenshot,
@@ -1016,6 +1017,7 @@ function buildAuditStats(entries, nowMs = Date.now()) {
 }
 
 export function createSystemTools({
+  readDesktop = readMacDesktop,
   config,
   auth,
   audit = null,
@@ -1085,6 +1087,7 @@ export function createSystemTools({
           version: config.state.version,
           platform: config.state.platform,
           platformLabel: platformLabel(config.state.platform),
+          ...(config.state.platform === "darwin" ? { macDesktop: await readDesktop() } : {}),
           arch: process.arch,
           hostname: os.hostname(),
           cwd: config.state.cwd,
@@ -1547,6 +1550,7 @@ export function createSystemTools({
           throw new Error("app must be a non-empty string.");
         }
         const isWindowMode = hasWindowId || Boolean(appQuery);
+        if (config.state.platform === "darwin") await requireMacDesktop(readDesktop);
 
         await mkdir(config.state.artifactDir, { recursive: true });
         const outFile = path.join(config.state.artifactDir, `screenshot-${Date.now()}.png`);
@@ -1563,6 +1567,7 @@ export function createSystemTools({
             } else {
               await execFileFn("screencapture", ["-x", outFile], { timeout: 15000, windowsHide: true });
             }
+            await requireMacDesktop(readDesktop);
           } else if (config.state.platform === "win32") {
             if (isWindowMode) {
               windowMeta = await captureWin32WindowScreenshot({

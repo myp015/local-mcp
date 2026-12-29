@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { CONTROL_SECURITY_SCHEMES, okResult, toolMeta } from "../core/protocol.js";
 import { resolveLinuxDisplayEnv } from "./linux-desktop.js";
+import { requireMacDesktop } from "./mac-desktop.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -278,6 +279,7 @@ export function createComputerTool({
   windowsGui,
   execFn = execFileAsync,
   getLinuxEnv = resolveLinuxDisplayEnv,
+  readDesktop,
   sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }) {
   const invoke = (operation, args, context) => operation.handler(args, context);
@@ -391,6 +393,7 @@ export function createComputerTool({
       return linuxInput(action, merged);
     } else if (platform === "darwin") {
       if (action === "cursor") {
+        await requireMacDesktop(readDesktop);
         const script = 'ObjC.import("CoreGraphics"); const e=$.CGEventCreate(null); const p=$.CGEventGetLocation(e); JSON.stringify({x:p.x,y:p.y})';
         const out = await execFn("/usr/bin/osascript", ["-l", "JavaScript", "-e", script], {
           timeout: 5000,
@@ -484,6 +487,7 @@ export function createComputerTool({
             failed_step: index,
             executed: results.length,
             error: error instanceof Error ? error.message : String(error),
+            ...(error?.issue ? { issue: error.issue, nextStep: error.nextStep } : {}),
             results,
           };
           return {

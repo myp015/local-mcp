@@ -230,6 +230,7 @@ test("take_screenshot preserves fullscreen compatibility and routes macOS single
 
   const tools = createSystemTools({
     config: makeMockConfig({ platform: "darwin", dir }),
+    readDesktop: async () => ({ state: "unlocked" }),
     auth: makeMockAuth(),
     execFileFn: execMock,
   });
