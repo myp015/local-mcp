@@ -399,7 +399,11 @@ export async function waitForNpmRegistryPackages(
       logger.log(`Checking npm package metadata: ${url}`);
       const res = await fetchImpl(url, {
         redirect: "error",
-        headers: { accept: "application/json" },
+        headers: {
+          accept: "application/json",
+          "cache-control": "no-cache",
+          pragma: "no-cache",
+        },
         signal: AbortSignal.timeout(10000),
       });
       if (res.status === 404) {

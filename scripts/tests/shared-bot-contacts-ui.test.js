@@ -229,7 +229,7 @@ test("Playwright E2E: add shared bot via preview modal, chat across Host A & Rec
   assert.equal(recvLogin.status, 200);
   const recvCookiePair = recvLogin.headers.get("set-cookie").split(";", 1)[0].split("=");
 
-  for (const channel of ["msedge", "chrome", undefined]) {
+  for (const channel of [undefined, "msedge", "chrome"]) {
     try { browser = await chromium.launch({ ...(channel ? { channel } : {}), headless: true }); break; } catch {}
   }
   if (!browser) return skipOrFailPlaywright(t, "Chromium is unavailable");

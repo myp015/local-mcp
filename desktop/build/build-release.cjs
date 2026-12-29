@@ -1,6 +1,6 @@
 "use strict";
 
-const { execFileSync, execSync } = require("node:child_process");
+const { execFile, execFileSync, execSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const rceditMod = require("rcedit");
@@ -311,7 +311,22 @@ function findWixToolsetDir() {
   return null;
 }
 
-function buildAndEmbedLocalizedMsiTransforms({ baseMsiPath, savedWxsPath, appOutDir, cabCacheDir }) {
+function execFileAsync(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(cmd, args, { ...opts, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        const msg = String(stderr || stdout || err.message || err).trim();
+        reject(new Error(`${path.basename(cmd)} failed: ${msg}`));
+        return;
+      }
+      resolve({ stdout: String(stdout || ""), stderr: String(stderr || "") });
+    });
+    child.stdout?.pipe(process.stdout);
+    child.stderr?.pipe(process.stderr);
+  });
+}
+
+async function buildAndEmbedLocalizedMsiTransforms({ baseMsiPath, savedWxsPath, appOutDir, cabCacheDir }) {
   const wixDir = findWixToolsetDir();
   if (!wixDir) {
     console.warn("[release] Skipping MSI multilingual transform embedding: WiX cache directory not found.");
@@ -346,48 +361,49 @@ function buildAndEmbedLocalizedMsiTransforms({ baseMsiPath, savedWxsPath, appOut
     },
   ];
 
-  const transformSpecs = [];
   try {
-    for (const loc of locales) {
-      console.log(`[release] Building localized MSI transform (${loc.culture} / ${loc.lcid})...`);
-      const locWxsPath = path.join(workDir, `project-${loc.lcid}.wxs`);
-      const locObjPath = path.join(workDir, `project-${loc.lcid}.wixobj`);
-      const locMsiPath = path.join(workDir, `loc-${loc.lcid}.msi`);
+    const transformSpecs = await Promise.all(
+      locales.map(async (loc) => {
+        console.log(`[release] Building localized MSI transform (${loc.culture} / ${loc.lcid})...`);
+        const locWxsPath = path.join(workDir, `project-${loc.lcid}.wxs`);
+        const locObjPath = path.join(workDir, `project-${loc.lcid}.wixobj`);
+        const locMsiPath = path.join(workDir, `loc-${loc.lcid}.msi`);
 
-      const locXml = injectWixUninstallCleanup(baseWxs, {
-        languageId: loc.lcid,
-        fontFace: loc.fontFace,
-        productName: loc.productName,
-      });
-      fs.writeFileSync(locWxsPath, locXml, "utf8");
+        const locXml = injectWixUninstallCleanup(baseWxs, {
+          languageId: loc.lcid,
+          fontFace: loc.fontFace,
+          productName: loc.productName,
+        });
+        fs.writeFileSync(locWxsPath, locXml, "utf8");
 
-      execFileSync(
-        candleExe,
-        ["-arch", "x64", `-dappDir=${appOutDir}`, "-out", locObjPath, locWxsPath],
-        { cwd: workDir, stdio: "inherit", windowsHide: true }
-      );
-      execFileSync(
-        lightExe,
-        [
-          "-out",
-          locMsiPath,
-          "-spdb",
-          "-sw1076",
-          "-sval",
-          `-dappDir=${appOutDir}`,
-          "-ext",
-          "WixUIExtension",
-          "-loc",
-          loc.wxl,
-          `-cultures:${loc.culture}`,
-          "-cc",
-          cabCacheDir,
-          locObjPath,
-        ],
-        { cwd: workDir, stdio: "inherit", windowsHide: true }
-      );
-      transformSpecs.push(`${loc.lcid}=${locMsiPath}`);
-    }
+        await execFileAsync(
+          candleExe,
+          ["-arch", "x64", `-dappDir=${appOutDir}`, "-out", locObjPath, locWxsPath],
+          { cwd: workDir, windowsHide: true }
+        );
+        await execFileAsync(
+          lightExe,
+          [
+            "-out",
+            locMsiPath,
+            "-spdb",
+            "-sw1076",
+            "-sval",
+            `-dappDir=${appOutDir}`,
+            "-ext",
+            "WixUIExtension",
+            "-loc",
+            loc.wxl,
+            `-cultures:${loc.culture}`,
+            "-cc",
+            cabCacheDir,
+            locObjPath,
+          ],
+          { cwd: workDir, windowsHide: true }
+        );
+        return `${loc.lcid}=${locMsiPath}`;
+      })
+    );
 
     const embedScript = path.join(__dirname, "msi-embed-l10n.ps1");
     execFileSync(
@@ -543,10 +559,13 @@ async function buildBaseUnpacked(targetDir, { portable, icoPath }) {
   const binDir = path.join(targetDir, "resources", "bin");
   fs.mkdirSync(binDir, { recursive: true });
 
-  const cfSrc = await ensureCloudflaredBinary({ rootDir: ROOT_DIR, platform: "win32", arch: "x64" });
+  const [cfSrc, tsfSrc, cuaBins, everythingBin] = await Promise.all([
+    ensureCloudflaredBinary({ rootDir: ROOT_DIR, platform: "win32", arch: "x64" }),
+    ensureReleaseTsfunnelBinary({ rootDir: ROOT_DIR, platform: "win32", arch: "x64" }),
+    ensureCuaDriverBinaries({ rootDir: ROOT_DIR, platform: "win32", arch: "x64" }),
+    ensureEverythingBinary({ rootDir: ROOT_DIR, platform: "win32", arch: "x64" }),
+  ]);
   copyFileChecked(cfSrc, path.join(binDir, "cloudflared.exe"));
-
-  const tsfSrc = await ensureReleaseTsfunnelBinary({ rootDir: ROOT_DIR, platform: "win32", arch: "x64" });
   copyFileChecked(tsfSrc, path.join(binDir, "localmcp-tsfunnel.exe"));
 
   const sshInfo = resolveWindowsOpenSsh();
@@ -562,12 +581,10 @@ async function buildBaseUnpacked(targetDir, { portable, icoPath }) {
     console.warn("[release] Warning: Windows System32 OpenSSH ssh.exe not found; runtime will fall back to PATH.");
   }
 
-  const cuaBins = await ensureCuaDriverBinaries({ rootDir: ROOT_DIR, platform: "win32", arch: "x64" });
   for (const item of cuaBins) {
     copyFileChecked(item.full, path.join(binDir, item.name));
   }
 
-  const everythingBin = await ensureEverythingBinary({ rootDir: ROOT_DIR, platform: "win32", arch: "x64" });
   if (everythingBin) {
     copyFileChecked(everythingBin.exePath, path.join(binDir, "Everything.exe"));
     copyFileChecked(everythingBin.licensePath, path.join(binDir, "everything-LICENSE.txt"));
@@ -689,6 +706,7 @@ async function main() {
         runAfterFinish: true,
         warningsAsErrors: false,
         additionalLightArgs: [
+          "-sval",
           "-loc",
           enWxlPath,
           "-cultures:en-us",
@@ -741,7 +759,7 @@ async function main() {
       windowsHide: true,
     });
 
-    buildAndEmbedLocalizedMsiTransforms({
+    await buildAndEmbedLocalizedMsiTransforms({
       baseMsiPath: msiOutputPath,
       savedWxsPath,
       appOutDir: portableDir,

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 export async function launchRequiredChromium(t, pw) {
   if (!pw?.chromium) throw new Error("Playwright is required; run npm ci before browser tests");
   const errors = [];
-  for (const channel of ["chrome", "msedge", undefined]) {
+  for (const channel of [undefined, "msedge", "chrome"]) {
     try {
       return await pw.chromium.launch(channel ? { channel, headless: true } : { headless: true });
     } catch (error) {

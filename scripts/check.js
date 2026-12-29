@@ -2,6 +2,7 @@ import "../src/core/require-node24.js";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { verifyDesktopModuleGraph } from "./desktop-integrity.mjs";
 import { validateServerManifest } from "./mcp-registry.mjs";
@@ -21,6 +22,10 @@ function sources(dir) {
 const files = [...sources("bin"), ...sources("src"), ...sources("scripts"), ...sources("desktop")];
 let syntaxFailed = false;
 let nextSyntaxFile = 0;
+const syntaxConcurrency = Math.max(
+  4,
+  Math.min(16, (typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length || 4) * 2)
+);
 async function checkSyntaxWorker() {
   while (nextSyntaxFile < files.length) {
     const file = files[nextSyntaxFile++];
@@ -38,7 +43,7 @@ async function checkSyntaxWorker() {
     if (!ok) syntaxFailed = true;
   }
 }
-await Promise.all(Array.from({ length: Math.min(4, files.length) }, () => checkSyntaxWorker()));
+await Promise.all(Array.from({ length: Math.min(syntaxConcurrency, files.length) }, () => checkSyntaxWorker()));
 if (syntaxFailed) process.exit(1);
 
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
@@ -226,8 +231,15 @@ if (existsSync(webDistDir)) {
 }
 
 if (process.platform === "win32") {
-  for (const psFile of ["scripts/install.ps1", "scripts/cli.ps1", "scripts/windows-prelogin-service.ps1", "desktop/win-uninstall-cleanup.ps1"]) {
-    if (!existsSync(psFile)) continue;
+  const psFiles = [
+    "scripts/install.ps1",
+    "scripts/cli.ps1",
+    "scripts/windows-prelogin-service.ps1",
+    "desktop/win-uninstall-cleanup.ps1",
+  ]
+    .filter((f) => existsSync(f))
+    .map((f) => path.resolve(f));
+  if (psFiles.length > 0) {
     const astRes = spawnSync(
       "powershell.exe",
       [
@@ -237,9 +249,13 @@ if (process.platform === "win32") {
         "-ExecutionPolicy",
         "Bypass",
         "-Command",
-        "$t=$null;$e=$null;[System.Management.Automation.Language.Parser]::ParseFile($env:__PS_FILE,[ref]$t,[ref]$e)|Out-Null;if($e.Count -gt 0){$e|ForEach-Object{Write-Error $_.Message};exit 1}",
+        "$files = ConvertFrom-Json $env:__PS_FILES_JSON; $failed = $false; foreach ($f in $files) { $t = $null; $e = $null; [System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$t, [ref]$e) | Out-Null; if ($e.Count -gt 0) { $failed = $true; $e | ForEach-Object { Write-Error \"$f : $($_.Message)\" } } }; if ($failed) { exit 1 }",
       ],
-      { stdio: "inherit", windowsHide: true, env: { ...process.env, __PS_FILE: path.resolve(psFile) } }
+      {
+        stdio: "inherit",
+        windowsHide: true,
+        env: { ...process.env, __PS_FILES_JSON: JSON.stringify(psFiles) },
+      }
     );
     if (astRes.status !== 0) process.exit(astRes.status ?? 1);
   }

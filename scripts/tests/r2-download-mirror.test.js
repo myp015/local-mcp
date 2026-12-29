@@ -932,4 +932,27 @@ test("EdgeOne warmup sends lightweight manifest GET and APK Range requests non-f
   assert.equal(res.requests[2].cacheStatus, "MISS");
 });
 
+test("sortUploadEntriesForZeroDowntime schedules largest files first within each tier and preserves tier barriers", () => {
+  const ordered = sortUploadEntriesForZeroDowntime([
+    { key: "version.json", size: 1024 },
+    { key: "releases/download/v0.3.2/LocalMCP-0.3.2-android.apk", size: 36_000_000 },
+    { key: "releases/download/v0.3.2/LocalMCP-0.3.2-win-x64-portable.zip", size: 198_000_000 },
+    { key: "releases/download/v0.3.2/LocalMCP-0.3.2-win-x64.msi", size: 164_000_000 },
+    { key: "releases/latest/download/LocalMCP-android.apk", size: 36_000_000 },
+    { key: "releases/latest/download/LocalMCP-win-x64.msi", size: 164_000_000 },
+    { key: "releases/download/v0.3.2/SHA256SUMS.txt", size: 1200 },
+  ]).map((e) => e.key);
+
+  assert.deepEqual(ordered, [
+    "releases/download/v0.3.2/LocalMCP-0.3.2-win-x64-portable.zip",
+    "releases/download/v0.3.2/LocalMCP-0.3.2-win-x64.msi",
+    "releases/download/v0.3.2/LocalMCP-0.3.2-android.apk",
+    "releases/latest/download/LocalMCP-win-x64.msi",
+    "releases/latest/download/LocalMCP-android.apk",
+    "releases/download/v0.3.2/SHA256SUMS.txt",
+    "version.json",
+  ]);
+});
+
+
 

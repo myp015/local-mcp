@@ -37,7 +37,7 @@ jobs:
 
       - name: Install Node dependencies & sync embedded web assets
         run: |
-          npm ci --prefer-offline --no-audit --no-fund
+          npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
           npm run ui:web
           node scripts/sync-android-assets.mjs
         env:
@@ -201,5 +201,6 @@ jobs:
           path: |
             dist-android/LocalMCP-android-preview.apk
             dist-android/android-version.json
+          compression-level: 0
           retention-days: 30
           if-no-files-found: error

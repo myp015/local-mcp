@@ -336,7 +336,7 @@ async def check_overflow_and_fonts(page, tag):
 async def run_all():
     async with async_playwright() as p:
         browser = None
-        for ch in ("msedge", "chrome", None):
+        for ch in (None, "msedge", "chrome"):
             try:
                 browser = await (p.chromium.launch(channel=ch, headless=True) if ch else p.chromium.launch(headless=True))
                 break

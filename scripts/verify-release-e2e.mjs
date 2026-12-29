@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { verifyDesktopModuleGraph } from "./desktop-integrity.mjs";
 
@@ -895,40 +897,147 @@ export function verifyMsiDatabaseTables(msiPath, expectedVersion) {
   }
 }
 
-export function verifyMsiInPlaceUpgradeOnCi(msiPath, expectedVersion) {
+async function prefetchPreviousReleaseMsi(destPath) {
+  const started = Date.now();
+  try {
+    const headers = { "user-agent": "LocalMCP-Release-E2E", accept: "application/vnd.github+json" };
+    if (process.env.GITHUB_TOKEN) {
+      headers.authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+    }
+    const relRes = await fetch("https://api.github.com/repos/ssesweb/local-mcp/releases/latest", {
+      headers,
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!relRes.ok) return "";
+    const rel = await relRes.json();
+    const asset = (rel?.assets || []).find((a) => /^LocalMCP-\d+\.\d+\.\d+-win-x64\.msi$/.test(String(a?.name || "")));
+    if (!asset?.browser_download_url) return "";
+    console.log(
+      `[verify-e2e] Prefetching previous release MSI ${asset.name} (${(Number(asset.size || 0) / 1048576).toFixed(1)} MB) in background...`
+    );
+    const dlRes = await fetch(asset.browser_download_url, {
+      redirect: "follow",
+      headers: { "user-agent": "LocalMCP-Release-E2E" },
+      signal: AbortSignal.timeout(90000),
+    });
+    if (!dlRes.ok || !dlRes.body) return "";
+    const tmpOut = `${destPath}.part`;
+    await pipeline(Readable.fromWeb(dlRes.body), fs.createWriteStream(tmpOut));
+    const stat = fs.statSync(tmpOut);
+    if (stat.size <= 20 * 1024 * 1024) {
+      fs.rmSync(tmpOut, { force: true });
+      return "";
+    }
+    fs.renameSync(tmpOut, destPath);
+    console.log(`[verify-e2e] Prefetched ${asset.name} in ${((Date.now() - started) / 1000).toFixed(1)}s`);
+    return destPath;
+  } catch (err) {
+    console.log(`[verify-e2e] Background previous MSI prefetch skipped (${err?.message || err})`);
+    return "";
+  }
+}
+
+function execFileAsync(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { ...opts, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        reject(new Error(`${cmd} failed: ${String(stderr || stdout || err.message || err).trim()}`));
+        return;
+      }
+      resolve({ stdout: String(stdout || ""), stderr: String(stderr || "") });
+    });
+  });
+}
+
+async function verifyWindowsPortableUpdateAsync(zipPath, expectedVersion) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-e2e-portable-"));
+  const installDir = path.join(tmpDir, "LocalMCP Portable");
+  const appDir = path.join(installDir, "resources", "app");
+  const dataDir = path.join(installDir, "data");
+  const sentinel = path.join(dataDir, "user-settings.txt");
+  const staleFile = path.join(installDir, "old-app-file.txt");
+  const flag = path.join(installDir, "portable.flag");
+  const scriptPath = path.join(tmpDir, "portable-updater.ps1");
+  const workingZip = path.join(dataDir, path.basename(zipPath));
+
+  try {
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.mkdirSync(dataDir);
+    fs.writeFileSync(path.join(appDir, "package.json"), '{"version":"0.0.0"}');
+    fs.writeFileSync(path.join(installDir, "LocalMCP.exe"), "old executable");
+    fs.writeFileSync(flag, "portable=1\n");
+    fs.writeFileSync(sentinel, "keep portable user data");
+    fs.writeFileSync(staleFile, "remove old app files");
+    fs.copyFileSync(zipPath, workingZip);
+    fs.writeFileSync(scriptPath, "\uFEFF" + hotUpdater.buildWindowsPortableUpdateScript() + "\r\n", "utf8");
+
+    const env = {
+      ...process.env,
+      __MCP_UPD_PID: "0",
+      __MCP_UPD_ZIP: workingZip,
+      __MCP_UPD_INSTALL_DIR: installDir,
+      __MCP_UPD_VERSION: expectedVersion,
+      __MCP_UPD_ARGS_JSON: "[]",
+      __MCP_UPD_SKIP_RELAUNCH: "1",
+    };
+    delete env.__MCP_UPD_VBS;
+    delete env.ELECTRON_RUN_AS_NODE;
+    delete env.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
+    delete env.LOCAL_MCP_BUNDLED_APP_DIR;
+    await execFileAsync(
+      "powershell.exe",
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath],
+      { env, timeout: 120000, windowsHide: true }
+    );
+
+    const log = fs.readFileSync(path.join(dataDir, ".mcp-logs", "win-updater.log"), "utf8");
+    const version = JSON.parse(fs.readFileSync(path.join(appDir, "package.json"), "utf8")).version;
+    assert.equal(version, expectedVersion, log);
+    assert.equal(fs.readFileSync(sentinel, "utf8"), "keep portable user data");
+    assert.ok(fs.existsSync(flag), "Portable flag missing after upgrade");
+    assert.equal(fs.existsSync(staleFile), false, "Old app file still exists after upgrade");
+    console.log(`[verify-e2e] OK Windows portable ZIP in-place upgrade to v${version} (user data preserved)`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+export function verifyMsiInPlaceUpgradeOnCi(msiPath, expectedVersion, { prefetchedPrevMsiPath = "" } = {}) {
   const ps = [
     "$ErrorActionPreference = 'Stop'",
     "$ProgressPreference = 'SilentlyContinue'",
     "$newMsi = $env:__NEW_MSI",
     "$expVer = $env:__EXP_VER",
     "$canonicalDir = Join-Path $env:LOCALAPPDATA 'Programs\\LocalMCP'",
-    "$prevMsi = Join-Path $env:TEMP 'localmcp-prev-ci.msi'",
-    "$downloadedPrev = $false",
+    "$prevMsi = if ($env:__PREV_MSI_READY) { $env:__PREV_MSI_READY } else { Join-Path $env:TEMP 'localmcp-prev-ci.msi' }",
+    "$downloadedPrev = ($env:__PREV_MSI_READY -and (Test-Path $prevMsi) -and ((Get-Item $prevMsi).Length -gt 20MB))",
     "$sw = [System.Diagnostics.Stopwatch]::StartNew()",
-    "try {",
-    "  $headers = @{ 'User-Agent' = 'LocalMCP-Release-E2E' }",
-    "  if ($env:GITHUB_TOKEN) { $headers['Authorization'] = \"Bearer $($env:GITHUB_TOKEN)\" }",
-    "  $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/ssesweb/local-mcp/releases/latest' -Headers $headers -TimeoutSec 20",
-    "  $asset = $rel.assets | Where-Object { $_.name -match '^LocalMCP-[0-9]+\\.[0-9]+\\.[0-9]+-win-x64\\.msi$' } | Select-Object -First 1",
-    "  if ($asset) {",
-    "    Write-Host \"[verify-e2e] Downloading previous release MSI $($asset.name) ($([math]::Round($asset.size / 1MB, 1)) MB)...\"",
-    "    [Console]::Out.Flush()",
-    "    $curlExe = Join-Path $env:SystemRoot 'System32\\curl.exe'",
-    "    if (Test-Path $curlExe) {",
-    "      & $curlExe -fsSL --retry 2 --connect-timeout 15 --max-time 90 -o $prevMsi $asset.browser_download_url",
-    "      if ($LASTEXITCODE -ne 0) { Remove-Item -LiteralPath $prevMsi -Force -ErrorAction SilentlyContinue }",
-    "    } else {",
-    "      Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $prevMsi -TimeoutSec 90",
-    "    }",
-    "    if ((Test-Path $prevMsi) -and ((Get-Item $prevMsi).Length -gt 20MB)) {",
-    "      $downloadedPrev = $true",
-    "      Write-Host \"[verify-e2e] Downloaded $($asset.name) in $([math]::Round($sw.Elapsed.TotalSeconds, 1))s\"",
+    "if (-not $downloadedPrev) {",
+    "  try {",
+    "    $headers = @{ 'User-Agent' = 'LocalMCP-Release-E2E' }",
+    "    if ($env:GITHUB_TOKEN) { $headers['Authorization'] = \"Bearer $($env:GITHUB_TOKEN)\" }",
+    "    $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/ssesweb/local-mcp/releases/latest' -Headers $headers -TimeoutSec 20",
+    "    $asset = $rel.assets | Where-Object { $_.name -match '^LocalMCP-[0-9]+\\.[0-9]+\\.[0-9]+-win-x64\\.msi$' } | Select-Object -First 1",
+    "    if ($asset) {",
+    "      Write-Host \"[verify-e2e] Downloading previous release MSI $($asset.name) ($([math]::Round($asset.size / 1MB, 1)) MB)...\"",
     "      [Console]::Out.Flush()",
+    "      $curlExe = Join-Path $env:SystemRoot 'System32\\curl.exe'",
+    "      if (Test-Path $curlExe) {",
+    "        & $curlExe -fsSL --retry 2 --connect-timeout 15 --max-time 90 -o $prevMsi $asset.browser_download_url",
+    "        if ($LASTEXITCODE -ne 0) { Remove-Item -LiteralPath $prevMsi -Force -ErrorAction SilentlyContinue }",
+    "      } else {",
+    "        Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $prevMsi -TimeoutSec 90",
+    "      }",
+    "      if ((Test-Path $prevMsi) -and ((Get-Item $prevMsi).Length -gt 20MB)) {",
+    "        $downloadedPrev = $true",
+    "        Write-Host \"[verify-e2e] Downloaded $($asset.name) in $([math]::Round($sw.Elapsed.TotalSeconds, 1))s\"",
+    "        [Console]::Out.Flush()",
+    "      }",
     "    }",
+    "  } catch {",
+    "    Write-Host \"[verify-e2e] Previous MSI download skipped ($($_.Exception.Message)); falling back to same-version upgrade seed\"",
+    "    [Console]::Out.Flush()",
     "  }",
-    "} catch {",
-    "  Write-Host \"[verify-e2e] Previous MSI download skipped ($($_.Exception.Message)); falling back to same-version upgrade seed\"",
-    "  [Console]::Out.Flush()",
     "}",
     "$seedMsi = if ($downloadedPrev) { $prevMsi } else { $newMsi }",
     "$sw.Restart()",
@@ -976,7 +1085,12 @@ export function verifyMsiInPlaceUpgradeOnCi(msiPath, expectedVersion) {
       stdio: "inherit",
       windowsHide: true,
       timeout: 480000,
-      env: { ...process.env, __NEW_MSI: msiPath, __EXP_VER: expectedVersion },
+      env: {
+        ...process.env,
+        __NEW_MSI: msiPath,
+        __EXP_VER: expectedVersion,
+        __PREV_MSI_READY: prefetchedPrevMsiPath || "",
+      },
     }
   );
 
@@ -996,6 +1110,12 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
   const expectedVersion = String(process.env.LOCALMCP_BUILD_VERSION || pkg.version || "").trim();
+
+  // Overlap previous release MSI download with all local checks on Windows CI.
+  const prevMsiPromise =
+    opts.platform === "win32" && opts.msi && opts.testMsiUpgrade
+      ? prefetchPreviousReleaseMsi(path.join(os.tmpdir(), `localmcp-prev-ci-${process.pid}.msi`))
+      : Promise.resolve("");
 
   if (opts.appDir) {
     verifyRendererDistIntegrity(opts.appDir, `${opts.platform}-packaged`);
@@ -1029,17 +1149,21 @@ async function main() {
     await verifyMacSilentSwapAndRollback();
   }
   if (opts.platform === "win32") {
-    await verifyWindowsDetachedSurvival();
-    await verifyWindowsUpdaterRelaunchStub();
     verifyLegacyHotUpdateCleanupSafety(opts.appDir);
+    const parallelTasks = [
+      verifyWindowsDetachedSurvival(),
+      verifyWindowsUpdaterRelaunchStub(),
+    ];
     if (opts.portableZip) {
-      verifyWindowsPortableUpdate(opts.portableZip, expectedVersion);
+      parallelTasks.push(verifyWindowsPortableUpdateAsync(opts.portableZip, expectedVersion));
     }
     if (opts.msi) {
       verifyMsiDatabaseTables(opts.msi, expectedVersion);
-      if (opts.testMsiUpgrade) {
-        verifyMsiInPlaceUpgradeOnCi(opts.msi, expectedVersion);
-      }
+    }
+    await Promise.all(parallelTasks);
+    if (opts.msi && opts.testMsiUpgrade) {
+      const prefetchedPrevMsiPath = await prevMsiPromise;
+      verifyMsiInPlaceUpgradeOnCi(opts.msi, expectedVersion, { prefetchedPrevMsiPath });
     }
   }
 }

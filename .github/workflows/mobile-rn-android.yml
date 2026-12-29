@@ -100,7 +100,7 @@ jobs:
           chmod +x mobile-rn/android/gradlew
           cd mobile-rn/android
           if env -u ANDROID_KEYSTORE_PATH -u ANDROID_KEYSTORE_PASSWORD -u ANDROID_KEY_ALIAS -u ANDROID_KEY_PASSWORD \
-            ./gradlew :app:verifyReleaseSigningConfig --no-daemon; then
+            ./gradlew :app:verifyReleaseSigningConfig; then
             echo "Fail-closed signing check failed: verifyReleaseSigningConfig succeeded without ANDROID_KEYSTORE_PATH!" >&2
             exit 1
           fi
@@ -157,7 +157,7 @@ jobs:
           ANDROID_UPDATE_CHANNEL: preview
         run: |
           chmod +x ./gradlew
-          ./gradlew :app:assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon --stacktrace
+          ./gradlew :app:assembleRelease -PreactNativeArchitectures=arm64-v8a --build-cache --stacktrace
 
       - name: Verify APK size (< 100MB), 4 Go sidecars, RN bundle & workspace assets, signature & SHA-256
         env:
@@ -240,5 +240,6 @@ jobs:
         with:
           name: rn-android-apk
           path: release-out/*
+          compression-level: 0
           retention-days: 14
           if-no-files-found: error

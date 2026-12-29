@@ -519,15 +519,24 @@ async function ensureEverythingBinary({
   const asset = getEverythingAssetInfo(platform, arch);
   if (!asset) return null;
 
-  const cacheDir = path.join(rootDir, ".mcp-artifacts", "release-bin", `everything-${EVERYTHING_VERSION}-${platform}-${arch}`);
+  const cacheSubDir = `everything-${EVERYTHING_VERSION}-${platform}-${arch}`;
+  const cacheDir = path.join(rootDir, ".mcp-artifacts", "release-bin", cacheSubDir);
   fs.mkdirSync(cacheDir, { recursive: true });
   const exePath = path.join(cacheDir, "Everything.exe");
   const licensePath = path.join(cacheDir, "everything-LICENSE.txt");
+  const hostCacheKey = path.join(cacheSubDir, "Everything.exe");
   fs.writeFileSync(licensePath, EVERYTHING_LICENSE_TEXT, "utf8");
 
   const sha256Of = (fp) => crypto.createHash("sha256").update(fs.readFileSync(fp)).digest("hex").toLowerCase();
-  if (isValidBinary(exePath) && (!asset.exeSha256 || sha256Of(exePath) === asset.exeSha256)) {
+  if (isValidBinary(exePath, platform, arch) && (!asset.exeSha256 || sha256Of(exePath) === asset.exeSha256)) {
     return { exePath, licensePath };
+  }
+  if (hydrateBinaryFromHostCache(hostCacheKey, exePath, platform, arch)) {
+    if (!asset.exeSha256 || sha256Of(exePath) === asset.exeSha256) {
+      console.log(`[release-bins] Reused cached pinned Everything v${EVERYTHING_VERSION} (${platform}/${arch})`);
+      return { exePath, licensePath };
+    }
+    fs.rmSync(exePath, { force: true });
   }
 
   const archivePath = path.join(cacheDir, asset.filename);
@@ -541,7 +550,7 @@ async function ensureEverythingBinary({
       }
     }
     extractBinaryFromArchive(archivePath, exePath, asset.wantedName);
-    if (!isValidBinary(exePath)) {
+    if (!isValidBinary(exePath, platform, arch)) {
       throw new Error(`Invalid Everything binary at ${exePath}`);
     }
     if (asset.exeSha256) {
@@ -550,6 +559,7 @@ async function ensureEverythingBinary({
         throw new Error(`Everything.exe SHA256 mismatch: expected ${asset.exeSha256}, got ${actualExeSha}`);
       }
     }
+    persistBinaryToHostCache(hostCacheKey, exePath);
   } finally {
     fs.rmSync(archivePath, { force: true });
   }
@@ -670,7 +680,9 @@ function installReproducibleProdDependencies({ rootDir, destDir } = {}) {
     throw new Error(`Missing package-lock.json at ${lockPath}; cannot install reproducible production dependencies.`);
   }
   fs.mkdirSync(destDir, { recursive: true });
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-prod-deps-"));
+  // Stage beside destDir (same filesystem/volume) so renameSync moves node_modules instantaneously.
+  const stageBase = path.dirname(path.resolve(destDir));
+  const tmpDir = fs.mkdtempSync(path.join(stageBase, ".localmcp-prod-deps-"));
   try {
     fs.copyFileSync(rootPkgPath, path.join(tmpDir, "package.json"));
     fs.copyFileSync(lockPath, path.join(tmpDir, "package-lock.json"));
@@ -687,7 +699,7 @@ function installReproducibleProdDependencies({ rootDir, destDir } = {}) {
         fs.copyFileSync(wsPkgPath, path.join(tmpWsDir, "package.json"));
       }
     }
-    execSync("npm ci --omit=dev --workspaces=false --ignore-scripts --no-audit --no-fund", {
+    execSync("npm ci --omit=dev --workspaces=false --ignore-scripts --prefer-offline --no-audit --no-fund", {
       cwd: tmpDir,
       stdio: "inherit",
       windowsHide: true,
@@ -703,7 +715,11 @@ function installReproducibleProdDependencies({ rootDir, destDir } = {}) {
     }
     const destModules = path.join(destDir, "node_modules");
     fs.rmSync(destModules, { recursive: true, force: true });
-    fs.cpSync(srcModules, destModules, { recursive: true });
+    try {
+      fs.renameSync(srcModules, destModules);
+    } catch {
+      fs.cpSync(srcModules, destModules, { recursive: true });
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
   }

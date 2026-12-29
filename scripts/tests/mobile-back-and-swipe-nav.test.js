@@ -549,7 +549,7 @@ def touch_swipe(cdp, x1, y1, x2, y2, steps=10):
 
 with sync_playwright() as p:
     browser = None
-    for ch in ("msedge", "chrome", None):
+    for ch in (None, "msedge", "chrome"):
         try:
             browser = p.chromium.launch(channel=ch, headless=True) if ch else p.chromium.launch(headless=True)
             break

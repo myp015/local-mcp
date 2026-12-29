@@ -460,7 +460,7 @@ ck_name, ck_val = cookie_pair.split("=", 1)
 
 with sync_playwright() as p:
     browser = None
-    for ch in ("msedge", "chrome", None):
+    for ch in (None, "msedge", "chrome"):
         try:
             browser = p.chromium.launch(channel=ch, headless=True) if ch else p.chromium.launch(headless=True)
             break
@@ -806,7 +806,7 @@ def assert_modal_footer_visible(page, vw, vh, label, form_selector="#create-sess
 
 with sync_playwright() as p:
     browser = None
-    for ch in ("msedge", "chrome", None):
+    for ch in (None, "msedge", "chrome"):
         try:
             browser = p.chromium.launch(channel=ch, headless=True) if ch else p.chromium.launch(headless=True)
             break
@@ -1822,7 +1822,7 @@ png_path = png_paths[0]
 
 with sync_playwright() as p:
     browser = None
-    for ch in ("msedge", "chrome", None):
+    for ch in (None, "msedge", "chrome"):
         try:
             browser = p.chromium.launch(channel=ch, headless=True) if ch else p.chromium.launch(headless=True)
             break

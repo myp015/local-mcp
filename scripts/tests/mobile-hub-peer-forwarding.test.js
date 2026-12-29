@@ -877,7 +877,7 @@ MIME_MAP = {
 with sync_playwright() as p:
     browser = None
     launch_args = ["--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessPermissionPrompt"]
-    for ch in ("msedge", "chrome", None):
+    for ch in (None, "msedge", "chrome"):
         try:
             browser = p.chromium.launch(channel=ch, headless=True, args=launch_args) if ch else p.chromium.launch(headless=True, args=launch_args)
             break
@@ -1160,7 +1160,7 @@ MIME_MAP = {
 with sync_playwright() as p:
     browser = None
     launch_args = ["--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessPermissionPrompt"]
-    for ch in ("msedge", "chrome", None):
+    for ch in (None, "msedge", "chrome"):
         try:
             browser = p.chromium.launch(channel=ch, headless=True, args=launch_args) if ch else p.chromium.launch(headless=True, args=launch_args)
             break

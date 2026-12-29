@@ -87,7 +87,7 @@ jobs:
           node-version: "24"
           cache: npm
       - name: Install dependencies (skip Electron binary download)
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
       - name: Build Desktop UI & Web UI bundle
         run: |
           npm run desktop:ui
@@ -102,6 +102,7 @@ jobs:
             desktop/renderer-dist
             src/ui/public-dist
           include-hidden-files: true
+          compression-level: 0
           retention-days: 1
           if-no-files-found: error
 
@@ -122,7 +123,7 @@ jobs:
           name: ui-bundles
           path: .
       - name: Install dependencies (for checks)
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
       - name: Check syntax & version consistency
         run: npm run check
       - name: Prepare CLI package
@@ -146,15 +147,61 @@ jobs:
         with:
           name: release-npm
           path: npm-out/*.tgz
+          compression-level: 0
           retention-days: 14
           if-no-files-found: error
 
-  build-windows:
+  test-windows-fast:
     needs: [preflight, build-ui]
     if: ${{ github.ref != 'refs/heads/preview' && !(startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')) && !(github.event_name == 'workflow_dispatch' && inputs.aliases_only == true) }}
-    name: Build & E2E-Verify Windows x64 (MSI & Portable)
+    name: Windows Fast Unit & Check
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 20
+    env:
+      LOCALMCP_TEST_POOL: "fast"
+    steps:
+      - name: Disable CRLF conversion on Windows for cross-OS UI digest parity
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download prebuilt UI bundles
+        uses: actions/download-artifact@v8
+        with:
+          name: ui-bundles
+          path: .
+
+      - name: Check syntax and run fast Node unit tests
+        run: |
+          npm run check
+          npm test
+
+  test-windows-browser:
+    needs: [preflight, build-ui]
+    if: ${{ (inputs.run_full_e2e == true || (github.event_name == 'push' && github.ref_type == 'tag')) && github.ref != 'refs/heads/preview' && !(startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')) && !(github.event_name == 'workflow_dispatch' && inputs.aliases_only == true) }}
+    name: Windows Browser & Electron E2E (${{ matrix.shard }})
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      LOCALMCP_TEST_POOL: "browser"
+      LOCALMCP_TEST_BROWSER_CONCURRENCY: "1"
+      LOCALMCP_TEST_SHARD: ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
     steps:
       - name: Disable CRLF conversion on Windows for cross-OS UI digest parity
         run: git config --global core.autocrlf false
@@ -169,23 +216,26 @@ jobs:
           cache: npm
 
       - name: Setup Python
-        if: ${{ inputs.run_full_e2e == true || (github.event_name == 'push' && github.ref_type == 'tag') }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      - name: Cache pip wheels for Python Playwright
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/pip/Cache
+          key: pip-playwright-1.66.1-${{ runner.os }}-py312
+
       - name: Install Python Playwright
-        if: ${{ inputs.run_full_e2e == true || (github.event_name == 'push' && github.ref_type == 'tag') }}
-        run: python -m pip install playwright==1.66.1
+        run: python -m pip install --disable-pip-version-check --no-input playwright==1.66.1
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Resolve Playwright browser cache key
         id: pw-meta
-        if: ${{ inputs.run_full_e2e == true || (github.event_name == 'push' && github.ref_type == 'tag') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -198,7 +248,6 @@ jobs:
 
       - name: Cache Playwright browsers
         id: pw-cache
-        if: ${{ inputs.run_full_e2e == true || (github.event_name == 'push' && github.ref_type == 'tag') }}
         uses: actions/cache@v4
         with:
           path: ~/AppData/Local/ms-playwright
@@ -207,7 +256,7 @@ jobs:
             playwright-${{ runner.os }}-
 
       - name: Install Playwright Chromium
-        if: ${{ (inputs.run_full_e2e == true || (github.event_name == 'push' && github.ref_type == 'tag')) && steps.pw-cache.outputs.cache-hit != 'true' }}
+        if: steps.pw-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -222,13 +271,48 @@ jobs:
           name: ui-bundles
           path: .
 
-      - name: Check syntax and run unit tests
+      - name: Run sharded Windows browser & Electron E2E pool
+        run: npm test
+
+  build-windows:
+    needs: [preflight, build-ui]
+    if: ${{ github.ref != 'refs/heads/preview' && !(startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')) && !(github.event_name == 'workflow_dispatch' && inputs.aliases_only == true) }}
+    name: Build & E2E-Verify Windows x64 (MSI & Portable)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Disable CRLF conversion on Windows for cross-OS UI digest parity
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Cache pinned release runtime binaries and electron-builder toolset
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/local-mcp-release-bin
+            ~/AppData/Local/electron-builder/Cache
+          key: win-release-bins-${{ hashFiles('desktop/build/release-bins.cjs', 'package-lock.json') }}
+          restore-keys: |
+            win-release-bins-
+
+      - name: Install dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund
         env:
-          LOCALMCP_TEST_BROWSER_CONCURRENCY: "1"
-          LOCALMCP_TEST_POOL: ${{ (inputs.run_full_e2e == true || (github.event_name == 'push' && github.ref_type == 'tag')) && 'all' || 'fast' }}
-        run: |
-          npm run check
-          npm test
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download prebuilt UI bundles
+        uses: actions/download-artifact@v8
+        with:
+          name: ui-bundles
+          path: .
 
       - name: Build Windows MSI and Portable ZIP
         run: npm run desktop:release -- --skip-ui
@@ -300,8 +384,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path "release-out" | Out-Null
           Copy-Item $setupPath -Destination "release-out/"
           Copy-Item $zipPath -Destination "release-out/"
-          Copy-Item $setupPath -Destination "release-out/LocalMCP-win-x64.msi"
-          Copy-Item $zipPath -Destination "release-out/LocalMCP-win-x64-portable.zip"
           node scripts/pack-app-delta.mjs --app-dir (Join-Path $unpackedDir "resources\app") --out-dir "release-out"
           $hashes = Get-FileHash "release-out/*" -Algorithm SHA256
           $hashes | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content "release-out/SHA256SUMS-win.txt" -Encoding UTF8
@@ -312,6 +394,7 @@ jobs:
         with:
           name: release-windows
           path: release-out/*
+          compression-level: 0
           retention-days: 14
           if-no-files-found: error
 
@@ -338,15 +421,19 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Setup Python (self-hosted virtualenv)
+      - name: Setup Python (persistent self-hosted virtualenv)
         if: ${{ (inputs.run_full_e2e == true || (github.event_name == 'push' && github.ref_type == 'tag')) && runner.environment == 'self-hosted' }}
         run: |
           set -euo pipefail
           PY_BIN="$(command -v python3 || command -v /opt/homebrew/bin/python3 || command -v /usr/local/bin/python3)"
           test -n "$PY_BIN"
-          VENV_DIR="${{ runner.temp }}/localmcp-py-venv"
-          rm -rf "$VENV_DIR"
-          "$PY_BIN" -m venv "$VENV_DIR"
+          VENV_DIR="${HOME}/.cache/localmcp-py-venv-1.66.1"
+          if ! "${VENV_DIR}/bin/python3" -c "import playwright" >/dev/null 2>&1; then
+            rm -rf "$VENV_DIR"
+            mkdir -p "$(dirname "$VENV_DIR")"
+            "$PY_BIN" -m venv "$VENV_DIR"
+            "${VENV_DIR}/bin/python3" -m pip install --disable-pip-version-check --no-input playwright==1.66.1
+          fi
           echo "${VENV_DIR}/bin" >> "$GITHUB_PATH"
 
       - name: Setup Python
@@ -356,11 +443,11 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python Playwright
-        if: ${{ inputs.run_full_e2e == true || (github.event_name == 'push' && github.ref_type == 'tag') }}
-        run: python3 -m pip install playwright==1.66.1
+        if: ${{ (inputs.run_full_e2e == true || (github.event_name == 'push' && github.ref_type == 'tag')) && runner.environment != 'self-hosted' }}
+        run: python3 -m pip install --disable-pip-version-check --no-input playwright==1.66.1
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -496,7 +583,6 @@ jobs:
 
           mkdir -p release-out
           cp "$DMG_PATH" "$ZIP_PATH" release-out/
-          cp "$DMG_PATH" "release-out/LocalMCP-mac-arm64.dmg"
           (cd release-out && shasum -a 256 LocalMCP-* > SHA256SUMS-mac.txt)
           cat release-out/SHA256SUMS-mac.txt
 
@@ -505,6 +591,7 @@ jobs:
         with:
           name: release-macos
           path: release-out/*
+          compression-level: 0
           retention-days: 14
           if-no-files-found: error
 
@@ -532,7 +619,7 @@ jobs:
 
       - name: Install Node dependencies & sync embedded web assets
         run: |
-          npm ci
+          npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
           node scripts/sync-android-assets.mjs --no-build
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -547,6 +634,18 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: "1.27.x"
+          cache: true
+          cache-dependency-path: |
+            tools/mobile-node/go.sum
+            tools/tsfunnel/go.sum
+
+      - name: Cache Android node sidecars (SHA-256 verified before reuse)
+        uses: actions/cache@v4
+        with:
+          path: dist-android-sidecars
+          key: android-sidecars-${{ runner.os }}-${{ hashFiles('scripts/build-android-node-sidecars.mjs', 'tools/mobile-node/**', 'tools/tsfunnel/**') }}
+          restore-keys: |
+            android-sidecars-${{ runner.os }}-
 
       - name: Build & verify Android node Go sidecars (arm64-v8a)
         run: node scripts/build-android-node-sidecars.mjs
@@ -618,12 +717,10 @@ jobs:
             echo "Release APK not found at ${RAW_APK}" >&2
             exit 1
           fi
-          OUT_APK="release-out/LocalMCP-android.apk"
           VER_APK="release-out/LocalMCP-${VER}-android.apk"
-          cp "${RAW_APK}" "${OUT_APK}"
           cp "${RAW_APK}" "${VER_APK}"
 
-          SIZE_BYTES=$(stat -c%s "${OUT_APK}")
+          SIZE_BYTES=$(stat -c%s "${VER_APK}")
           MAX_BYTES=$((80 * 1024 * 1024))
           if [ "${SIZE_BYTES}" -ge "${MAX_BYTES}" ]; then
             echo "APK size gate failed: ${SIZE_BYTES} bytes >= ${MAX_BYTES} bytes (80 MB)" >&2
@@ -635,7 +732,7 @@ jobs:
             echo "apksigner not found under Android SDK build-tools" >&2
             exit 1
           fi
-          CERT_OUT=$("${APKSIGNER}" verify --print-certs "${OUT_APK}")
+          CERT_OUT=$("${APKSIGNER}" verify --print-certs "${VER_APK}")
           echo "${CERT_OUT}"
           if [ "${SIGNING_MODE}" = "ci-secret" ]; then
             EXPECTED_FP=$(node -e "import('./src/core/assetlinks.js').then(m => console.log(m.ANDROID_APP_SHA256_CERT_FINGERPRINTS[0].replace(/:/g, '').toLowerCase()))")
@@ -645,14 +742,14 @@ jobs:
             fi
           fi
 
-          (cd release-out && sha256sum "LocalMCP-${VER}-android.apk" "LocalMCP-android.apk" > SHA256SUMS-android.txt)
+          (cd release-out && sha256sum "LocalMCP-${VER}-android.apk" > SHA256SUMS-android.txt)
           cat release-out/SHA256SUMS-android.txt
 
           node scripts/generate-android-version.mjs \
             --channel stable \
             --version-code "${VER_CODE}" \
             --version-name "${VER}" \
-            --apk "${OUT_APK}" \
+            --apk "${VER_APK}" \
             --apk-name "LocalMCP-android.apk" \
             --download-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/v${VER}/LocalMCP-android.apk" \
             --notes-json "version.json" \
@@ -661,7 +758,7 @@ jobs:
             --verify \
             --channel stable \
             --manifest "release-out/android-version.json" \
-            --apk "${OUT_APK}"
+            --apk "${VER_APK}"
           cat release-out/android-version.json
 
       - name: Clean up temporary signing keystore
@@ -673,6 +770,7 @@ jobs:
         with:
           name: release-android
           path: release-out/*
+          compression-level: 0
           retention-days: 14
           if-no-files-found: error
 
@@ -687,8 +785,26 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-      - run: sudo apt-get update && sudo apt-get install -y xz-utils
-      - run: npm ci
+      - name: Cache pinned release runtime binaries and electron-builder toolset
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/local-mcp-release-bin
+            ~/.cache/electron-builder
+          key: linux-release-bins-${{ hashFiles('desktop/build/release-bins.cjs', 'package-lock.json') }}
+          restore-keys: |
+            linux-release-bins-
+      - name: Install missing Linux packaging and verification tools
+        run: |
+          MISSING=""
+          command -v xz >/dev/null 2>&1 || MISSING="${MISSING} xz-utils"
+          command -v xvfb-run >/dev/null 2>&1 || MISSING="${MISSING} xvfb"
+          command -v xauth >/dev/null 2>&1 || MISSING="${MISSING} xauth"
+          if [ -n "$MISSING" ]; then
+            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get update
+            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${MISSING}
+          fi
+      - run: npm ci --prefer-offline --no-audit --no-fund
       - name: Download prebuilt UI bundles
         uses: actions/download-artifact@v8
         with:
@@ -707,23 +823,21 @@ jobs:
             file="LocalMCP-${VER}-linux-x64.${ext}"
             test -s "dist-release/${file}"
             cp "dist-release/${file}" release-out/
-            cp "dist-release/${file}" "release-out/LocalMCP-linux-x64.${ext}"
           done
           dpkg-deb --info "release-out/LocalMCP-${VER}-linux-x64.deb"
           (cd release-out && sha256sum LocalMCP-* > SHA256SUMS-linux.txt && sha256sum -c SHA256SUMS-linux.txt)
-          sudo apt-get update
-          sudo apt-get install -y xvfb xauth
           bash scripts/verify-linux-release.sh "release-out/LocalMCP-${VER}-linux-x64.AppImage" "release-out/LocalMCP-${VER}-linux-x64.deb" "$VER"
       - uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: release-out/*
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
 
   publish-release:
-    needs: [pack-npm, build-windows, build-macos, build-android, build-linux]
-    if: ${{ github.ref != 'refs/heads/preview' && !(startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')) && !(github.event_name == 'workflow_dispatch' && inputs.aliases_only == true) && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)) }}
+    needs: [pack-npm, test-windows-fast, test-windows-browser, build-windows, build-macos, build-android, build-linux]
+    if: ${{ always() && needs.pack-npm.result == 'success' && needs.test-windows-fast.result == 'success' && (((inputs.run_full_e2e == true || (github.event_name == 'push' && github.ref_type == 'tag')) && needs.test-windows-browser.result == 'success') || (!(inputs.run_full_e2e == true || (github.event_name == 'push' && github.ref_type == 'tag')) && needs.test-windows-browser.result == 'skipped')) && needs.build-windows.result == 'success' && needs.build-macos.result == 'success' && needs.build-android.result == 'success' && needs.build-linux.result == 'success' && github.ref != 'refs/heads/preview' && !(startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')) && !(github.event_name == 'workflow_dispatch' && inputs.aliases_only == true) && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)) }}
     name: Atomic Publish (GitHub Release + Merged Checksums + npm)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -761,25 +875,68 @@ jobs:
           fi
 
           mkdir -p publish-assets
-          cp verified-artifacts/release-windows/* publish-assets/
-          cp verified-artifacts/release-macos/* publish-assets/
-          cp verified-artifacts/release-android/* publish-assets/
-          cp verified-artifacts/release-linux/* publish-assets/
+          ln verified-artifacts/release-windows/* publish-assets/
+          ln verified-artifacts/release-macos/* publish-assets/
+          ln verified-artifacts/release-android/* publish-assets/
+          ln verified-artifacts/release-linux/* publish-assets/
+
+          # Recreate unversioned latest-download aliases via hardlinks (zero duplicate runner upload bandwidth).
+          ln "publish-assets/LocalMCP-${PKG_VER}-win-x64.msi" "publish-assets/LocalMCP-win-x64.msi"
+          ln "publish-assets/LocalMCP-${PKG_VER}-win-x64-portable.zip" "publish-assets/LocalMCP-win-x64-portable.zip"
+          ln "publish-assets/LocalMCP-${PKG_VER}-mac-arm64.dmg" "publish-assets/LocalMCP-mac-arm64.dmg"
+          ln "publish-assets/LocalMCP-${PKG_VER}-android.apk" "publish-assets/LocalMCP-android.apk"
+          ln "publish-assets/LocalMCP-${PKG_VER}-linux-x64.AppImage" "publish-assets/LocalMCP-linux-x64.AppImage"
+          ln "publish-assets/LocalMCP-${PKG_VER}-linux-x64.deb" "publish-assets/LocalMCP-linux-x64.deb"
 
           cat publish-assets/SHA256SUMS-win.txt publish-assets/SHA256SUMS-mac.txt publish-assets/SHA256SUMS-android.txt publish-assets/SHA256SUMS-linux.txt \
             | tr -d '\r' \
             | awk 'NF >= 2 && !seen[$2]++ { print $1 "  " $2 }' \
-            | sort -k2 > publish-assets/SHA256SUMS.txt
+            | sort -k2 > publish-assets/SHA256SUMS-canonical.txt
           rm -f publish-assets/SHA256SUMS-win.txt publish-assets/SHA256SUMS-mac.txt publish-assets/SHA256SUMS-android.txt publish-assets/SHA256SUMS-linux.txt
+
+          PKG_VER="${PKG_VER}" node -e '
+            const fs = require("node:fs");
+            const ver = process.env.PKG_VER;
+            const pairs = [
+              [`LocalMCP-${ver}-win-x64.msi`, "LocalMCP-win-x64.msi"],
+              [`LocalMCP-${ver}-win-x64-portable.zip`, "LocalMCP-win-x64-portable.zip"],
+              [`LocalMCP-${ver}-mac-arm64.dmg`, "LocalMCP-mac-arm64.dmg"],
+              [`LocalMCP-${ver}-android.apk`, "LocalMCP-android.apk"],
+              [`LocalMCP-${ver}-linux-x64.AppImage`, "LocalMCP-linux-x64.AppImage"],
+              [`LocalMCP-${ver}-linux-x64.deb`, "LocalMCP-linux-x64.deb"],
+            ];
+            const map = new Map();
+            for (const raw of fs.readFileSync("publish-assets/SHA256SUMS-canonical.txt", "utf8").split(/\r?\n/)) {
+              const m = raw.trim().match(/^([0-9a-f]{64})\s+(.+)$/i);
+              if (m) map.set(m[2].trim(), m[1].toLowerCase());
+            }
+            for (const [canon, alias] of pairs) {
+              const h = map.get(canon);
+              if (!h) throw new Error(`Missing canonical checksum for ${canon}`);
+              map.set(alias, h);
+            }
+            const lines = Array.from(map.entries())
+              .sort((a, b) => a[0].localeCompare(b[0]))
+              .map(([name, hash]) => `${hash}  ${name}`);
+            fs.writeFileSync("publish-assets/SHA256SUMS.txt", lines.join("\n") + "\n", "utf8");
+          '
           cat publish-assets/SHA256SUMS.txt
 
           (
             cd publish-assets
-            sha256sum -c SHA256SUMS.txt
+            sha256sum -c SHA256SUMS-canonical.txt
+            test "LocalMCP-${PKG_VER}-win-x64.msi" -ef "LocalMCP-win-x64.msi"
+            test "LocalMCP-${PKG_VER}-win-x64-portable.zip" -ef "LocalMCP-win-x64-portable.zip"
+            test "LocalMCP-${PKG_VER}-mac-arm64.dmg" -ef "LocalMCP-mac-arm64.dmg"
+            test "LocalMCP-${PKG_VER}-android.apk" -ef "LocalMCP-android.apk"
+            test "LocalMCP-${PKG_VER}-linux-x64.AppImage" -ef "LocalMCP-linux-x64.AppImage"
+            test "LocalMCP-${PKG_VER}-linux-x64.deb" -ef "LocalMCP-linux-x64.deb"
             for f in LocalMCP-*; do
               grep -Eq "^[0-9a-f]{64}  ${f}$" SHA256SUMS.txt || { echo "Missing checksum entry for $f" >&2; exit 1; }
             done
           )
+          rm -f publish-assets/SHA256SUMS-canonical.txt
+
           node scripts/generate-android-version.mjs \
             --verify \
             --channel stable \
@@ -791,14 +948,39 @@ jobs:
             --sums "publish-assets/SHA256SUMS.txt" \
             --out "release-notes.md"
 
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" publish-assets/* --clobber
-            gh release edit "$TAG_NAME" --title "LocalMCP ${TAG_NAME}" --notes-file "release-notes.md" --draft=false --latest
-          else
-            gh release create "$TAG_NAME" publish-assets/* --title "LocalMCP ${TAG_NAME}" --notes-file "release-notes.md" --latest
-          fi
+          node scripts/gh-release-upload.mjs \
+            --tag "$TAG_NAME" \
+            --title "LocalMCP ${TAG_NAME}" \
+            --notes-file "release-notes.md" \
+            --assets-dir publish-assets \
+            --latest \
+            --concurrency 6
 
           node scripts/prune-old-releases.mjs --apply --active-version "$PKG_VER"
+
+      - name: Publish verified CLI tarball to npm (before R2 sync so npm propagates in parallel)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TGZ_PATH="$(ls verified-artifacts/release-npm/*.tgz | head -n 1)"
+          test -f "$TGZ_PATH"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          # Query the package packument (HTTP 200) instead of /<pkg>/<ver> to avoid 404 CDN negative-cache poisoning.
+          PUBLISHED="$(PKG_VER="${PKG_VER}" npm view localmcp-cli versions --json 2>/dev/null | node -e '
+            try {
+              const raw = require("node:fs").readFileSync(0, "utf8").trim();
+              const list = raw ? JSON.parse(raw) : [];
+              const arr = Array.isArray(list) ? list : [list];
+              console.log(arr.includes(process.env.PKG_VER) ? "true" : "false");
+            } catch {
+              console.log("false");
+            }
+          ' || echo "false")"
+          if [ "$PUBLISHED" = "true" ]; then
+            echo "localmcp-cli@${PKG_VER} is already published on npm; skipping publish."
+            exit 0
+          fi
+          npm publish "$TGZ_PATH" --provenance --access public
 
       - name: Sync latest stable release to Cloudflare R2 mirror (dl.localmcp.net)
         env:
@@ -875,19 +1057,6 @@ jobs:
             --sums publish-assets/SHA256SUMS.txt \
             --notes-file release-notes.md \
             --commit-sha "${GITHUB_SHA}"
-
-      - name: Publish verified CLI tarball to npm
-        shell: bash
-        run: |
-          set -euo pipefail
-          TGZ_PATH="$(ls verified-artifacts/release-npm/*.tgz | head -n 1)"
-          test -f "$TGZ_PATH"
-          PKG_VER="$(node -p "require('./package.json').version")"
-          if npm view "localmcp-cli@${PKG_VER}" version >/dev/null 2>&1; then
-            echo "localmcp-cli@${PKG_VER} is already published on npm; skipping publish."
-            exit 0
-          fi
-          npm publish "$TGZ_PATH" --provenance --access public
 
   publish-mcp-registry:
     needs: [publish-release]
@@ -1001,7 +1170,17 @@ jobs:
             exit 1
           fi
 
-          if npm view "localmcp-cli@${PREVIEW_VERSION}" version >/dev/null 2>&1; then
+          PUBLISHED="$(PREVIEW_VERSION="${PREVIEW_VERSION}" npm view localmcp-cli versions --json 2>/dev/null | node -e '
+            try {
+              const raw = require("node:fs").readFileSync(0, "utf8").trim();
+              const list = raw ? JSON.parse(raw) : [];
+              const arr = Array.isArray(list) ? list : [list];
+              console.log(arr.includes(process.env.PREVIEW_VERSION) ? "true" : "false");
+            } catch {
+              console.log("false");
+            }
+          ' || echo "false")"
+          if [ "$PUBLISHED" = "true" ]; then
             echo "localmcp-cli@${PREVIEW_VERSION} is already published on npm; skipping publish."
           elif [ -n "${NPM_TOKEN:-}" ]; then
             TMP_NPMRC="$(mktemp)"
@@ -1013,7 +1192,7 @@ jobs:
           fi
 
           PROPAGATED=0
-          for attempt in 1 2 3 4 5 6; do
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
             DIST_TAGS="$(npm dist-tag ls localmcp-cli 2>/dev/null || true)"
             if echo "$DIST_TAGS" | grep -Eq '^latest:.*-(alpha|beta|rc|preview)\.'; then
               echo "CRITICAL SAFETY FAILURE: latest dist-tag points to a prerelease version!" >&2
@@ -1025,8 +1204,8 @@ jobs:
               PROPAGATED=1
               break
             fi
-            echo "Waiting for npm registry propagation of preview: ${PREVIEW_VERSION} (attempt ${attempt}/6)..."
-            sleep 10
+            echo "Waiting for npm registry propagation of preview: ${PREVIEW_VERSION} (attempt ${attempt}/10)..."
+            sleep 3
           done
           if [ "$PROPAGATED" != "1" ]; then
             echo "npm publish succeeded with --tag preview; registry async processing is still propagating."

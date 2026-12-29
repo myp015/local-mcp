@@ -288,39 +288,42 @@ async function main() {
 
     const bundledBinaries = [];
 
-    const cfSrc = await ensureCloudflaredBinary({ rootDir: ROOT_DIR, platform: "linux", arch: opts.arch });
+    const [cfSrc, frpcSrc, tsfSrc, cuaBins] = await Promise.all([
+      ensureCloudflaredBinary({ rootDir: ROOT_DIR, platform: "linux", arch: opts.arch }),
+      ensureReleaseFrpcBinary({ rootDir: ROOT_DIR, platform: "linux", arch: opts.arch }),
+      opts.skipTsfunnel
+        ? Promise.resolve(null)
+        : ensureReleaseTsfunnelBinary({ rootDir: ROOT_DIR, platform: "linux", arch: opts.arch }).catch((err) => {
+            console.warn(`[linux-release] Warning: skipping localmcp-tsfunnel (${err?.message || err})`);
+            return null;
+          }),
+      opts.skipCua
+        ? Promise.resolve([])
+        : ensureCuaDriverBinaries({ rootDir: ROOT_DIR, platform: "linux", arch: opts.arch }).catch((err) => {
+            console.warn(`[linux-release] Warning: skipping cua-driver (${err?.message || err})`);
+            return [];
+          }),
+    ]);
+
     copyFileChecked(cfSrc, path.join(binDir, "cloudflared"));
     fs.chmodSync(path.join(binDir, "cloudflared"), 0o755);
     bundledBinaries.push("cloudflared");
 
-    const frpcSrc = await ensureReleaseFrpcBinary({ rootDir: ROOT_DIR, platform: "linux", arch: opts.arch });
     copyFileChecked(frpcSrc, path.join(binDir, "frpc"));
     fs.chmodSync(path.join(binDir, "frpc"), 0o755);
     bundledBinaries.push("frpc");
 
-    if (!opts.skipTsfunnel) {
-      try {
-        const tsfSrc = await ensureReleaseTsfunnelBinary({ rootDir: ROOT_DIR, platform: "linux", arch: opts.arch });
-        copyFileChecked(tsfSrc, path.join(binDir, "localmcp-tsfunnel"));
-        fs.chmodSync(path.join(binDir, "localmcp-tsfunnel"), 0o755);
-        bundledBinaries.push("localmcp-tsfunnel");
-      } catch (err) {
-        console.warn(`[linux-release] Warning: skipping localmcp-tsfunnel (${err?.message || err})`);
-      }
+    if (tsfSrc) {
+      copyFileChecked(tsfSrc, path.join(binDir, "localmcp-tsfunnel"));
+      fs.chmodSync(path.join(binDir, "localmcp-tsfunnel"), 0o755);
+      bundledBinaries.push("localmcp-tsfunnel");
     }
 
-    if (!opts.skipCua) {
-      try {
-        const cuaBins = await ensureCuaDriverBinaries({ rootDir: ROOT_DIR, platform: "linux", arch: opts.arch });
-        for (const item of cuaBins) {
-          copyFileChecked(item.full, path.join(binDir, item.name));
-          fs.chmodSync(path.join(binDir, item.name), 0o755);
-          if (!bundledBinaries.includes(item.name)) {
-            bundledBinaries.push(item.name);
-          }
-        }
-      } catch (err) {
-        console.warn(`[linux-release] Warning: skipping cua-driver (${err?.message || err})`);
+    for (const item of cuaBins || []) {
+      copyFileChecked(item.full, path.join(binDir, item.name));
+      fs.chmodSync(path.join(binDir, item.name), 0o755);
+      if (!bundledBinaries.includes(item.name)) {
+        bundledBinaries.push(item.name);
       }
     }
 

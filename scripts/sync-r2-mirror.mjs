@@ -344,14 +344,20 @@ export function createR2Client({
       throw new Error(`CreateMultipartUpload ${key} missing UploadId`);
     }
     const uploadId = decodeXmlEntities(uploadIdM[1]);
-    const parts = [];
+    const partSpecs = [];
+    for (let offset = 0, partNumber = 1; offset < fileSize; offset += MULTIPART_PART_BYTES, partNumber += 1) {
+      partSpecs.push({
+        partNumber,
+        offset,
+        chunkLen: Math.min(MULTIPART_PART_BYTES, fileSize - offset),
+      });
+    }
+    const parts = new Array(partSpecs.length);
+    const partConcurrency = Math.max(1, Math.min(6, Number(process.env.LOCALMCP_R2_PART_CONCURRENCY || 4) || 4));
 
     const fh = await fsp.open(filePath, "r");
     try {
-      let offset = 0;
-      let partNumber = 1;
-      while (offset < fileSize) {
-        const chunkLen = Math.min(MULTIPART_PART_BYTES, fileSize - offset);
+      await runPool(partSpecs, partConcurrency, async ({ partNumber, offset, chunkLen }) => {
         const buf = Buffer.allocUnsafe(chunkLen);
         let filled = 0;
         while (filled < chunkLen) {
@@ -378,10 +384,8 @@ export function createR2Client({
         if (!etag) {
           throw new Error(`UploadPart ${key} #${partNumber} missing ETag`);
         }
-        parts.push({ partNumber, etag });
-        offset += filled;
-        partNumber += 1;
-      }
+        parts[partNumber - 1] = { partNumber, etag };
+      });
 
       const completeXml = [
         "<CompleteMultipartUpload>",
@@ -794,6 +798,8 @@ export function sortUploadEntriesForZeroDowntime(entries = []) {
   return [...entries].sort((a, b) => {
     const diff = rank(a.key) - rank(b.key);
     if (diff !== 0) return diff;
+    const sizeDiff = (Number(b.size) || 0) - (Number(a.size) || 0);
+    if (sizeDiff !== 0) return sizeDiff;
     return String(a.key).localeCompare(String(b.key));
   });
 }
@@ -1232,7 +1238,7 @@ function getUploadTierRank(key) {
 }
 
 async function runPool(items, concurrency, worker) {
-  const limit = Math.max(1, Math.min(8, Number(concurrency) || 1));
+  const limit = Math.max(1, Math.min(12, Number(concurrency) || 1));
   let idx = 0;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
     while (true) {
@@ -1252,7 +1258,7 @@ export async function runR2MirrorSync({
   previewEntries = [],
   previewManifest = null,
   dryRun = false,
-  concurrency = 3,
+  concurrency = 6,
   cacheDir = "",
   githubToken = "",
   fetchImpl = globalThis.fetch,
@@ -1377,7 +1383,12 @@ export async function runR2MirrorSync({
 
     for (const tier of orderedTiers) {
       const tierEntries = byTier.get(tier);
-      const tierConcurrency = tier <= 1 ? concurrency : 1;
+      const tierConcurrency =
+        tier === 1
+          ? Math.max(concurrency, 8)
+          : tier === 0
+            ? concurrency
+            : Math.max(1, Math.min(concurrency, 6));
       await runPool(tierEntries, tierConcurrency, async (entry) => {
         const expectedCache = resolveCacheControlForKey(entry.key);
         const shaKey = entry.sha256 ? entry.sha256.toLowerCase() : "";
@@ -1461,11 +1472,12 @@ export async function runR2MirrorSync({
     }
 
     const deleted = [];
-    for (const delKey of keysToDelete) {
+    await runPool(keysToDelete, 8, async (delKey) => {
       await client.deleteObject(delKey);
       deleted.push(delKey);
       log(`[r2-mirror] PRUNED: ${delKey}`);
-    }
+    });
+    deleted.sort();
 
     return {
       ok: true,
@@ -1748,7 +1760,7 @@ async function main() {
   const dryRun = isBoolFlag(args["dry-run"]);
   const fromGitHub = isBoolFlag(args["from-github"]);
   const useCfCli = isBoolFlag(args["use-cf-cli"]);
-  const concurrency = Math.max(1, Math.min(8, Number(args.concurrency || 3) || 3));
+  const concurrency = Math.max(1, Math.min(12, Number(args.concurrency || 6) || 6));
   const cacheDir = String(args["cache-dir"] || "").trim();
   const repo = String(args.repo || process.env.GITHUB_REPOSITORY || DEFAULT_REPO).trim();
   const githubToken = resolveGitHubToken();

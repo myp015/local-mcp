@@ -480,7 +480,7 @@ origin = sys.argv[1]
 secret = sys.argv[2]
 
 def launch_browser(p):
-    for ch in ("msedge", "chrome", None):
+    for ch in (None, "msedge", "chrome"):
         try:
             if ch:
                 return p.chromium.launch(channel=ch, headless=True)

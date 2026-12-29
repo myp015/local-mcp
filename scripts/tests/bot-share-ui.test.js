@@ -148,7 +148,7 @@ test("bot share modal enforces risk acknowledgement, creates/revokes shares, and
   assert.equal(botRes.status, 201);
   const botId = (await botRes.json()).bot.botId;
 
-  for (const channel of ["msedge", "chrome", undefined]) {
+  for (const channel of [undefined, "msedge", "chrome"]) {
     try { browser = await chromium.launch({ ...(channel ? { channel } : {}), headless: true }); break; } catch {}
   }
   if (!browser) return skipOrFailPlaywright(t, "Chromium is unavailable");

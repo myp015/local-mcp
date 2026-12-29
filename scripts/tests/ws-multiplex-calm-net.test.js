@@ -557,7 +557,7 @@ def get_json(url):
 
 with sync_playwright() as p:
     browser = None
-    for ch in ("msedge", "chrome", None):
+    for ch in (None, "msedge", "chrome"):
         try:
             browser = p.chromium.launch(channel=ch, headless=True) if ch else p.chromium.launch(headless=True)
             break
@@ -809,7 +809,7 @@ def get_json(url):
 
 with sync_playwright() as p:
     browser = None
-    for ch in ("msedge", "chrome", None):
+    for ch in (None, "msedge", "chrome"):
         try:
             browser = p.chromium.launch(channel=ch, headless=True) if ch else p.chromium.launch(headless=True)
             break

@@ -227,9 +227,21 @@ jobs:
                 echo "Refusing to reuse already-published tag v${PREVIEW_VER} (points to ${EXISTING_TAG_SHA}, current ${GITHUB_SHA}); increment .N+1 instead." >&2
                 exit 1
               fi
-              if [ "$RUN_NPM" = "true" ] && npm view "localmcp-cli@${PREVIEW_VER}" version >/dev/null 2>&1; then
-                echo "Refusing to reuse already-published npm version localmcp-cli@${PREVIEW_VER}; increment .N+1 instead." >&2
-                exit 1
+              if [ "$RUN_NPM" = "true" ]; then
+                EXISTING_NPM="$(PREVIEW_VER="${PREVIEW_VER}" npm view localmcp-cli versions --json 2>/dev/null | node -e '
+                  try {
+                    const raw = require("node:fs").readFileSync(0, "utf8").trim();
+                    const list = raw ? JSON.parse(raw) : [];
+                    const arr = Array.isArray(list) ? list : [list];
+                    console.log(arr.includes(process.env.PREVIEW_VER) ? "true" : "false");
+                  } catch {
+                    console.log("false");
+                  }
+                ' || echo "false")"
+                if [ "$EXISTING_NPM" = "true" ]; then
+                  echo "Refusing to reuse already-published npm version localmcp-cli@${PREVIEW_VER}; increment .N+1 instead." >&2
+                  exit 1
+                fi
               fi
             fi
           else
@@ -329,7 +341,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies (skip Electron binary download)
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -347,6 +359,7 @@ jobs:
             desktop/renderer-dist
             src/ui/public-dist
           include-hidden-files: true
+          compression-level: 0
           retention-days: 1
           if-no-files-found: error
 
@@ -578,6 +591,7 @@ jobs:
         with:
           name: preview-android
           path: release-out/*
+          compression-level: 0
           retention-days: 14
           if-no-files-found: error
 
@@ -604,7 +618,7 @@ jobs:
           path: .
 
       - name: Install dependencies (for CLI pack metadata)
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
 
       - name: Prepare CLI package with dynamic preview version
         id: cli
@@ -647,15 +661,16 @@ jobs:
         with:
           name: preview-npm
           path: npm-out/*.tgz
+          compression-level: 0
           retention-days: 14
           if-no-files-found: error
 
-  build-windows:
+  test-windows-preview:
     needs: [prepare, build-ui]
-    if: ${{ needs.prepare.outputs.run_win == 'true' }}
-    name: Build & E2E-Verify Windows x64 Preview (MSI & Portable)
+    if: ${{ needs.prepare.outputs.run_win == 'true' && (inputs.run_full_e2e == true || needs.prepare.outputs.ci_green != 'true') }}
+    name: Windows Preview Unit & E2E Tests
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 30
     steps:
       - name: Disable CRLF conversion on Windows for cross-OS UI digest parity
         run: git config --global core.autocrlf false
@@ -675,12 +690,19 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Cache pip wheels for Python Playwright
+        if: ${{ inputs.run_full_e2e == true }}
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/pip/Cache
+          key: pip-playwright-1.66.1-${{ runner.os }}-py312
+
       - name: Install Python Playwright
         if: ${{ inputs.run_full_e2e == true }}
-        run: python -m pip install playwright==1.66.1
+        run: python -m pip install --disable-pip-version-check --no-input playwright==1.66.1
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -723,15 +745,57 @@ jobs:
           name: ui-bundles
           path: .
 
-      - name: Check syntax and test registration
-        run: npm run check
-
-      - name: Run unit tests (skipped when exact SHA already passed CI on main)
-        if: ${{ inputs.run_full_e2e == true || needs.prepare.outputs.ci_green != 'true' }}
+      - name: Check syntax and run unit tests (skipped when exact SHA already passed CI on main)
         env:
           LOCALMCP_TEST_BROWSER_CONCURRENCY: "1"
           LOCALMCP_TEST_POOL: ${{ inputs.run_full_e2e == true && 'all' || 'fast' }}
-        run: npm test
+        run: |
+          npm run check
+          npm test
+
+  build-windows:
+    needs: [prepare, build-ui]
+    if: ${{ needs.prepare.outputs.run_win == 'true' }}
+    name: Build & E2E-Verify Windows x64 Preview (MSI & Portable)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Disable CRLF conversion on Windows for cross-OS UI digest parity
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Cache pinned release runtime binaries and electron-builder toolset
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/local-mcp-release-bin
+            ~/AppData/Local/electron-builder/Cache
+          key: win-release-bins-${{ hashFiles('desktop/build/release-bins.cjs', 'package-lock.json') }}
+          restore-keys: |
+            win-release-bins-
+
+      - name: Install dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download prebuilt UI bundles
+        uses: actions/download-artifact@v8
+        with:
+          name: ui-bundles
+          path: .
+
+      - name: Check syntax and test registration
+        if: ${{ inputs.run_full_e2e != true && needs.prepare.outputs.ci_green == 'true' }}
+        run: npm run check
 
       - name: Build Windows Preview MSI and Portable ZIP
         run: npm run desktop:release -- --skip-ui
@@ -815,6 +879,7 @@ jobs:
         with:
           name: preview-windows
           path: release-out/*
+          compression-level: 0
           retention-days: 14
           if-no-files-found: error
 
@@ -841,15 +906,19 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Setup Python (self-hosted virtualenv)
+      - name: Setup Python (persistent self-hosted virtualenv)
         if: ${{ inputs.run_full_e2e == true && runner.environment == 'self-hosted' }}
         run: |
           set -euo pipefail
           PY_BIN="$(command -v python3 || command -v /opt/homebrew/bin/python3 || command -v /usr/local/bin/python3)"
           test -n "$PY_BIN"
-          VENV_DIR="${{ runner.temp }}/localmcp-py-venv"
-          rm -rf "$VENV_DIR"
-          "$PY_BIN" -m venv "$VENV_DIR"
+          VENV_DIR="${HOME}/.cache/localmcp-py-venv-1.66.1"
+          if ! "${VENV_DIR}/bin/python3" -c "import playwright" >/dev/null 2>&1; then
+            rm -rf "$VENV_DIR"
+            mkdir -p "$(dirname "$VENV_DIR")"
+            "$PY_BIN" -m venv "$VENV_DIR"
+            "${VENV_DIR}/bin/python3" -m pip install --disable-pip-version-check --no-input playwright==1.66.1
+          fi
           echo "${VENV_DIR}/bin" >> "$GITHUB_PATH"
 
       - name: Setup Python
@@ -859,11 +928,11 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python Playwright
-        if: ${{ inputs.run_full_e2e == true }}
-        run: python3 -m pip install playwright==1.66.1
+        if: ${{ inputs.run_full_e2e == true && runner.environment != 'self-hosted' }}
+        run: python3 -m pip install --disable-pip-version-check --no-input playwright==1.66.1
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -1015,6 +1084,7 @@ jobs:
         with:
           name: preview-macos
           path: release-out/*
+          compression-level: 0
           retention-days: 14
           if-no-files-found: error
 
@@ -1029,8 +1099,26 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-      - run: sudo apt-get update && sudo apt-get install -y xz-utils
-      - run: npm ci
+      - name: Cache pinned release runtime binaries and electron-builder toolset
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/local-mcp-release-bin
+            ~/.cache/electron-builder
+          key: linux-release-bins-${{ hashFiles('desktop/build/release-bins.cjs', 'package-lock.json') }}
+          restore-keys: |
+            linux-release-bins-
+      - name: Install missing Linux packaging and verification tools
+        run: |
+          MISSING=""
+          command -v xz >/dev/null 2>&1 || MISSING="${MISSING} xz-utils"
+          command -v xvfb-run >/dev/null 2>&1 || MISSING="${MISSING} xvfb"
+          command -v xauth >/dev/null 2>&1 || MISSING="${MISSING} xauth"
+          if [ -n "$MISSING" ]; then
+            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get update
+            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${MISSING}
+          fi
+      - run: npm ci --prefer-offline --no-audit --no-fund
       - name: Download prebuilt UI bundles
         uses: actions/download-artifact@v8
         with:
@@ -1052,19 +1140,18 @@ jobs:
           done
           dpkg-deb --info release-out/LocalMCP-preview-linux-x64.deb
           (cd release-out && sha256sum LocalMCP-* > SHA256SUMS-linux.txt && sha256sum -c SHA256SUMS-linux.txt)
-          sudo apt-get update
-          sudo apt-get install -y xvfb xauth
           bash scripts/verify-linux-release.sh release-out/LocalMCP-preview-linux-x64.AppImage release-out/LocalMCP-preview-linux-x64.deb "$VER"
       - uses: actions/upload-artifact@v7
         with:
           name: preview-linux
           path: release-out/*
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
 
   publish-preview:
-    needs: [prepare, build-android, pack-npm, build-windows, build-macos, build-linux]
-    if: ${{ always() && inputs.dry_run != true && needs.prepare.result == 'success' && (needs.prepare.outputs.run_android != 'true' || needs.build-android.result == 'success') && (needs.prepare.outputs.run_npm != 'true' || needs.pack-npm.result == 'success') && (needs.prepare.outputs.run_win != 'true' || needs.build-windows.result == 'success') && (needs.prepare.outputs.run_mac != 'true' || needs.build-macos.result == 'success') && (needs.prepare.outputs.run_linux != 'true' || needs.build-linux.result == 'success') }}
+    needs: [prepare, build-android, pack-npm, test-windows-preview, build-windows, build-macos, build-linux]
+    if: ${{ always() && inputs.dry_run != true && needs.prepare.result == 'success' && (needs.prepare.outputs.run_android != 'true' || needs.build-android.result == 'success') && (needs.prepare.outputs.run_npm != 'true' || needs.pack-npm.result == 'success') && (needs.prepare.outputs.run_win != 'true' || (needs.build-windows.result == 'success' && (((inputs.run_full_e2e == true || needs.prepare.outputs.ci_green != 'true') && needs.test-windows-preview.result == 'success') || (!(inputs.run_full_e2e == true || needs.prepare.outputs.ci_green != 'true') && needs.test-windows-preview.result == 'skipped')))) && (needs.prepare.outputs.run_mac != 'true' || needs.build-macos.result == 'success') && (needs.prepare.outputs.run_linux != 'true' || needs.build-linux.result == 'success') }}
     name: Publish Archive Pre-release & Rolling Preview (GitHub Pre-release)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1169,24 +1256,24 @@ jobs:
             gh release download preview -D existing-preview -p "preview-version.json" -p "SHA256SUMS-preview.txt" >/dev/null 2>&1 || true
           fi
 
-          # 1. Stage & verify immutable archive assets for built targets only
+          # 1. Stage & verify immutable archive assets for built targets only (hardlinks avoid redundant disk copies)
           mkdir -p archive-assets
           if [ "${RUN_ANDROID}" = "true" ]; then
-            cp verified-artifacts/preview-android/LocalMCP-android-preview.apk "archive-assets/LocalMCP-${PREVIEW_VERSION}-android.apk"
+            ln verified-artifacts/preview-android/LocalMCP-android-preview.apk "archive-assets/LocalMCP-${PREVIEW_VERSION}-android.apk"
           fi
           if [ "${RUN_WIN}" = "true" ]; then
-            cp verified-artifacts/preview-windows/LocalMCP-preview-win-x64.msi "archive-assets/LocalMCP-${PREVIEW_VERSION}-win-x64.msi"
-            cp verified-artifacts/preview-windows/LocalMCP-preview-win-x64-portable.zip "archive-assets/LocalMCP-${PREVIEW_VERSION}-win-x64-portable.zip"
-            cp "verified-artifacts/preview-windows/LocalMCP-${PREVIEW_VERSION}-app.zip" "archive-assets/LocalMCP-${PREVIEW_VERSION}-app.zip"
-            cp verified-artifacts/preview-windows/LocalMCP-app-manifest.json "archive-assets/LocalMCP-app-manifest.json"
+            ln verified-artifacts/preview-windows/LocalMCP-preview-win-x64.msi "archive-assets/LocalMCP-${PREVIEW_VERSION}-win-x64.msi"
+            ln verified-artifacts/preview-windows/LocalMCP-preview-win-x64-portable.zip "archive-assets/LocalMCP-${PREVIEW_VERSION}-win-x64-portable.zip"
+            ln "verified-artifacts/preview-windows/LocalMCP-${PREVIEW_VERSION}-app.zip" "archive-assets/LocalMCP-${PREVIEW_VERSION}-app.zip"
+            ln verified-artifacts/preview-windows/LocalMCP-app-manifest.json "archive-assets/LocalMCP-app-manifest.json"
           fi
           if [ "${RUN_MAC}" = "true" ]; then
-            cp verified-artifacts/preview-macos/LocalMCP-preview-mac-arm64.dmg "archive-assets/LocalMCP-${PREVIEW_VERSION}-mac-arm64.dmg"
-            cp verified-artifacts/preview-macos/LocalMCP-preview-mac-arm64.zip "archive-assets/LocalMCP-${PREVIEW_VERSION}-mac-arm64.zip"
+            ln verified-artifacts/preview-macos/LocalMCP-preview-mac-arm64.dmg "archive-assets/LocalMCP-${PREVIEW_VERSION}-mac-arm64.dmg"
+            ln verified-artifacts/preview-macos/LocalMCP-preview-mac-arm64.zip "archive-assets/LocalMCP-${PREVIEW_VERSION}-mac-arm64.zip"
           fi
           if [ "${RUN_LINUX}" = "true" ]; then
             for ext in AppImage deb; do
-              cp "verified-artifacts/preview-linux/LocalMCP-preview-linux-x64.${ext}" "archive-assets/LocalMCP-${PREVIEW_VERSION}-linux-x64.${ext}"
+              ln "verified-artifacts/preview-linux/LocalMCP-preview-linux-x64.${ext}" "archive-assets/LocalMCP-${PREVIEW_VERSION}-linux-x64.${ext}"
             done
           fi
 
@@ -1220,21 +1307,21 @@ jobs:
           # 2. Stage & verify rolling preview fixed-entry assets (ONLY built targets; preserve existing assets on release)
           mkdir -p publish-assets
           if [ "${RUN_ANDROID}" = "true" ]; then
-            cp verified-artifacts/preview-android/LocalMCP-android-preview.apk publish-assets/
+            ln verified-artifacts/preview-android/LocalMCP-android-preview.apk publish-assets/
             cp verified-artifacts/preview-android/android-version.json publish-assets/
           fi
           if [ "${RUN_WIN}" = "true" ]; then
-            cp verified-artifacts/preview-windows/LocalMCP-preview-win-x64.msi publish-assets/
-            cp verified-artifacts/preview-windows/LocalMCP-preview-win-x64-portable.zip publish-assets/
-            cp verified-artifacts/preview-windows/LocalMCP-app.zip publish-assets/
-            cp verified-artifacts/preview-windows/LocalMCP-app-manifest.json publish-assets/
+            ln verified-artifacts/preview-windows/LocalMCP-preview-win-x64.msi publish-assets/
+            ln verified-artifacts/preview-windows/LocalMCP-preview-win-x64-portable.zip publish-assets/
+            ln verified-artifacts/preview-windows/LocalMCP-app.zip publish-assets/
+            ln verified-artifacts/preview-windows/LocalMCP-app-manifest.json publish-assets/
           fi
           if [ "${RUN_MAC}" = "true" ]; then
-            cp verified-artifacts/preview-macos/LocalMCP-preview-mac-arm64.dmg publish-assets/
-            cp verified-artifacts/preview-macos/LocalMCP-preview-mac-arm64.zip publish-assets/
+            ln verified-artifacts/preview-macos/LocalMCP-preview-mac-arm64.dmg publish-assets/
+            ln verified-artifacts/preview-macos/LocalMCP-preview-mac-arm64.zip publish-assets/
           fi
           if [ "${RUN_LINUX}" = "true" ]; then
-            cp verified-artifacts/preview-linux/LocalMCP-preview-linux-x64.* publish-assets/
+            ln verified-artifacts/preview-linux/LocalMCP-preview-linux-x64.* publish-assets/
           fi
 
           node -e '
@@ -1594,20 +1681,14 @@ jobs:
             --repo-url "${REPO_URL}" \
             --out "archive-release-notes.md"
 
-          if gh release view "${ARCHIVE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${ARCHIVE_TAG}" archive-assets/* --clobber
-            gh release edit "${ARCHIVE_TAG}" \
-              --title "LocalMCP ${ARCHIVE_TAG}" \
-              --notes-file archive-release-notes.md \
-              --prerelease \
-              --draft=false
-          else
-            gh release create "${ARCHIVE_TAG}" archive-assets/* \
-              --title "LocalMCP ${ARCHIVE_TAG}" \
-              --notes-file archive-release-notes.md \
-              --prerelease \
-              --target "${GITHUB_SHA}"
-          fi
+          node scripts/gh-release-upload.mjs \
+            --tag "${ARCHIVE_TAG}" \
+            --title "LocalMCP ${ARCHIVE_TAG}" \
+            --notes-file archive-release-notes.md \
+            --assets-dir archive-assets \
+            --target "${GITHUB_SHA}" \
+            --prerelease \
+            --concurrency 6
 
           ARCHIVE_IS_PRE="$(gh release view "${ARCHIVE_TAG}" --json isPrerelease --jq '.isPrerelease')"
           if [ "$ARCHIVE_IS_PRE" != "true" ]; then
@@ -1639,20 +1720,14 @@ jobs:
             exit 1
           fi
 
-          if gh release view preview >/dev/null 2>&1; then
-            gh release upload preview publish-assets/* --clobber
-            gh release edit preview \
-              --title "LocalMCP Preview (${PREVIEW_VERSION})" \
-              --notes-file preview-release-notes.md \
-              --prerelease \
-              --draft=false
-          else
-            gh release create preview publish-assets/* \
-              --title "LocalMCP Preview (${PREVIEW_VERSION})" \
-              --notes-file preview-release-notes.md \
-              --prerelease \
-              --target "${GITHUB_SHA}"
-          fi
+          node scripts/gh-release-upload.mjs \
+            --tag preview \
+            --title "LocalMCP Preview (${PREVIEW_VERSION})" \
+            --notes-file preview-release-notes.md \
+            --assets-dir publish-assets \
+            --target "${GITHUB_SHA}" \
+            --prerelease \
+            --concurrency 6
 
           IS_PRE="$(gh release view preview --json isPrerelease --jq '.isPrerelease')"
           LATEST_TAG="$(gh release view --json tagName --jq '.tagName' 2>/dev/null || echo '')"
@@ -1747,7 +1822,17 @@ jobs:
             exit 1
           fi
 
-          if npm view "localmcp-cli@${PREVIEW_VERSION}" version >/dev/null 2>&1; then
+          PUBLISHED="$(PREVIEW_VERSION="${PREVIEW_VERSION}" npm view localmcp-cli versions --json 2>/dev/null | node -e '
+            try {
+              const raw = require("node:fs").readFileSync(0, "utf8").trim();
+              const list = raw ? JSON.parse(raw) : [];
+              const arr = Array.isArray(list) ? list : [list];
+              console.log(arr.includes(process.env.PREVIEW_VERSION) ? "true" : "false");
+            } catch {
+              console.log("false");
+            }
+          ' || echo "false")"
+          if [ "$PUBLISHED" = "true" ]; then
             echo "localmcp-cli@${PREVIEW_VERSION} is already published on npm; skipping publish."
           elif [ -n "${NPM_TOKEN:-}" ]; then
             TMP_NPMRC="$(mktemp)"
@@ -1759,7 +1844,7 @@ jobs:
           fi
 
           PROPAGATED=0
-          for attempt in 1 2 3 4 5 6; do
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
             DIST_TAGS="$(npm dist-tag ls localmcp-cli 2>/dev/null || true)"
             if echo "$DIST_TAGS" | grep -Eq '^latest:.*-(alpha|beta|rc|preview)\.'; then
               echo "CRITICAL SAFETY FAILURE: latest dist-tag points to a prerelease version!" >&2
@@ -1771,8 +1856,8 @@ jobs:
               PROPAGATED=1
               break
             fi
-            echo "Waiting for npm registry propagation of preview: ${PREVIEW_VERSION} (attempt ${attempt}/6)..."
-            sleep 10
+            echo "Waiting for npm registry propagation of preview: ${PREVIEW_VERSION} (attempt ${attempt}/10)..."
+            sleep 3
           done
           if [ "$PROPAGATED" != "1" ]; then
             echo "npm publish succeeded with --tag preview; registry async processing is still propagating."

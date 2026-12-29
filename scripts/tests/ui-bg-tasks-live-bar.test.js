@@ -516,7 +516,7 @@ ck_name, ck_val = cookie_pair.split("=", 1)
 
 with sync_playwright() as p:
     browser = None
-    for ch in ("msedge", "chrome", None):
+    for ch in (None, "msedge", "chrome"):
         try:
             browser = p.chromium.launch(channel=ch, headless=True) if ch else p.chromium.launch(headless=True)
             break
@@ -636,7 +636,7 @@ origin, url, cookie = sys.argv[1:4]
 name, value = cookie.split('=', 1)
 with sync_playwright() as p:
     browser = None
-    for channel in ('msedge', 'chrome', None):
+    for channel in (None, 'msedge', 'chrome'):
         try:
             browser = p.chromium.launch(channel=channel, headless=True) if channel else p.chromium.launch(headless=True)
             break

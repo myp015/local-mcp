@@ -245,7 +245,7 @@ import json, sys
 from playwright.sync_api import sync_playwright
 with sync_playwright() as p:
     browser = None
-    for channel in ('msedge', 'chrome', None):
+    for channel in (None, 'msedge', 'chrome'):
         try:
             browser = p.chromium.launch(channel=channel, headless=True) if channel else p.chromium.launch(headless=True)
             break
@@ -565,7 +565,7 @@ PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCA
 
 with sync_playwright() as p:
     browser = None
-    for ch in ("msedge", "chrome", None):
+    for ch in (None, "msedge", "chrome"):
         try:
             browser = p.chromium.launch(channel=ch, headless=True) if ch else p.chromium.launch(headless=True)
             break

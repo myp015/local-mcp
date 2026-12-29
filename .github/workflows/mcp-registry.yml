@@ -116,7 +116,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node scripts/mcp-registry.mjs wait-npm --file "$MANIFEST_PATH" --timeout-sec 600 --poll-sec 15
+          node scripts/mcp-registry.mjs wait-npm --file "$MANIFEST_PATH" --timeout-sec 600 --poll-sec 5
 
       - name: Authenticate to Official MCP Registry via GitHub OIDC
         if: ${{ inputs.dry_run != true }}

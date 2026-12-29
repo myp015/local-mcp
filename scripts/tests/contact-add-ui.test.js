@@ -70,7 +70,7 @@ test("contact invite preview and confirmation fit seven viewports", { timeout: 1
   assert.equal(writeDocument.status, 200);
   const readBack = await (await fetch(realBotUrl, { headers: authHeaders })).json();
   assert.equal(readBack.soul, "Real isolated soul");
-  for (const channel of ["msedge", "chrome", undefined]) {
+  for (const channel of [undefined, "msedge", "chrome"]) {
     try { browser = await chromium.launch({ ...(channel ? { channel } : {}), headless: true }); break; } catch {}
   }
   if (!browser) return skipOrFailPlaywright(t, "Chromium is unavailable");

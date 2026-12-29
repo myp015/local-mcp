@@ -247,7 +247,7 @@ test("UI hides all room entries across desktop & mobile, keeps Bot pinned at top
   assert.equal(login.status, 200);
   const cookie = login.headers.get("set-cookie").split(";", 1)[0].split("=");
 
-  for (const channel of ["msedge", "chrome", undefined]) {
+  for (const channel of [undefined, "msedge", "chrome"]) {
     try {
       browser = await chromium.launch({ ...(channel ? { channel } : {}), headless: true });
       break;

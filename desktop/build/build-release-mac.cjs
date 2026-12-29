@@ -136,15 +136,17 @@ async function main() {
     const pruned = pruneNodeModules(path.join(stageDir, "node_modules"));
     console.log(`[mac-release] Pruned ${pruned.removedFiles} non-runtime files and ${pruned.removedDirs} dirs from node_modules.`);
 
-    const cfSrc = await ensureCloudflaredBinary({ rootDir: ROOT_DIR, platform: "darwin", arch: "arm64" });
+    const [cfSrc, tsfSrc, cuaBins] = await Promise.all([
+      ensureCloudflaredBinary({ rootDir: ROOT_DIR, platform: "darwin", arch: "arm64" }),
+      ensureReleaseTsfunnelBinary({ rootDir: ROOT_DIR, platform: "darwin", arch: "arm64" }),
+      ensureCuaDriverBinaries({ rootDir: ROOT_DIR, platform: "darwin", arch: "arm64" }),
+    ]);
     copyFileChecked(cfSrc, path.join(binDir, "cloudflared"));
     fs.chmodSync(path.join(binDir, "cloudflared"), 0o755);
 
-    const tsfSrc = await ensureReleaseTsfunnelBinary({ rootDir: ROOT_DIR, platform: "darwin", arch: "arm64" });
     copyFileChecked(tsfSrc, path.join(binDir, "localmcp-tsfunnel"));
     fs.chmodSync(path.join(binDir, "localmcp-tsfunnel"), 0o755);
 
-    const cuaBins = await ensureCuaDriverBinaries({ rootDir: ROOT_DIR, platform: "darwin", arch: "arm64" });
     for (const item of cuaBins) {
       copyFileChecked(item.full, path.join(binDir, item.name));
       fs.chmodSync(path.join(binDir, item.name), 0o755);
