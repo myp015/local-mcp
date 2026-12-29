@@ -309,11 +309,14 @@ test("API prompt enhancement resolves inline /skill-name to SKILL.md absolute pa
     assert.equal(roomMsgRes.status, 404);
     assert.equal(dispatched.length, 1);
   } finally {
+    server.closeAllConnections?.();
     server.close();
     try {
       await router.close?.();
     } catch {}
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {}
   }
 });
 
@@ -715,10 +718,13 @@ with sync_playwright() as p:
     });
     assert.equal(res.code, 0, `Playwright test failed:\nSTDOUT:\n${res.out}\nSTDERR:\n${res.err}`);
   } finally {
+    server.closeAllConnections?.();
     server.close();
     try {
       await router.close?.();
     } catch {}
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {}
   }
 });
