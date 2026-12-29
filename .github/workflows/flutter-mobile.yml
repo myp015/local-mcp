@@ -1,26 +1,7 @@
 name: Flutter Mobile Build (Android & iOS)
 
+# Legacy Flutter Android build (Android preview/stable ships Kotlin Web UI); manual dispatch only.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "mobile/**"
-      - "android/app/src/main/java/**"
-      - "android/app/src/main/res/**"
-      - "tools/mobile-node/**"
-      - "tools/tsfunnel/**"
-      - "scripts/build-android-node-sidecars.mjs"
-      - ".github/workflows/flutter-mobile.yml"
-  pull_request:
-    branches: [main, preview]
-    paths:
-      - "mobile/**"
-      - "android/app/src/main/java/**"
-      - "android/app/src/main/res/**"
-      - "tools/mobile-node/**"
-      - "tools/tsfunnel/**"
-      - "scripts/build-android-node-sidecars.mjs"
-      - ".github/workflows/flutter-mobile.yml"
   workflow_dispatch:
 
 concurrency:

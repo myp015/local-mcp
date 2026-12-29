@@ -950,6 +950,37 @@ export function checkPrePushGate({
     return { ok: true, skipped: true, reason: "delete_only" };
   }
 
+  const mobileNodeGoMod = path.join(rootDir, "tools", "mobile-node", "go.mod");
+  if (changedFiles.some((f) => /^tools\/mobile-node\//.test(f)) && existsSync(mobileNodeGoMod)) {
+    const cleanGoEnv = buildSanitizedChildEnv(env);
+    const goProbe = spawnSync("go", ["version"], {
+      cwd: rootDir,
+      env: cleanGoEnv,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    if (goProbe.status === 0) {
+      log("[pre-push] [2.5/3] 检测到 tools/mobile-node 改动，执行 Go 单元测试: go test ./...");
+      const goRes = spawnSync("go", ["test", "./..."], {
+        cwd: path.join(rootDir, "tools", "mobile-node"),
+        env: cleanGoEnv,
+        stdio,
+        timeout: 120000,
+        windowsHide: true,
+      });
+      if (goRes.status !== 0) {
+        return {
+          ok: false,
+          step: "go-test",
+          exitCode: goRes.status ?? 1,
+          message: "[pre-push] 拦截推送：tools/mobile-node Go 单元测试未通过，请修复后再推送。",
+        };
+      }
+    } else {
+      log("[pre-push] 提示：检测到 tools/mobile-node 改动但本机未检测到 go 工具链，跳过本地 Go 单元测试（将由 CI 复核）。");
+    }
+  }
+
   const registeredTests = new Set(loadRegisteredTestFiles(rootDir, { pkg }));
   const extraTests = changedFiles.filter((f) => /\.(?:test|spec)\.[cm]?js$/i.test(f) && existsSync(path.join(rootDir, f)) && !registeredTests.has(f));
   for (const file of extraTests) {

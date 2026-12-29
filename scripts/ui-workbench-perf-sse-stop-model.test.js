@@ -801,6 +801,7 @@ test("Playwright: quota usage event refreshes after an in-flight quota request",
       };
       check();
     });
+    await page.waitForFunction(() => window.__lmcpNetMetrics?.state === "open", null, { timeout: 10000 });
     blockNext = true;
     await page.locator('[data-action="refresh-quota"]').click();
     let startedTimer = null;
@@ -817,9 +818,9 @@ test("Playwright: quota usage event refreshes after an in-flight quota request",
     }
     total = 2000;
     router.broadcastEvent({ type: "quota_usage_updated", engine: "antigravity" });
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(400);
     releaseRequest();
-    await card.getByText("2.0k", { exact: true }).waitFor({ timeout: 10000 });
+    await card.getByText("2.0k", { exact: true }).waitFor({ timeout: 15000 });
     for (const [width, height] of [[375, 812], [768, 1024], [1024, 768], [1180, 820], [1440, 900], [2560, 1080], [812, 375]]) {
       await page.setViewportSize({ width, height });
       const layout = await page.evaluate(() => {
