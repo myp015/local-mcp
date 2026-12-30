@@ -217,10 +217,51 @@ with sync_playwright() as p:
     page.evaluate("() => { localStorage.setItem('lmcp_ui_lang', 'zh'); localStorage.removeItem('lmcp_ui_right_tab'); localStorage.removeItem('lmcp_ui_right_w'); localStorage.setItem('lmcp_ui_right_open', '1'); }")
     launcher_cards = '#wb-launcher-list .wb-launcher-row.is-panel-card'
     base_panels = ["files", "shell", "diff", "subagents"]
-    page.goto(origin + "/remote/chat", wait_until="networkidle")
-    page.wait_for_selector(launcher_cards, timeout=10000)
-    assert page.locator(launcher_cards).count() == 4, "Expected 4 launcher panel cards without a session"
-    assert page.locator(launcher_cards).evaluate_all("cards => cards.map(c => c.dataset.tab)") == base_panels
+    # Desktop auto-selects the first visible session after bootstrap.
+    def open_before_bootstrap(tab, url):
+        tab.on("pageerror", lambda e: errors.append(str(e)))
+        tab.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+        # Hold both early and regular responses. Keep the actual requests and response bodies.
+        tab.add_init_script("""(() => {
+            const ready = new Promise(resolve => { window.releaseBoot = resolve; });
+            const fetchNow = window.fetch.bind(window);
+            window.fetch = async (req, ...args) => {
+                const response = await fetchNow(req, ...args);
+                const path = new URL(response.url, location.href).pathname;
+                if (path === "/api/ui/bootstrap" || path === "/api/ui/sessions") await ready;
+                return response;
+            };
+        })()""")
+        tab.goto(url, wait_until="domcontentloaded")
+        tab.wait_for_selector(launcher_cards, timeout=10000)
+        tab.evaluate("""() => new Promise((resolve, reject) => {
+            const expiry = performance.now() + 10000;
+            function check() {
+                if (typeof window.__lmcpHighlightCode === "function") return resolve();
+                if (performance.now() > expiry) return reject(new Error("Workspace kit did not load"));
+                requestAnimationFrame(check);
+            }
+            check();
+        })""")
+        assert tab.locator(launcher_cards).count() == 4, "Expected 4 launcher panel cards without a session"
+        assert tab.locator(launcher_cards).evaluate_all("cards => cards.map(c => c.dataset.tab)") == base_panels
+        tab.evaluate("() => window.releaseBoot()")
+        tab.wait_for_selector('#wb-launcher-list [data-tab="sidechat"]', timeout=10000)
+        assert tab.locator(launcher_cards).evaluate_all("cards => cards.map(c => c.dataset.tab)") == base_panels + ["sidechat"]
+
+    blank = ctx.new_page()
+    open_before_bootstrap(blank, origin + "/remote/chat")
+    blank.close()
+
+    # A direct link in a fresh profile can paint the launcher before capabilities arrive.
+    cold_ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+    cold_ctx.add_cookies(ctx.cookies())
+    cold = cold_ctx.new_page()
+    cold.add_init_script("localStorage.setItem('lmcp_ui_right_open', '1')")
+    open_before_bootstrap(cold, session_url)
+    cold.click('#wb-launcher-list [data-tab="sidechat"]')
+    cold.wait_for_selector('#sidechat-input', timeout=10000)
+    cold_ctx.close()
 
     page.goto(session_url, wait_until="networkidle")
     page.wait_for_selector('#wb-launcher-list [data-action="set-right-tab"][data-tab="files"]', timeout=10000)

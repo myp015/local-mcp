@@ -32120,6 +32120,11 @@ function patchShellRegionsAfterSWR({ syncHeaderMeta = true, timelineChanged = fa
     }
     patchDeviceSwitcherOnly();
     patchMobileBottomNavOnly();
+    // The launcher may have painted before bootstrap supplied the session and its permissions.
+    if (state.rightPanelOpen && state.rightTab === "launcher") {
+      const list = document.getElementById("wb-launcher-list");
+      if (list) list.innerHTML = renderLauncherListInnerMarkup();
+    }
   }
   const detailPane = document.getElementById("detail-pane-region");
   if (detailPane) {
