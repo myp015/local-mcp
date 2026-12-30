@@ -412,6 +412,8 @@ with sync_playwright() as p:
             return {
                 inViewport: rect.left >= 0 && rect.right <= window.innerWidth && rect.top >= 0 && rect.bottom <= window.innerHeight,
                 overflowX: pop.scrollWidth - pop.clientWidth,
+                tabCount: pop.querySelectorAll('[data-peer-telemetry-tab]').length,
+                deviceId: pop.getAttribute('data-peer-telemetry-device') || "",
                 rtt: document.querySelector('[data-peer-telemetry-rtt="true"]')?.innerText?.trim() || "",
                 uptime: document.querySelector('[data-peer-telemetry-uptime="true"]')?.innerText?.trim() || "",
                 hasIps: txt.includes("192.168.18.3") && txt.includes("192.168.18.6"),
@@ -425,6 +427,8 @@ with sync_playwright() as p:
         """)
         assert pop_gate["inViewport"], f"[{lang_code}] telemetry popover out of viewport: {pop_gate}"
         assert pop_gate["overflowX"] <= 1, f"[{lang_code}] telemetry popover overflowed: {pop_gate}"
+        assert pop_gate["tabCount"] == 0, f"[{lang_code}] redundant peer tabs must be removed: {pop_gate}"
+        assert pop_gate["deviceId"] == "mac_1", f"[{lang_code}] unexpected initial deviceId: {pop_gate}"
         assert pop_gate["rtt"] == "11 ms", f"[{lang_code}] unexpected initial RTT: {pop_gate}"
         assert ":" in pop_gate["uptime"], f"[{lang_code}] missing uptime clock: {pop_gate}"
         assert pop_gate["hasIps"] and pop_gate["hasVersion"] and pop_gate["hasOs"], f"[{lang_code}] missing telemetry fields: {pop_gate}"
@@ -435,9 +439,9 @@ with sync_playwright() as p:
         # Click active latency test button inside popover -> updates RTT to 7 ms
         page.click("[data-peer-telemetry-ping='mac_1']")
         page.wait_for_function("() => document.querySelector('[data-peer-telemetry-rtt]')?.innerText?.trim() === '7 ms'", timeout=5000)
-        # Switch peer tab inside popover -> shows second peer telemetry
-        page.click("[data-peer-telemetry-tab='lin_2']")
-        page.wait_for_function("() => document.querySelector('[data-peer-telemetry-rtt]')?.innerText?.trim() === '48 ms'", timeout=5000)
+        # Hover second remote device row directly (unobstructed by popover) -> shows second peer telemetry
+        page.hover("[data-devices-panel-row='lin_2']")
+        page.wait_for_function("() => document.querySelector('[data-peer-telemetry-popover]')?.getAttribute('data-peer-telemetry-device') === 'lin_2' && document.querySelector('[data-peer-telemetry-rtt]')?.innerText?.trim() === '48 ms'", timeout=5000)
 
         # Test top-center incoming confirmation bar when modal closed
         page.evaluate("""

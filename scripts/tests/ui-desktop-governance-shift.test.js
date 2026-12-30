@@ -575,26 +575,27 @@ with sync_playwright() as p:
     page.keyboard.press("Escape")
     page.wait_for_timeout(50)
 
-    # 7. PeerTelemetryPopover tab switch & PeerManagerModal zero shift (anchored on 02 // Devices panel)
+    # 7. PeerTelemetryPopover row hover switch & PeerManagerModal zero shift (anchored on 02 // Devices panel)
     assert page.locator('[data-peer-manager-trigger="true"]').count() == 0, "Redundant 01 Connect peer trigger must be removed"
     page.hover('[data-devices-panel-row="mac_1"]')
     page.wait_for_selector('[data-peer-telemetry-popover="true"]', timeout=5000)
     pop_tel_0 = page.evaluate("""() => {
         const pop = document.querySelector('[data-peer-telemetry-popover="true"]');
-        const tabs = Array.from(pop.querySelectorAll('[data-peer-telemetry-tab]')).map(b => b.getBoundingClientRect());
-        return { pop: pop.getBoundingClientRect(), tabs };
+        return {
+            pop: pop.getBoundingClientRect(),
+            tabCount: pop.querySelectorAll('[data-peer-telemetry-tab]').length,
+            deviceId: pop.getAttribute('data-peer-telemetry-device') || '',
+        };
     }""")
-    if len(pop_tel_0["tabs"]) >= 2:
-        page.locator('[data-peer-telemetry-tab]').nth(1).click()
-        page.wait_for_timeout(40)
-        pop_tel_1 = page.evaluate("""() => {
-            const pop = document.querySelector('[data-peer-telemetry-popover="true"]');
-            const tabs = Array.from(pop.querySelectorAll('[data-peer-telemetry-tab]')).map(b => b.getBoundingClientRect());
-            return { pop: pop.getBoundingClientRect(), tabs };
-        }""")
-        assert_box_same(pop_tel_0["pop"], pop_tel_1["pop"], "desktop-peer-telemetry-popover", ("width",))
-        for p_idx in range(len(pop_tel_0["tabs"])):
-            assert_box_same(pop_tel_0["tabs"][p_idx], pop_tel_1["tabs"][p_idx], f"desktop-peer-telemetry-tab-{p_idx}")
+    assert pop_tel_0["tabCount"] == 0, f"Redundant PeerTelemetryPopover tabs must be removed: {pop_tel_0}"
+    assert pop_tel_0["deviceId"] == "mac_1", f"Expected mac_1 telemetry popover: {pop_tel_0}"
+    page.hover('[data-devices-panel-row="lin_2"]')
+    page.wait_for_function("""() => document.querySelector('[data-peer-telemetry-popover="true"]')?.getAttribute('data-peer-telemetry-device') === 'lin_2'""", timeout=5000)
+    pop_tel_1 = page.evaluate("""() => {
+        const pop = document.querySelector('[data-peer-telemetry-popover="true"]');
+        return { pop: pop.getBoundingClientRect() };
+    }""")
+    assert_box_same(pop_tel_0["pop"], pop_tel_1["pop"], "desktop-peer-telemetry-popover", ("width", "left"))
 
     page.click('[data-devices-panel-add="true"]')
     page.wait_for_selector('[data-peer-manager-dialog="true"]', timeout=5000)

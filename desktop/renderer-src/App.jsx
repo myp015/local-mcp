@@ -2550,7 +2550,7 @@ export default function App() {
     peerTelemetryCloseTimerRef.current = setTimeout(() => {
       peerTelemetryCloseTimerRef.current = null;
       setPeerTelemetryOpen(false);
-    }, 140);
+    }, 180);
   }, []);
   useEffect(() => {
     return () => {
@@ -6986,6 +6986,18 @@ export default function App() {
                       (d) => d?.isSelf || d?.online || d?.status === "online"
                     ).length;
                     const deviceGroups = groupDevicesByOs(allStageDevices);
+                    const telemetryPopoverVisible = Boolean(
+                      peerTelemetryOpen &&
+                        !peerModalOpen &&
+                        !detailDeviceId &&
+                        !copySecurityOpen &&
+                        !remoteQrOpen &&
+                        !manualGuideOpen &&
+                        !downloadFrom &&
+                        !protocolJoinState &&
+                        !providerOpen &&
+                        linkedPeers.length > 0
+                    );
                     return (
                       <aside
                         data-desktop-devices-panel="true"
@@ -7079,6 +7091,11 @@ export default function App() {
                                         key={devId}
                                         type="button"
                                         data-devices-panel-row={devId}
+                                        data-telemetry-open={
+                                          !isSelf && telemetryPopoverVisible && peerTelemetryTargetId === devId
+                                            ? "true"
+                                            : undefined
+                                        }
                                         onMouseEnter={
                                           !isSelf && !peerModalOpen
                                             ? (e) => openPeerTelemetry(e.currentTarget, devId)
@@ -7089,7 +7106,7 @@ export default function App() {
                                           setPeerTelemetryOpen(false);
                                           setDetailDeviceId(devId);
                                         }}
-                                        className="flex w-full shrink-0 cursor-pointer flex-col gap-1.5 rounded-[2px] border border-border bg-card/75 px-2.5 py-2.5 text-left transition-colors hover:border-foreground/30 hover:bg-muted/50"
+                                        className="flex w-full shrink-0 cursor-pointer flex-col gap-1.5 rounded-[2px] border border-border bg-card/75 px-2.5 py-2.5 text-left transition-colors hover:border-foreground/30 hover:bg-muted/50 data-[telemetry-open=true]:border-foreground/30 data-[telemetry-open=true]:bg-muted/50"
                                       >
                                       <span className="flex w-full min-w-0 items-center justify-between gap-2">
                                         <span className="flex min-w-0 flex-1 items-center gap-2">
@@ -7140,18 +7157,7 @@ export default function App() {
                           )}
                         </div>
                         <PeerTelemetryPopover
-                          open={
-                            peerTelemetryOpen &&
-                            !peerModalOpen &&
-                            !detailDeviceId &&
-                            !copySecurityOpen &&
-                            !remoteQrOpen &&
-                            !manualGuideOpen &&
-                            !downloadFrom &&
-                            !protocolJoinState &&
-                            !providerOpen &&
-                            linkedPeers.length > 0
-                          }
+                          open={telemetryPopoverVisible}
                           anchorRect={peerTriggerRect}
                           initialSelectedId={peerTelemetryTargetId}
                           peers={linkedPeers}

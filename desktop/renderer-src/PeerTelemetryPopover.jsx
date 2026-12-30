@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { RefreshCw, Settings2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -181,35 +181,8 @@ export function PeerTelemetryPopover({
   onMouseEnter,
   onMouseLeave,
 }) {
-  const [selectedId, setSelectedId] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [probingId, setProbingId] = useState("");
-  const appliedSelectionRef = useRef({ open: false, initialSelectedId: "" });
-
-  useEffect(() => {
-    if (!open || peers.length === 0) {
-      if (!open) appliedSelectionRef.current = { open: false, initialSelectedId: "" };
-      return;
-    }
-    const shouldApplyInitial =
-      !appliedSelectionRef.current.open ||
-      appliedSelectionRef.current.initialSelectedId !== initialSelectedId;
-    if (shouldApplyInitial) {
-      appliedSelectionRef.current = { open: true, initialSelectedId };
-      if (initialSelectedId && peers.some((p) => p.deviceId === initialSelectedId)) {
-        setSelectedId(initialSelectedId);
-        return;
-      }
-    }
-    setSelectedId((prev) => {
-      if (prev && peers.some((p) => p.deviceId === prev)) return prev;
-      if (initialSelectedId && peers.some((p) => p.deviceId === initialSelectedId)) {
-        return initialSelectedId;
-      }
-      const firstOnline = peers.find((p) => p?.online || p?.status === "online");
-      return (firstOnline || peers[0]).deviceId;
-    });
-  }, [open, peers, initialSelectedId]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -221,11 +194,11 @@ export function PeerTelemetryPopover({
     return () => clearInterval(t);
   }, [open]);
 
-  const activeDeviceIdForPoll = (peers.find((p) => p.deviceId === selectedId) || peers[0])?.deviceId || "";
-  const activeOnlineForPoll = Boolean(
-    (peers.find((p) => p.deviceId === selectedId) || peers[0])?.online ||
-      (peers.find((p) => p.deviceId === selectedId) || peers[0])?.status === "online"
-  );
+  const activePeer = initialSelectedId
+    ? peers.find((p) => p.deviceId === initialSelectedId) || null
+    : peers.find((p) => p?.online || p?.status === "online") || peers[0] || null;
+  const activeDeviceIdForPoll = activePeer?.deviceId || "";
+  const activeOnlineForPoll = Boolean(activePeer?.online || activePeer?.status === "online");
   useEffect(() => {
     if (!open || !activeDeviceIdForPoll || !activeOnlineForPoll || typeof onPingPeer !== "function") {
       return undefined;
@@ -237,12 +210,10 @@ export function PeerTelemetryPopover({
     return () => clearInterval(timer);
   }, [open, activeDeviceIdForPoll, activeOnlineForPoll, onPingPeer]);
 
-  if (!open || !anchorRect || peers.length === 0) return null;
-
-  const activePeer = peers.find((p) => p.deviceId === selectedId) || peers[0];
-  if (!activePeer) return null;
+  if (!open || !anchorRect || !activePeer) return null;
 
   const isOnline = Boolean(activePeer.online || activePeer.status === "online");
+  const isProbing = Boolean(probingId && probingId === activePeer.deviceId);
   const rttMs = typeof activePeer.rttMs === "number" && Number.isFinite(activePeer.rttMs) ? activePeer.rttMs : null;
   const jitterMs =
     typeof activePeer.jitterMs === "number" && Number.isFinite(activePeer.jitterMs) ? activePeer.jitterMs : null;
@@ -274,74 +245,50 @@ export function PeerTelemetryPopover({
   const uptimeText = isOnline && activePeer.connectedAt ? formatPeerUptime(activePeer.connectedAt, nowMs) : "";
 
   const popWidth = 282;
-  const estHeight = peers.length > 1 ? 396 : 352;
+  const estHeight = 352;
   const vw = typeof window !== "undefined" ? window.innerWidth : 1060;
   const vh = typeof window !== "undefined" ? window.innerHeight : 740;
   const bottomSafe = 84;
   const rawTop = anchorRect.bottom + 6;
+  const fitsLeft = anchorRect.left - popWidth - 20 >= 12;
   const fitsBelow = rawTop + estHeight <= vh - bottomSafe;
   const fitsAbove = anchorRect.top - estHeight - 6 >= 48;
-  const fitsLeft = anchorRect.left - popWidth - 10 >= 12;
   let left;
   let top;
-  if (fitsBelow) {
+  if (fitsLeft) {
+    left = Math.max(12, anchorRect.left - popWidth - 20);
+    top = Math.max(48, Math.min(anchorRect.top, vh - estHeight - bottomSafe));
+  } else if (fitsBelow) {
     left = Math.max(12, Math.min(anchorRect.right - popWidth, vw - popWidth - 12));
     top = Math.max(48, rawTop);
   } else if (fitsAbove) {
     left = Math.max(12, Math.min(anchorRect.right - popWidth, vw - popWidth - 12));
     top = anchorRect.top - estHeight - 6;
-  } else if (fitsLeft) {
-    left = Math.max(12, anchorRect.left - popWidth - 10);
-    top = Math.max(48, Math.min(anchorRect.top, vh - estHeight - bottomSafe));
   } else {
     left = Math.max(12, Math.min(anchorRect.right - popWidth, vw - popWidth - 12));
     top = Math.max(48, vh - estHeight - bottomSafe);
   }
 
   const handleProbe = async () => {
-    if (!onPingPeer || probingId) return;
-    setProbingId(activePeer.deviceId);
+    if (!onPingPeer || isProbing) return;
+    const targetId = activePeer.deviceId;
+    setProbingId(targetId);
     try {
-      await onPingPeer(activePeer.deviceId);
+      await onPingPeer(targetId);
     } finally {
-      setProbingId("");
+      setProbingId((prev) => (prev === targetId ? "" : prev));
     }
   };
 
   return createPortal(
     <div
       data-peer-telemetry-popover="true"
+      data-peer-telemetry-device={activePeer.deviceId}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
       style={{ position: "fixed", left: `${Math.round(left)}px`, top: `${Math.round(top)}px`, width: `${popWidth}px` }}
       className="z-[90] rounded-[2px] border border-border bg-card text-foreground shadow-lg"
     >
-      {peers.length > 1 && (
-        <div className="flex items-center gap-1 overflow-x-auto border-b border-border/80 bg-muted/25 px-3 py-1.5">
-          {peers.map((p) => {
-            const pOnline = Boolean(p.online || p.status === "online");
-            const active = p.deviceId === activePeer.deviceId;
-            return (
-              <button
-                key={p.deviceId}
-                type="button"
-                data-peer-telemetry-tab={p.deviceId}
-                onClick={() => setSelectedId(p.deviceId)}
-                className={`inline-flex h-7 max-w-[126px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[2px] border px-2 text-[13px] font-medium transition-colors ${
-                  active
-                    ? "border-primary bg-primary/12 text-foreground"
-                    : "border-transparent bg-transparent text-muted-foreground hover:border-border hover:text-foreground"
-                }`}
-              >
-                <span className={`size-2 shrink-0 rounded-full ${pOnline ? "bg-emerald-500" : "bg-amber-500"}`} />
-                <DeviceTypeIcon device={p} size={13} className="text-muted-foreground" />
-                <span className="truncate">{p.alias || p.hostname || p.deviceId}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-
       {/* UU Remote style header: signal bars + 网络延时：X ms + uptime */}
       <div className="flex min-h-[40px] items-center justify-between gap-2 border-b border-border/80 px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
@@ -391,14 +338,14 @@ export function PeerTelemetryPopover({
           type="button"
           size="sm"
           variant="outline"
-          disabled={Boolean(probingId)}
+          disabled={isProbing}
           data-peer-telemetry-ping={activePeer.deviceId}
           onClick={() => void handleProbe()}
           className="h-8 flex-1 gap-1.5 rounded-[2px] px-2 text-[13px]"
         >
-          <RefreshCw size={13} strokeWidth={ICON_STROKE} className={probingId ? "animate-spin" : ""} />
+          <RefreshCw size={13} strokeWidth={ICON_STROKE} className={isProbing ? "animate-spin" : ""} />
           <span className="truncate">
-            {probingId
+            {isProbing
               ? copy.telemetryPingingBtn || "Testing…"
               : isOnline
                 ? copy.telemetryPingBtn || "Test Latency"
