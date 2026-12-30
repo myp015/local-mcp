@@ -595,6 +595,7 @@ export function renderMobileConnectTabMarkup({
   appUpdateState = null,
   copy = {},
   wbCopy = {},
+  transferCopy = {},
   icons = {},
 } = {}) {
   const c = copy || {};
@@ -1593,7 +1594,7 @@ export function renderMobileConnectTabMarkup({
       ${externalAppGroupHtml}
 
       <section class="mobile-tab-section">
-        ${renderFileTransferEntryCardMarkup({ copy: c.transfer || wbCopy?.transfer || {}, icons })}
+        ${renderFileTransferEntryCardMarkup({ copy: transferCopy, icons })}
       </section>
 
       <section class="mobile-tab-section">

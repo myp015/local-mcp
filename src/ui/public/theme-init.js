@@ -43,7 +43,7 @@
   try {
     if (typeof window === "undefined" || typeof fetch !== "function" || window.__lmcpEarlyBoot) return;
     var loc = window.location;
-    if (String(loc.pathname || "").indexOf("/s/") === 0) {
+    if (String(loc.pathname || "").indexOf("/s/") === 0 || String(loc.pathname || "").indexOf("/drop/") === 0) {
       return;
     }
     if (

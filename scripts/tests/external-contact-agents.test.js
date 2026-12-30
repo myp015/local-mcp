@@ -168,6 +168,7 @@ test("Contacts tab and room picker separate own devices from external contacts",
     const sharedBotUiUrl = pathToFileURL(path.resolve("src/ui/public/shared-bot-contacts-ui.js")).href;
     const rawTabs = fs.readFileSync(path.resolve("src/ui/public/mobile-tabs-module.js"), "utf8");
     const patchedTabs = rawTabs
+      .replace('"/assets/file-transfer-module.js"', JSON.stringify(pathToFileURL(path.resolve("src/ui/public/file-transfer-module.js")).href))
       .replace('"/assets/markdown.js"', JSON.stringify(mdUrl))
       .replace('"/assets/about-feedback.js"', JSON.stringify(aboutUrl))
       .replace('"./external-bot-create.js"', JSON.stringify(extCreateUrl))

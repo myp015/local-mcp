@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -7,7 +7,12 @@ import path from "node:path";
 import test from "node:test";
 import { chromium } from "playwright";
 
+import { createAgentHub } from "../../src/agents/hub.js";
+import { createAuditLogger } from "../../src/core/audit.js";
+import { createAuthService } from "../../src/core/auth.js";
+import { createRuntimeConfig } from "../../src/core/config.js";
 import { createFileTransferStore } from "../../src/core/file-transfer-store.js";
+import { createUiRouter } from "../../src/ui/api.js";
 import { createFileTransferRoutes } from "../../src/ui/file-transfer-routes.js";
 import { renderFileTransferEntryCardMarkup, renderFileTransferViewMarkup } from "../../src/ui/public/file-transfer-module.js";
 import { getUiCopy } from "../../src/ui/copy.js";
@@ -15,6 +20,89 @@ import { getUiCopy } from "../../src/ui/copy.js";
 function sha256(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
+
+test("Real workbench serves transfer modules, fits the sessions pane and shares text with a guest", { timeout: 90000 }, async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "lmcp-ft-router-"));
+  const key = randomUUID();
+  const config = createRuntimeConfig({ cwd: root, env: { SECRET_KEY: key, LOCAL_CONTROL_ROOTS: root, UI_LANGUAGE: "zh" } });
+  const hub = createAgentHub({ baseDir: path.join(root, "tasks"), defaultCwd: root, homeDir: root, providers: new Map() });
+  const router = createUiRouter({
+    config,
+    auth: createAuthService({ config }),
+    audit: createAuditLogger({ auditDir: path.join(root, "audit") }),
+    agentHub: hub,
+    homeDir: root,
+    dbPath: path.join(root, "ui-cache.sqlite"),
+    publicDistDir: "",
+  });
+  const server = http.createServer(async (req, res) => {
+    if (!await router.handle(req, res, new URL(req.url, "http://127.0.0.1"))) res.writeHead(404).end();
+  });
+  server.on("upgrade", (req, socket, head) => {
+    if (!router.handleUpgrade(req, socket, head, new URL(req.url, "http://127.0.0.1"))) socket.destroy();
+  });
+  let browser;
+  t.after(async () => {
+    await browser?.close();
+    router.close();
+    await hub.close();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 900 } });
+  const guest = await browser.newPage({ viewport: { width: 375, height: 812 } });
+  const errors = [];
+  for (const tab of [page, guest]) {
+    tab.on("response", (response) => {
+      if (response.status() >= 400) errors.push([response.status(), new URL(response.url()).pathname.replace(/\/drop\/[^/]+/, "/drop/...")]);
+    });
+    tab.on("pageerror", (err) => errors.push(err.message));
+    tab.on("console", (msg) => { if (msg.type() === "error") errors.push(msg.text()); });
+  }
+  const login = await page.request.post(origin + "/api/ui/login", { data: { key }, headers: { Origin: origin } });
+  assert.equal(login.status(), 200);
+  await page.goto(origin + "/remote/chat", { waitUntil: "domcontentloaded" });
+  await page.locator('[data-mobile-tab="connect"]:visible').first().click();
+  const entry = page.locator('[data-action="ft-open-view"]');
+  assert.equal(await entry.locator(".ft-entry-title").innerText(), getUiCopy("zh").transfer.title);
+  const qr = page.waitForResponse((res) => res.url().endsWith("/transfer/rooms/personal/qr"));
+  await entry.click();
+  const { dropUrl } = await (await qr).json();
+  await page.locator("#ft-text-input").fill("Workbench transfer test");
+  await page.locator('[data-action="ft-send-text"]').click();
+  await page.locator(".ft-item-text").filter({ hasText: "Workbench transfer test" }).waitFor();
+  await guest.goto(origin + new URL(dropUrl).pathname, { waitUntil: "domcontentloaded" });
+  await guest.getByText("Workbench transfer test").waitFor();
+
+  for (const [width, height] of [[375, 812], [768, 1024], [1024, 768], [1180, 820], [1440, 900], [2560, 1080], [812, 375]]) {
+    await page.setViewportSize({ width, height });
+    const pane = page.locator(".ft-workbench");
+    const assertFits = async (selector) => {
+      await page.waitForFunction((selector) => {
+        const el = document.querySelector(".ft-workbench");
+        if (!el) return false;
+        const outer = el.getBoundingClientRect();
+        const box = el.querySelector(selector)?.getBoundingClientRect();
+        return document.documentElement.scrollWidth <= innerWidth + 1 && el.scrollWidth <= el.clientWidth + 1 &&
+          box?.width > 0 && box.height > 0 && box.left >= Math.max(outer.left, 0) - 1 &&
+          box.right <= Math.min(outer.right, innerWidth) + 1 && box.top >= Math.max(outer.top, 0) - 1 &&
+          box.bottom <= Math.min(outer.bottom, innerHeight) + 1;
+      }, selector, { timeout: 5000 }).catch((err) => assert.fail(`${selector} clipped at ${width}x${height}: ${err.message}`));
+    };
+    for (const selector of [".ft-item-text", "#ft-text-input", '[data-action="ft-send-text"]']) {
+      await assertFits(selector);
+    }
+    await pane.locator('.ft-main-actions [data-action="ft-toggle-qr"]').click();
+    await pane.locator(".ft-qr-box svg").waitFor();
+    await assertFits(".ft-qr-box svg");
+    await pane.locator(".ft-qr-close").click();
+  }
+  assert.deepEqual(errors, []);
+});
 
 test("Playwright verifies /drop/<token> live sync across PC & mobile viewports plus workbench markup", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "lmcp-ft-pw-"));

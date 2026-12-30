@@ -23,10 +23,7 @@ import {
   syncBotAvatarHosts,
 } from "/assets/bot-avatar.js";
 import { renderBotProfileModalMarkup } from "/assets/bot-profile-module.js";
-import {
-  renderFileTransferEntryCardMarkup,
-  renderFileTransferViewMarkup,
-} from "/assets/file-transfer-module.js";
+import { renderFileTransferViewMarkup } from "/assets/file-transfer-module.js";
 import {
   parseExternalBotShareEnvelope,
   peekExternalBotShareDeliveryId,
@@ -1433,7 +1430,7 @@ class DeviceScopedSet extends DeviceScopedMap {
 }
 
 async function refreshFtState() {
-  if (!state.ft) state.ft = { selected: { kind: "room", id: "personal" }, rooms: [], items: [], jobs: [], qrOpen: true, qrInfo: {} };
+  if (!state.ft) state.ft = { selected: { kind: "room", id: "personal" }, rooms: [], items: [], jobs: [], qrOpen: false, qrInfo: {} };
   const sel = state.ft.selected || { kind: "room", id: "personal" };
   try {
     const [rRes, jRes] = await Promise.all([
@@ -1451,6 +1448,7 @@ async function refreshFtState() {
         apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(sel.id)}/items`),
         apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(sel.id)}/qr`),
       ]);
+      if (state.ft.selected !== sel) return;
       if (iRes.ok && iRes.data) state.ft.items = Array.isArray(iRes.data.items) ? iRes.data.items : [];
       if (qRes.ok && qRes.data) state.ft.qrInfo = { dropUrl: qRes.data.dropUrl || "", qrSvg: qRes.data.qrSvg || "" };
     }
@@ -23418,7 +23416,7 @@ function renderSessionListMarkup() {
         return renderFileTransferViewMarkup({
           ftState: state.ft || {},
           peers: state.peersDevices || [],
-          copy: state.copy?.transfer || {},
+          copy: UI_COPY.transfer || {},
           icons: ICONS,
         });
       }
@@ -23474,6 +23472,7 @@ function renderSessionListMarkup() {
         appUpdateState: isAndroid ? nativeAppUpdateState || readInitialNativeAppUpdateState() || null : null,
         copy: roomCopy(),
         wbCopy: wbCopy(),
+        transferCopy: UI_COPY.transfer,
         icons: ICONS,
       });
     }
@@ -37690,7 +37689,7 @@ document.addEventListener("click", async (e) => {
 
   if (action === "ft-open-view") {
     state.fileTransferOpen = true;
-    state.ft = state.ft || { selected: { kind: "room", id: "personal" }, rooms: [], items: [], jobs: [], qrOpen: true, qrInfo: {}, mobileDetailOpen: true };
+    state.ft = state.ft || { selected: { kind: "room", id: "personal" }, rooms: [], items: [], jobs: [], qrOpen: false, qrInfo: {}, mobileDetailOpen: true };
     patchSessionListOnly({ force: true });
     void refreshFtState();
     return;
@@ -37714,6 +37713,9 @@ document.addEventListener("click", async (e) => {
     const rid = String(actionEl.dataset.roomId || "personal");
     if (!state.ft) state.ft = {};
     state.ft.selected = { kind: "room", id: rid };
+    state.ft.items = [];
+    state.ft.qrInfo = {};
+    state.ft.qrOpen = false;
     state.ft.mobileDetailOpen = true;
     patchSessionListOnly({ force: true });
     void refreshFtState();
@@ -37746,7 +37748,12 @@ document.addEventListener("click", async (e) => {
     const rid = String(actionEl.dataset.roomId || "");
     if (rid && rid !== "personal") {
       await apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}`, { method: "DELETE" });
-      if (state.ft) state.ft.selected = { kind: "room", id: "personal" };
+      if (state.ft) {
+        state.ft.selected = { kind: "room", id: "personal" };
+        state.ft.items = [];
+        state.ft.qrInfo = {};
+        state.ft.qrOpen = false;
+      }
       await refreshFtState();
     }
     return;
@@ -37755,13 +37762,13 @@ document.addEventListener("click", async (e) => {
     const urlStr = state.ft?.qrInfo?.dropUrl || "";
     if (urlStr) {
       try { await navigator.clipboard.writeText(urlStr); } catch {}
-      pushToast(state.copy?.transfer?.qrCopiedToast || "Copied");
+      pushToast(UI_COPY.transfer?.qrCopiedToast || "Copied");
     }
     return;
   }
   if (action === "ft-copy-text") {
     try { await navigator.clipboard.writeText(String(actionEl.dataset.text || "")); } catch {}
-    pushToast(state.copy?.transfer?.copiedTextToast || "Copied");
+    pushToast(UI_COPY.transfer?.copiedTextToast || "Copied");
     return;
   }
   if (action === "ft-pick-file") {
