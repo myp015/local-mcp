@@ -193,6 +193,81 @@ test("desktop workbenchApiRequest whitelists transfer routes, binary chunk uploa
 
     // Confirm receiveDir inside root stays untouched & valid
     assert.equal(realpathSync.native(store.getReceiveDir()).toLowerCase().includes("recv"), true);
+
+    // 6. Plain-object .call() without RuntimeManager prototype helpers works cleanly
+    const plainCaller = {
+      ensureDesktopWorkbench: async () => ({ ready: true, mode: "idle", port, uiToken }),
+      idleWorkbenchPort: port,
+      idleWorkbenchSecret: secretKey,
+      sessionPort: 99999,
+      sessionSecret: "wrong-session-secret",
+    };
+    const plainSum = await RuntimeManager.prototype.workbenchApiRequest.call(plainCaller, {
+      method: "GET",
+      pathname: "/api/ui/transfer/summary",
+    });
+    assert.equal(plainSum.ok, true);
+    const delPolicy = await RuntimeManager.prototype.workbenchApiRequest.call(plainCaller, {
+      method: "DELETE",
+      pathname: "/api/ui/policy",
+    });
+    assert.equal(delPolicy.ok, false);
+    assert.equal(delPolicy.error, "Unsupported workbench API path");
+
+    // 7. Empty chunk upload (bodyBase64 === "") keeps application/octet-stream
+    let seenChunkCt = "";
+    const probeSrv = http.createServer((req, res) => {
+      seenChunkCt = String(req.headers["content-type"] || "");
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, receivedBytes: 0 }));
+      });
+    });
+    await new Promise((r) => probeSrv.listen(0, "127.0.0.1", r));
+    try {
+      const probePort = probeSrv.address().port;
+      const probeCaller = {
+        ensureDesktopWorkbench: async () => ({ ready: true, mode: "idle", port: probePort, uiToken }),
+      };
+      const emptyChunkRes = await RuntimeManager.prototype.workbenchApiRequest.call(probeCaller, {
+        method: "POST",
+        pathname: "/api/ui/transfer/rooms/personal/items/upload/chunk?uploadId=up_test&offset=0",
+        bodyBase64: "",
+      });
+      assert.equal(emptyChunkRes.ok, true);
+      assert.equal(seenChunkCt, "application/octet-stream");
+    } finally {
+      probeSrv.closeAllConnections?.();
+      await new Promise((r) => probeSrv.close(r));
+    }
+
+    // 8. wb.mode="idle" picks idleWorkbenchSecret over sessionSecret for HMAC proof
+    const outsideTarget2 = path.join(outsideDir, "saved-idle.bin");
+    const idleHarness = Object.create(RuntimeManager.prototype);
+    idleHarness.idleWorkbenchPort = port;
+    idleHarness.idleWorkbenchSecret = secretKey;
+    idleHarness.sessionPort = 99999;
+    idleHarness.sessionSecret = "mismatched-session-secret";
+    idleHarness.ensureDesktopWorkbench = async () => ({ ready: true, mode: "idle", port, uiToken });
+    idleHarness.registerApprovedTransferSavePath(outsideTarget2);
+    const idleProofRes = await idleHarness.workbenchApiRequest({
+      method: "POST",
+      pathname: `/api/ui/transfer/rooms/personal/items/${encodeURIComponent(itemId)}/receive`,
+      body: { destPath: outsideTarget2 },
+    });
+    assert.equal(idleProofRes.ok, true);
+    assert.equal(sha256(readFileSync(outsideTarget2)), sha256(payload));
+
+    // 9. Static regression guard for FileTransferView.jsx response shape & chunked base64
+    const viewSrc = readFileSync(
+      path.resolve(process.cwd(), "desktop", "renderer-src", "FileTransferView.jsx"),
+      "utf8"
+    );
+    assert.equal(/\b(?:res|rRes|jRes|lRes|initRes)\??\.data\b/.test(viewSrc), false, "FileTransferView must not read .data wrapper");
+    assert.equal(/String\.fromCharCode\(\s*\.\.\./.test(viewSrc), false, "FileTransferView must not spread Uint8Array into String.fromCharCode");
+    assert.equal(/\bfile\.arrayBuffer\(/.test(viewSrc), false, "FileTransferView must not read full file via file.arrayBuffer()");
+    assert.equal(viewSrc.includes("file.slice("), true, "FileTransferView must slice blobs in chunks");
   } finally {
     routes.dispose();
     store.dispose();

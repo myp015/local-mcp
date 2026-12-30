@@ -56,6 +56,16 @@ function fmtRemain(ms) {
   return `${mins}m`;
 }
 
+function uint8ToBase64(u8) {
+  let binary = "";
+  const block = 8192;
+  for (let i = 0; i < u8.length; i += block) {
+    const slice = u8.subarray(i, Math.min(u8.length, i + block));
+    binary += String.fromCharCode.apply(null, slice);
+  }
+  return btoa(binary);
+}
+
 async function wbApi(api, method, pathname, body = undefined) {
   const res = await api.invoke("workbenchApi", { method, pathname, ...(body !== undefined ? { body } : {}) });
   return res || { ok: false, error: "Request failed" };
@@ -105,27 +115,27 @@ export function FileTransferView({
       wbApi(api, "GET", "/api/ui/transfer/rooms"),
       wbApi(api, "GET", "/api/ui/transfer/jobs"),
     ]);
-    if (rRes?.ok && rRes.data) {
-      setRooms(Array.isArray(rRes.data.rooms) ? rRes.data.rooms : []);
-      if (rRes.data.receiveDir) setReceiveDir(rRes.data.receiveDir);
+    if (rRes?.ok) {
+      setRooms(Array.isArray(rRes.rooms) ? rRes.rooms : []);
+      if (rRes.receiveDir) setReceiveDir(rRes.receiveDir);
     }
-    if (jRes?.ok && jRes.data) {
-      setJobs(Array.isArray(jRes.data.jobs) ? jRes.data.jobs : []);
+    if (jRes?.ok) {
+      setJobs(Array.isArray(jRes.jobs) ? jRes.jobs : []);
     }
   }, [api]);
 
   const loadRoomItems = useCallback(async (roomId, sync = false) => {
     const q = sync ? "?sync=1" : "";
     const res = await wbApi(api, "GET", `/api/ui/transfer/rooms/${encodeURIComponent(roomId)}/items${q}`);
-    if (res?.ok && res.data) {
-      setItems(Array.isArray(res.data.items) ? res.data.items : []);
+    if (res?.ok) {
+      setItems(Array.isArray(res.items) ? res.items : []);
     }
   }, [api]);
 
   const loadRoomQr = useCallback(async (roomId) => {
     const res = await wbApi(api, "GET", `/api/ui/transfer/rooms/${encodeURIComponent(roomId)}/qr`);
-    if (res?.ok && res.data) {
-      setQrInfo({ dropUrl: res.data.dropUrl || "", qrSvg: res.data.qrSvg || "" });
+    if (res?.ok) {
+      setQrInfo({ dropUrl: res.dropUrl || "", qrSvg: res.qrSvg || "" });
     }
   }, [api]);
 
@@ -139,8 +149,8 @@ export function FileTransferView({
     let pathToList = targetPath;
     if (!pathToList) {
       const rRes = await wbApi(api, "GET", `/api/ui/transfer/fs/roots?deviceId=${encodeURIComponent(deviceId)}`);
-      if (rRes?.ok && rRes.data) {
-        const list = Array.isArray(rRes.data.roots) ? rRes.data.roots : [];
+      if (rRes?.ok) {
+        const list = Array.isArray(rRes.roots) ? rRes.roots : [];
         setterRoots(list);
         pathToList = list[0]?.path || "";
       }
@@ -154,13 +164,13 @@ export function FileTransferView({
       "GET",
       `/api/ui/transfer/fs/list?deviceId=${encodeURIComponent(deviceId)}&path=${encodeURIComponent(pathToList)}`
     );
-    if (lRes?.ok && lRes.data) {
-      setterPath(lRes.data.path || pathToList);
-      setterParent(lRes.data.parent || "");
-      setterEntries(Array.isArray(lRes.data.entries) ? lRes.data.entries : []);
+    if (lRes?.ok) {
+      setterPath(lRes.path || pathToList);
+      setterParent(lRes.parent || "");
+      setterEntries(Array.isArray(lRes.entries) ? lRes.entries : []);
       setterSel(new Set());
     } else {
-      onToast?.(lRes?.data?.error || lRes?.error || copy.readonlyBlocked || "Failed to list directory");
+      onToast?.(lRes?.error || copy.readonlyBlocked || "Failed to list directory");
     }
   }, [api, copy.readonlyBlocked, onToast]);
 
@@ -205,7 +215,7 @@ export function FileTransferView({
       if (res?.ok) {
         await loadRoomItems(selectedMode.id, false);
       } else {
-        onToast?.(res?.data?.error || res?.error || "Failed to send files");
+        onToast?.(res?.error || "Failed to send files");
       }
     } finally {
       setBusy(false);
@@ -214,36 +224,55 @@ export function FileTransferView({
 
   const uploadBlobFiles = async (files) => {
     if (selectedMode.kind !== "room") return;
-    for (const file of files) {
-      const initRes = await wbApi(
-        api,
-        "POST",
-        `/api/ui/transfer/rooms/${encodeURIComponent(selectedMode.id)}/items/upload/init`,
-        { name: file.name || "pasted.png", size: file.size || 0, mime: file.type || "application/octet-stream" }
-      );
-      if (!initRes?.ok || !initRes.data?.uploadId) continue;
-      const uploadId = initRes.data.uploadId;
-      const buf = new Uint8Array(await file.arrayBuffer());
-      let offset = 0;
-      const step = 256 * 1024;
-      while (offset < buf.length) {
-        const chunk = buf.subarray(offset, Math.min(buf.length, offset + step));
-        await api.invoke("workbenchApi", {
-          method: "POST",
-          pathname: `/api/ui/transfer/rooms/${encodeURIComponent(selectedMode.id)}/items/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&offset=${offset}`,
-          bodyBase64: btoa(String.fromCharCode(...chunk)),
-          headers: { "Content-Type": "application/octet-stream", "X-Drop-Offset": String(offset) },
-        });
-        offset += chunk.length;
+    setBusy(true);
+    try {
+      for (const file of files) {
+        const total = Math.max(0, Number(file.size) || 0);
+        const initRes = await wbApi(
+          api,
+          "POST",
+          `/api/ui/transfer/rooms/${encodeURIComponent(selectedMode.id)}/items/upload/init`,
+          { name: file.name || "pasted.png", size: total, mime: file.type || "application/octet-stream" }
+        );
+        if (!initRes?.ok || !initRes.uploadId) {
+          onToast?.(initRes?.error || "Upload init failed");
+          continue;
+        }
+        const uploadId = initRes.uploadId;
+        let offset = 0;
+        const step = 256 * 1024;
+        let failed = false;
+        while (offset < total) {
+          const end = Math.min(total, offset + step);
+          const sliceBuf = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+          const chunkRes = await api.invoke("workbenchApi", {
+            method: "POST",
+            pathname: `/api/ui/transfer/rooms/${encodeURIComponent(selectedMode.id)}/items/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&offset=${offset}`,
+            bodyBase64: uint8ToBase64(sliceBuf),
+            headers: { "Content-Type": "application/octet-stream", "X-Drop-Offset": String(offset) },
+          });
+          if (!chunkRes?.ok) {
+            onToast?.(chunkRes?.error || "Chunk upload failed");
+            failed = true;
+            break;
+          }
+          offset = Number(chunkRes.receivedBytes ?? end);
+        }
+        if (failed) continue;
+        const doneRes = await wbApi(
+          api,
+          "POST",
+          `/api/ui/transfer/rooms/${encodeURIComponent(selectedMode.id)}/items/upload/complete`,
+          { uploadId }
+        );
+        if (!doneRes?.ok) {
+          onToast?.(doneRes?.error || "Upload finalize failed");
+        }
       }
-      await wbApi(
-        api,
-        "POST",
-        `/api/ui/transfer/rooms/${encodeURIComponent(selectedMode.id)}/items/upload/complete`,
-        { uploadId }
-      );
+      await loadRoomItems(selectedMode.id, false);
+    } finally {
+      setBusy(false);
     }
-    await loadRoomItems(selectedMode.id, false);
   };
 
   const handleSendText = async () => {
@@ -259,19 +288,19 @@ export function FileTransferView({
     if (res?.ok) {
       await loadRoomItems(selectedMode.id, false);
     } else {
-      onToast?.(res?.data?.error || res?.error || "Failed to send text");
+      onToast?.(res?.error || "Failed to send text");
     }
   };
 
   const handleCreateQrRoom = async () => {
     const res = await wbApi(api, "POST", "/api/ui/transfer/rooms", { ttlKey: "1h" });
-    if (res?.ok && res.data?.room) {
+    if (res?.ok && res.room) {
       await loadRoomsAndJobs();
-      setSelectedMode({ kind: "room", id: res.data.room.roomId });
-      setQrInfo({ dropUrl: res.data.dropUrl || "", qrSvg: res.data.qrSvg || "" });
+      setSelectedMode({ kind: "room", id: res.room.roomId });
+      setQrInfo({ dropUrl: res.dropUrl || "", qrSvg: res.qrSvg || "" });
       setQrOpen(true);
     } else {
-      onToast?.(res?.data?.error || res?.error || "Failed to create QR room");
+      onToast?.(res?.error || "Failed to create QR room");
     }
   };
 
@@ -286,9 +315,11 @@ export function FileTransferView({
     const picked = await api.invoke("pickTransferFolder");
     if (!picked?.canceled && picked?.path) {
       const res = await wbApi(api, "POST", "/api/ui/transfer/settings", { receiveDir: picked.path });
-      if (res?.ok && res.data?.receiveDir) {
-        setReceiveDir(res.data.receiveDir);
-        onToast?.(res.data.receiveDir);
+      if (res?.ok && res.receiveDir) {
+        setReceiveDir(res.receiveDir);
+        onToast?.(res.receiveDir);
+      } else if (!res?.ok) {
+        onToast?.(res?.error || "Failed to update receive directory");
       }
     }
   };
@@ -310,7 +341,7 @@ export function FileTransferView({
       await loadRoomItems(selectedMode.id, false);
       await loadRoomsAndJobs();
     } else {
-      onToast?.(res?.data?.error || res?.error || "Receive failed");
+      onToast?.(res?.error || "Receive failed");
     }
   };
 
@@ -356,7 +387,7 @@ export function FileTransferView({
       if (direction === "push") setLocalSelected(new Set());
       else setRemoteSelected(new Set());
     } else {
-      onToast?.(res?.data?.error || res?.error || "Transfer start failed");
+      onToast?.(res?.error || "Transfer start failed");
     }
   };
 
@@ -373,7 +404,7 @@ export function FileTransferView({
     if (res?.ok) {
       await loadFsSide(side, devId, parentPath);
     } else {
-      onToast?.(res?.data?.error || res?.error || "Create folder failed");
+      onToast?.(res?.error || "Create folder failed");
     }
   };
 

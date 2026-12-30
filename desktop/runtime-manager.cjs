@@ -867,6 +867,68 @@ function readLastNonEmptyLogLine(filePath, maxBytes = 8192) {
   }
 }
 
+function matchAllowedTransferApi(cleanPath, cleanMethod) {
+  if (!cleanPath || !cleanPath.startsWith("/api/ui/transfer")) return null;
+  if (/[#\\\x00-\x1f\x7f]/.test(cleanPath) || cleanPath.includes("//")) return null;
+  let parsed;
+  try {
+    parsed = new URL(cleanPath, "http://127.0.0.1");
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== "http://127.0.0.1") return null;
+  if (parsed.pathname !== "/api/ui/transfer" && !parsed.pathname.startsWith("/api/ui/transfer/")) return null;
+  const rel = parsed.pathname.slice("/api/ui/transfer/".length);
+  const rawSegs = rel.split("/").filter(Boolean);
+  const segs = [];
+  for (const raw of rawSegs) {
+    let decoded;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      return null;
+    }
+    if (!decoded || decoded === "." || decoded === ".." || /[\/\\?#\x00-\x1f\x7f]/.test(decoded)) {
+      return null;
+    }
+    segs.push(decoded);
+  }
+  const n = segs.length;
+  let allowed = false;
+  let isChunkUpload = false;
+  let isReceive = false;
+  if (n === 1 && segs[0] === "summary" && cleanMethod === "GET") allowed = true;
+  else if (n === 1 && segs[0] === "settings" && cleanMethod === "POST") allowed = true;
+  else if (n === 1 && segs[0] === "rooms" && (cleanMethod === "GET" || cleanMethod === "POST")) allowed = true;
+  else if (n === 2 && segs[0] === "rooms" && cleanMethod === "DELETE") allowed = true;
+  else if (n === 3 && segs[0] === "rooms" && segs[2] === "qr" && cleanMethod === "GET") allowed = true;
+  else if (n === 3 && segs[0] === "rooms" && (segs[2] === "rotate-token" || segs[2] === "extend") && cleanMethod === "POST") allowed = true;
+  else if (n === 3 && segs[0] === "rooms" && segs[2] === "items" && cleanMethod === "GET") allowed = true;
+  else if (n === 4 && segs[0] === "rooms" && segs[2] === "items" && (segs[3] === "text" || segs[3] === "local-files") && cleanMethod === "POST") allowed = true;
+  else if (n === 5 && segs[0] === "rooms" && segs[2] === "items" && segs[3] === "upload" && cleanMethod === "POST") {
+    if (segs[4] === "init" || segs[4] === "complete") allowed = true;
+    else if (segs[4] === "chunk") {
+      allowed = true;
+      isChunkUpload = true;
+    }
+  } else if (n === 4 && segs[0] === "rooms" && segs[2] === "items" && cleanMethod === "DELETE") allowed = true;
+  else if (n === 5 && segs[0] === "rooms" && segs[2] === "items" && segs[4] === "receive" && cleanMethod === "POST") {
+    allowed = true;
+    isReceive = true;
+  } else if (n === 2 && segs[0] === "fs" && (segs[1] === "roots" || segs[1] === "list") && cleanMethod === "GET") allowed = true;
+  else if (n === 2 && segs[0] === "fs" && segs[1] === "mkdir" && cleanMethod === "POST") allowed = true;
+  else if (n === 1 && segs[0] === "jobs" && cleanMethod === "GET") allowed = true;
+  else if (n === 2 && segs[0] === "jobs" && (segs[1] === "start" || segs[1] === "clear-finished") && cleanMethod === "POST") allowed = true;
+  else if (n === 3 && segs[0] === "jobs" && (segs[2] === "pause" || segs[2] === "resume" || segs[2] === "cancel") && cleanMethod === "POST") allowed = true;
+  if (!allowed) return null;
+  return {
+    normalizedPath: `${parsed.pathname}${parsed.search}`,
+    searchParams: parsed.searchParams,
+    isChunkUpload,
+    isReceive,
+  };
+}
+
 class RuntimeManager extends EventEmitter {
   constructor(rootDir, options = {}) {
     super();
@@ -12601,68 +12663,6 @@ class RuntimeManager extends EventEmitter {
     return typeof exp === "number" && exp > now;
   }
 
-  _matchAllowedTransferApi(cleanPath, cleanMethod) {
-    if (!cleanPath || !cleanPath.startsWith("/api/ui/transfer")) return null;
-    if (/[#\\\x00-\x1f\x7f]/.test(cleanPath) || cleanPath.includes("//")) return null;
-    let parsed;
-    try {
-      parsed = new URL(cleanPath, "http://127.0.0.1");
-    } catch {
-      return null;
-    }
-    if (parsed.origin !== "http://127.0.0.1") return null;
-    if (parsed.pathname !== "/api/ui/transfer" && !parsed.pathname.startsWith("/api/ui/transfer/")) return null;
-    const rel = parsed.pathname.slice("/api/ui/transfer/".length);
-    const rawSegs = rel.split("/").filter(Boolean);
-    const segs = [];
-    for (const raw of rawSegs) {
-      let decoded;
-      try {
-        decoded = decodeURIComponent(raw);
-      } catch {
-        return null;
-      }
-      if (!decoded || decoded === "." || decoded === ".." || /[\/\\?#\x00-\x1f\x7f]/.test(decoded)) {
-        return null;
-      }
-      segs.push(decoded);
-    }
-    const n = segs.length;
-    let allowed = false;
-    let isChunkUpload = false;
-    let isReceive = false;
-    if (n === 1 && segs[0] === "summary" && cleanMethod === "GET") allowed = true;
-    else if (n === 1 && segs[0] === "settings" && cleanMethod === "POST") allowed = true;
-    else if (n === 1 && segs[0] === "rooms" && (cleanMethod === "GET" || cleanMethod === "POST")) allowed = true;
-    else if (n === 2 && segs[0] === "rooms" && cleanMethod === "DELETE") allowed = true;
-    else if (n === 3 && segs[0] === "rooms" && segs[2] === "qr" && cleanMethod === "GET") allowed = true;
-    else if (n === 3 && segs[0] === "rooms" && (segs[2] === "rotate-token" || segs[2] === "extend") && cleanMethod === "POST") allowed = true;
-    else if (n === 3 && segs[0] === "rooms" && segs[2] === "items" && cleanMethod === "GET") allowed = true;
-    else if (n === 4 && segs[0] === "rooms" && segs[2] === "items" && (segs[3] === "text" || segs[3] === "local-files") && cleanMethod === "POST") allowed = true;
-    else if (n === 5 && segs[0] === "rooms" && segs[2] === "items" && segs[3] === "upload" && cleanMethod === "POST") {
-      if (segs[4] === "init" || segs[4] === "complete") allowed = true;
-      else if (segs[4] === "chunk") {
-        allowed = true;
-        isChunkUpload = true;
-      }
-    } else if (n === 4 && segs[0] === "rooms" && segs[2] === "items" && cleanMethod === "DELETE") allowed = true;
-    else if (n === 5 && segs[0] === "rooms" && segs[2] === "items" && segs[4] === "receive" && cleanMethod === "POST") {
-      allowed = true;
-      isReceive = true;
-    } else if (n === 2 && segs[0] === "fs" && (segs[1] === "roots" || segs[1] === "list") && cleanMethod === "GET") allowed = true;
-    else if (n === 2 && segs[0] === "fs" && segs[1] === "mkdir" && cleanMethod === "POST") allowed = true;
-    else if (n === 1 && segs[0] === "jobs" && cleanMethod === "GET") allowed = true;
-    else if (n === 2 && segs[0] === "jobs" && (segs[1] === "start" || segs[1] === "clear-finished") && cleanMethod === "POST") allowed = true;
-    else if (n === 3 && segs[0] === "jobs" && (segs[2] === "pause" || segs[2] === "resume" || segs[2] === "cancel") && cleanMethod === "POST") allowed = true;
-    if (!allowed) return null;
-    return {
-      normalizedPath: `${parsed.pathname}${parsed.search}`,
-      searchParams: parsed.searchParams,
-      isChunkUpload,
-      isReceive,
-    };
-  }
-
   async workbenchApiRequest({ method = "GET", pathname = "", body = null, bodyBase64 = "", headers: callerHeaders = null } = {}) {
     const allowedPaths = new Set(["/api/ui/policy", "/api/ui/preferences", "/api/ui/questions"]);
     const cleanPath = String(pathname || "").trim();
@@ -12696,8 +12696,9 @@ class RuntimeManager extends EventEmitter {
         }
       }
     }
-    const transferMatch = this._matchAllowedTransferApi(cleanPath, cleanMethod);
-    if (!allowedPaths.has(cleanPath) && !isAllowedPeerUiProxy && !transferMatch) {
+    const isAllowedLegacyPath = allowedPaths.has(cleanPath) && cleanMethod !== "DELETE";
+    const transferMatch = matchAllowedTransferApi(cleanPath, cleanMethod);
+    if (!isAllowedLegacyPath && !isAllowedPeerUiProxy && !transferMatch) {
       return { ok: false, error: "Unsupported workbench API path" };
     }
     const wb = await this.ensureDesktopWorkbench();
@@ -12709,11 +12710,11 @@ class RuntimeManager extends EventEmitter {
       Accept: "application/json",
     };
     let reqBody = undefined;
-    if (transferMatch?.isChunkUpload && bodyBase64) {
-      if (typeof bodyBase64 !== "string" || bodyBase64.length > 6 * 1024 * 1024) {
+    if (transferMatch?.isChunkUpload && typeof bodyBase64 === "string" && (bodyBase64.length > 0 || body === null)) {
+      if (bodyBase64.length > 6 * 1024 * 1024) {
         return { ok: false, status: 413, error: "Upload chunk too large." };
       }
-      const rawBuf = Buffer.from(bodyBase64, "base64");
+      const rawBuf = bodyBase64.length > 0 ? Buffer.from(bodyBase64, "base64") : Buffer.alloc(0);
       if (rawBuf.length > 4 * 1024 * 1024) {
         return { ok: false, status: 413, error: "Upload chunk too large." };
       }
@@ -12729,9 +12730,13 @@ class RuntimeManager extends EventEmitter {
     } else if (cleanMethod !== "GET" && cleanMethod !== "DELETE") {
       reqHeaders["Content-Type"] = "application/json";
     }
-    if (transferMatch?.isReceive && body?.destPath && this._hasApprovedTransferSavePath(body.destPath)) {
+    if (transferMatch?.isReceive && body?.destPath && this._hasApprovedTransferSavePath?.(body.destPath)) {
       const secret = String(
-        this._getLivePeerBackendEndpoint?.()?.secret || this.sessionSecret || this.idleWorkbenchSecret || ""
+        wb.mode === "idle" || (this.idleWorkbenchPort && Number(wb.port) === Number(this.idleWorkbenchPort))
+          ? this.idleWorkbenchSecret
+          : wb.mode === "session" || (this.sessionPort && Number(wb.port) === Number(this.sessionPort))
+            ? this.sessionSecret
+            : this._getLivePeerBackendEndpoint?.()?.secret || this.sessionSecret || this.idleWorkbenchSecret || ""
       ).trim();
       if (secret) {
         const exp = String(Date.now() + 60_000);
