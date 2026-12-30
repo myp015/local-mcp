@@ -7466,7 +7466,7 @@ function prepareMediaStreamUrl(rawUrl) {
   }
   const relPath = `${parsed.pathname}${parsed.search}`;
   const isMediaRoute =
-    /^\/api\/(?:peers\/[^/]+\/)?ui\/(?:workspace\/file-raw|workspace\/download|attachments\/file)$/i.test(
+    /^\/api\/(?:peers\/[^/]+\/)?ui\/(?:workspace\/file-raw|workspace\/download|workspace\/media-transcode|attachments\/file)$/i.test(
       parsed.pathname
     );
   if (!isMediaRoute) return resolved;
@@ -7622,6 +7622,8 @@ async function openInAppMediaOverlay({ url, name = "", mime = "", kind = "video"
 globalThis.__lmcpMobileFetch = unifiedFetch;
 globalThis.__lmcpP2pFetch = p2pMediaFetch;
 globalThis.__lmcpResolveApiUrl = resolveApiUrl;
+globalThis.__lmcpResolveApiOrigin = resolveApiOrigin;
+globalThis.__lmcpGetMobileAuthHeaders = () => buildUnifiedRequestHeaders({}, {});
 globalThis.__lmcpPrepareMediaStreamUrl = prepareMediaStreamUrl;
 globalThis.__lmcpIsMobileBridge = () => isMobileContainerEnv();
 
@@ -41823,12 +41825,7 @@ document.addEventListener("click", async (e) => {
 
   if (action === "file-play-transcode") {
     if (state.openFile && state.openFile.transcodeUrl) {
-      state.openFile.mediaState = {
-        ...(state.openFile.mediaState || {}),
-        transcodeActive: true,
-        playbackError: false,
-      };
-      patchRightPane();
+      activateOpenFileTranscode(state.openFile);
     }
     return;
   }
@@ -47214,6 +47211,53 @@ document.addEventListener("submit", async (e) => {
   }
 });
 
+function activateOpenFileTranscode(f) {
+  if (!f?.transcodeUrl) return;
+  const ms = f.mediaState || {};
+  const prepared = prepareMediaStreamUrl(f.transcodeUrl);
+  if (prepared && typeof prepared.then === "function") {
+    f.mediaState = {
+      ...ms,
+      transcodeActive: true,
+      loading: true,
+      resolvedTranscodeUrl: "",
+      playbackError: false,
+    };
+    patchRightPane();
+    prepared
+      .then((nextUrl) => {
+        if (state.openFile !== f) return;
+        f.mediaState = {
+          ...(f.mediaState || {}),
+          transcodeActive: true,
+          loading: false,
+          resolvedTranscodeUrl: typeof nextUrl === "string" ? nextUrl : "",
+          playbackError: false,
+        };
+        patchRightPane();
+      })
+      .catch(() => {
+        if (state.openFile !== f) return;
+        f.mediaState = {
+          ...(f.mediaState || {}),
+          transcodeActive: true,
+          loading: false,
+          playbackError: true,
+        };
+        patchRightPane();
+      });
+    return;
+  }
+  f.mediaState = {
+    ...ms,
+    transcodeActive: true,
+    loading: false,
+    resolvedTranscodeUrl: typeof prepared === "string" ? prepared : "",
+    playbackError: false,
+  };
+  patchRightPane();
+}
+
 function handleOpenFileMediaPlaybackError() {
   const f = state.openFile;
   if (!f) return;
@@ -47243,8 +47287,7 @@ function handleOpenFileMediaPlaybackError() {
     return;
   }
   if (f.transcodeUrl && !ms.transcodeActive) {
-    f.mediaState = { ...ms, transcodeActive: true, loading: false, playbackError: false };
-    patchRightPane();
+    activateOpenFileTranscode(f);
     return;
   }
   f.mediaState = { ...ms, loading: false, playbackError: true };

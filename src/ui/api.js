@@ -1409,8 +1409,9 @@ export function createUiRouter({
     const isMediaPath =
       p === "/api/ui/workspace/file-raw" ||
       p === "/api/ui/workspace/download" ||
+      p === "/api/ui/workspace/media-transcode" ||
       p === "/api/ui/attachments/file" ||
-      /^\/api\/peers\/[^/]+\/ui\/(?:workspace\/file-raw|workspace\/download|attachments\/file)$/.test(p);
+      /^\/api\/peers\/[^/]+\/ui\/(?:workspace\/file-raw|workspace\/download|workspace\/media-transcode|attachments\/file)$/.test(p);
     if (!isMediaPath) return null;
     const isAttachment = p.endsWith("/attachments/file");
     const targetKey = isAttachment
@@ -1427,8 +1428,9 @@ export function createUiRouter({
     return (
       p === "/api/ui/workspace/file-raw" ||
       p === "/api/ui/workspace/download" ||
+      p === "/api/ui/workspace/media-transcode" ||
       p === "/api/ui/attachments/file" ||
-      /^\/api\/peers\/[^/]+\/ui\/(?:workspace\/file-raw|workspace\/download|attachments\/file)$/.test(p)
+      /^\/api\/peers\/[^/]+\/ui\/(?:workspace\/file-raw|workspace\/download|workspace\/media-transcode|attachments\/file)$/.test(p)
     );
   }
 
@@ -3137,6 +3139,16 @@ export function createUiRouter({
           handle(localReq, localRes, localUrl, { peerContext: null, internalP2pAuth, skipPeerProxy: true }),
       });
       if (proxied) return true;
+    }
+
+    if (req.method === "OPTIONS" && pathname.startsWith("/assets/viewers/") && isTrustedMobileOriginHeader(req)) {
+      const preflightCors = buildUiCorsHeaders(req, { allowOrigin: true, isPreflight: true });
+      res.writeHead(204, {
+        ...SECURITY_HEADERS,
+        ...preflightCors,
+      });
+      res.end();
+      return true;
     }
 
     // 1. Root portal (GET /), Remote Chat shell (/remote/chat), and static assets (/assets/*)

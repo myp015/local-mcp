@@ -8,11 +8,20 @@ export function isSupported() {
   }
 }
 
-export function attachMpegtsPlayer(videoEl, { url, type = "mpegts", onError } = {}) {
+export function attachMpegtsPlayer(videoEl, { url, type = "mpegts", headers, onError } = {}) {
   if (!videoEl || !url || !isSupported()) {
     onError?.(new Error("MSE playback not supported in this browser"));
     return { destroy() {} };
   }
+
+  const isSameOrigin = (() => {
+    try {
+      const parsed = new URL(url, window.location.href);
+      return parsed.origin === window.location.origin;
+    } catch {
+      return true;
+    }
+  })();
 
   const player = mpegts.createPlayer(
     {
@@ -25,6 +34,7 @@ export function attachMpegtsPlayer(videoEl, { url, type = "mpegts", onError } = 
       enableWorker: false,
       lazyLoad: true,
       autoCleanupSourceBuffer: true,
+      ...(!isSameOrigin && headers && typeof headers === "object" ? { headers } : {}),
     }
   );
 

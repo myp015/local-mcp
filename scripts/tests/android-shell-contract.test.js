@@ -400,6 +400,14 @@ test("sync-android-assets.mjs produces complete offline web shell payload inside
     "assets/favicon.png",
     "assets/favicon.ico",
     "assets/manifest.json",
+    "assets/viewers/pdf-viewer.js",
+    "assets/viewers/pdf-worker.js",
+    "assets/viewers/docx-viewer.js",
+    "assets/viewers/xlsx-viewer.js",
+    "assets/viewers/pptx-viewer.js",
+    "assets/viewers/zip-viewer.js",
+    "assets/viewers/mpegts-player.js",
+    "assets/viewers/hls-player.js",
   ];
   for (const rel of requiredFiles) {
     const full = path.join(webDir, rel);

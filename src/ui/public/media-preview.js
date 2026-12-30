@@ -18,18 +18,42 @@ let activeMediaPlayerHandle = null;
 let activeMediaBlobUrl = "";
 let activeMediaFetchCtrl = null;
 
-function getViewerAssetUrl(fileName) {
-  const isMobileBridge =
-    typeof globalThis.__lmcpIsMobileBridge === "function" && globalThis.__lmcpIsMobileBridge();
-  if (isMobileBridge && typeof globalThis.__lmcpResolveApiUrl === "function") {
-    return globalThis.__lmcpResolveApiUrl(`/assets/viewers/${fileName}`);
+function getRemoteViewerOrigin() {
+  try {
+    const rawOrigin =
+      typeof globalThis.__lmcpResolveApiOrigin === "function"
+        ? String(globalThis.__lmcpResolveApiOrigin() || "").trim().replace(/\/+$/, "")
+        : "";
+    if (!rawOrigin || !/^https?:\/\//i.test(rawOrigin)) return "";
+    if (typeof window !== "undefined" && window.location?.origin && rawOrigin === window.location.origin) {
+      return "";
+    }
+    return rawOrigin;
+  } catch {
+    return "";
   }
+}
+
+async function importViewerModule(fileName) {
+  let verSuffix = "";
   try {
     const v = document.querySelector('meta[name="lmcp-ui-version"]')?.getAttribute("content") || "";
-    return `/assets/viewers/${fileName}${v ? `?v=${encodeURIComponent(v)}` : ""}`;
-  } catch {
-    return `/assets/viewers/${fileName}`;
+    verSuffix = v ? `?v=${encodeURIComponent(v)}` : "";
+  } catch {}
+  const candidates = [`/assets/viewers/${fileName}${verSuffix}`];
+  const remoteOrigin = getRemoteViewerOrigin();
+  if (remoteOrigin) {
+    candidates.push(`${remoteOrigin}/assets/viewers/${fileName}`);
   }
+  let lastErr = null;
+  for (const url of candidates) {
+    try {
+      return await import(/* @vite-ignore */ url);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error(`Failed to load viewer module: ${fileName}`);
 }
 
 function formatDurationSec(seconds) {
@@ -572,7 +596,9 @@ export function renderWorkspaceMediaBody(file, { wb, icons, formatBytes, hideBar
     const downloadLabel = wb.filesDownload || wb.filesDownloadOriginal || "Download File";
     const engine = ms.transcodeActive ? "transcode" : String(file.playerEngine || "native");
     const effectiveStreamUrl = ms.resolvedStreamUrl || streamUrl;
-    const activeStreamUrl = ms.transcodeActive ? resolveUrl(file.transcodeUrl) : effectiveStreamUrl;
+    const activeStreamUrl = ms.transcodeActive
+      ? ms.resolvedTranscodeUrl || resolveUrl(file.transcodeUrl)
+      : effectiveStreamUrl;
     const isMobileCrossOrigin = typeof globalThis.__lmcpIsMobileBridge === "function" && globalThis.__lmcpIsMobileBridge();
     const hasPreparedTicket = Boolean(ms.resolvedStreamUrl && /[?&]mt=/.test(ms.resolvedStreamUrl));
     const useDirectSrc = engine === "native" && (!isMobileCrossOrigin || hasPreparedTicket);
@@ -820,11 +846,16 @@ export async function mountWorkspaceMediaPlayer(stageEl, file, { wb = {}, onErro
 
   if ((engine === "mpegts-flv" || engine === "mpegts-ts") && targetUrl) {
     try {
-      const mod = await import(/* @vite-ignore */ getViewerAssetUrl("mpegts-player.js"));
+      const mod = await importViewerModule("mpegts-player.js");
       if (!mediaEl.isConnected) return;
+      const authHeaders =
+        typeof globalThis.__lmcpGetMobileAuthHeaders === "function"
+          ? globalThis.__lmcpGetMobileAuthHeaders()
+          : undefined;
       activeMediaPlayerHandle = mod.attachMpegtsPlayer(mediaEl, {
         url: targetUrl,
         type: engine === "mpegts-flv" ? "flv" : "mpegts",
+        headers: authHeaders,
         onError: handleEngineError,
       });
     } catch {
@@ -835,10 +866,15 @@ export async function mountWorkspaceMediaPlayer(stageEl, file, { wb = {}, onErro
 
   if (engine === "hls" && targetUrl) {
     try {
-      const mod = await import(/* @vite-ignore */ getViewerAssetUrl("hls-player.js"));
+      const mod = await importViewerModule("hls-player.js");
       if (!mediaEl.isConnected) return;
+      const authHeaders =
+        typeof globalThis.__lmcpGetMobileAuthHeaders === "function"
+          ? globalThis.__lmcpGetMobileAuthHeaders()
+          : undefined;
       activeMediaPlayerHandle = mod.attachHlsPlayer(mediaEl, {
         url: targetUrl,
+        headers: authHeaders,
         onError: handleEngineError,
       });
     } catch {

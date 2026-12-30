@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -14,6 +14,7 @@ import { createAuditLogger } from "../../src/core/audit.js";
 import { createAuthService } from "../../src/core/auth.js";
 import { createRuntimeConfig } from "../../src/core/config.js";
 import { createUiRouter } from "../../src/ui/api.js";
+import { syncAndroidAssets } from "../sync-android-assets.mjs";
 import { launchRequiredChromium } from "./playwright-test-helpers.mjs";
 
 const require = createRequire(import.meta.url);
@@ -303,9 +304,21 @@ async function setupDocPreviewServer(t, { allowOpen = true } = {}) {
   });
 
   const router = createUiRouter({ config, auth, audit, agentHub: hub, homeDir: home, dbPath: "" });
-  const srv = http.createServer((req, res) => {
+  const srv = http.createServer(async (req, res) => {
     const u = new URL(req.url || "/", "http://127.0.0.1");
-    void router.handle(req, res, u);
+    if (u.pathname === "/health") {
+      const originHdr = String(req.headers.origin || "");
+      res.writeHead(200, {
+        "content-type": "application/json",
+        ...(originHdr ? { "access-control-allow-origin": originHdr } : {}),
+      });
+      res.end(JSON.stringify({ ok: true, deviceId: config.state.deviceId }));
+      return;
+    }
+    const handled = await router.handle(req, res, u);
+    if (!handled && !res.writableEnded) {
+      res.writeHead(404).end("Not Found");
+    }
   });
   srv.on("upgrade", (req, socket, head) => router.handleUpgrade(req, socket, head));
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
@@ -325,10 +338,12 @@ async function setupDocPreviewServer(t, { allowOpen = true } = {}) {
     body: JSON.stringify({ key: secret }),
   });
   assert.equal(loginRes.status, 200);
+  const loginJson = await loginRes.json();
+  const bearerToken = String(loginJson?.token || "");
   const cookiePair = (loginRes.headers.get("set-cookie") || "").split(";", 1)[0];
   const sessionUrl = `${origin}/remote/chat/${encodeURIComponent(config.state.deviceId)}/antigravity/session/${sid}`;
 
-  return { origin, cookiePair, sessionUrl, repo, subDir, files };
+  return { origin, secret, bearerToken, cookiePair, deviceId: config.state.deviceId, sid, sessionUrl, repo, subDir, files };
 }
 
 test("Backend: document descriptors, FLV/HLS media metadata, HLS segment rewrite, and /api/ui/workspace/reveal security", async (t) => {
@@ -676,4 +691,246 @@ test("UI E2E: DOCX (tracked changes), PDF, XLSX, PPTX, ZIP, RTF, WAV preview, ri
   }
 
   assert.deepEqual(consoleErrors, [], `Unexpected console/page errors: ${consoleErrors.join(" | ")}`);
+});
+
+test("Android shell E2E: DOCX/PDF bundled viewers, cross-origin viewer CORS fallback, error toolbar hide, and transcode media-ticket", async (t) => {
+  const pw = loadPlaywright();
+  if (!pw) {
+    t.skip("Playwright not installed");
+    return;
+  }
+
+  const { origin, secret, deviceId, sid, subDir, files } = await setupDocPreviewServer(t);
+  const brokenDocxPath = path.join(subDir, "broken.docx");
+  writeFileSync(
+    brokenDocxPath,
+    Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from("corrupted-docx-payload", "utf8")])
+  );
+
+  const appShellOrigin = "https://appassets.androidplatform.net";
+  // 1. Backend CORS preflight on /assets/viewers/* + media-ticket for /api/ui/workspace/media-transcode
+  const viewerPreflight = await fetch(`${origin}/assets/viewers/docx-viewer.js`, {
+    method: "OPTIONS",
+    headers: {
+      origin: appShellOrigin,
+      "access-control-request-method": "GET",
+      "access-control-request-private-network": "true",
+    },
+  });
+  assert.equal(viewerPreflight.status, 204);
+  assert.equal(viewerPreflight.headers.get("access-control-allow-origin"), appShellOrigin);
+  assert.equal(viewerPreflight.headers.get("access-control-allow-private-network"), "true");
+
+  const mobileLogin = await fetch(`${origin}/api/ui/login`, {
+    method: "POST",
+    headers: { origin: appShellOrigin, "content-type": "application/json" },
+    body: JSON.stringify({ key: secret }),
+  });
+  assert.equal(mobileLogin.status, 200);
+  const mobileToken = String((await mobileLogin.json())?.token || "");
+  assert.ok(mobileToken, "Android login must return Bearer token");
+
+  const transcodeTicketRes = await fetch(`${origin}/api/ui/media-ticket`, {
+    method: "POST",
+    headers: {
+      origin: appShellOrigin,
+      authorization: `Bearer ${mobileToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ url: `/api/ui/workspace/media-transcode?path=${encodeURIComponent(files.flv)}` }),
+  });
+  assert.equal(transcodeTicketRes.status, 200);
+  const transcodeTicketJson = await transcodeTicketRes.json();
+  assert.ok(transcodeTicketJson?.ticket, "media-ticket must support /api/ui/workspace/media-transcode");
+
+  // 2. Sync Android offline web assets (including assets/viewers/*)
+  const androidWebDir = path.resolve(process.cwd(), "android", "app", "src", "main", "assets", "web");
+  await syncAndroidAssets({ rootDir: path.resolve(process.cwd()), autoBuild: true, silent: true });
+  assert.equal(existsSync(path.join(androidWebDir, "assets", "viewers", "docx-viewer.js")), true);
+
+  const browser = await launchRequiredChromium(t, pw, {
+    args: ["--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults"],
+  });
+  t.after(async () => {
+    await browser.close().catch(() => {});
+  });
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await ctx.newPage();
+
+  const consoleErrors = [];
+  page.on("pageerror", (err) => consoleErrors.push(String(err)));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+
+  const assetMime = (p) => {
+    const l = p.toLowerCase();
+    if (l.endsWith(".html")) return "text/html; charset=utf-8";
+    if (l.endsWith(".js") || l.endsWith(".mjs")) return "application/javascript; charset=utf-8";
+    if (l.endsWith(".css")) return "text/css; charset=utf-8";
+    if (l.endsWith(".json")) return "application/json; charset=utf-8";
+    if (l.endsWith(".woff2")) return "font/woff2";
+    if (l.endsWith(".svg")) return "image/svg+xml; charset=utf-8";
+    if (l.endsWith(".png")) return "image/png";
+    if (l.endsWith(".ico")) return "image/x-icon";
+    if (l.endsWith(".webp")) return "image/webp";
+    return "application/octet-stream";
+  };
+
+  let forceMissingLocalXlsx = true;
+  const localViewerHits = [];
+  const remoteViewerHits = [];
+
+  await ctx.route(`${origin}/assets/viewers/**`, async (route) => {
+    remoteViewerHits.push(new URL(route.request().url()).pathname);
+    await route.continue();
+  });
+
+  await ctx.route(`${appShellOrigin}/**`, async (route) => {
+    const parsed = new URL(route.request().url());
+    const clean = (parsed.pathname || "/").replace(/^\/+/, "");
+    if (forceMissingLocalXlsx && clean === "assets/viewers/xlsx-viewer.js") {
+      await route.fulfill({ status: 404, body: "Not Found" });
+      return;
+    }
+    const rel =
+      !clean || clean === "index.html" || clean === "remote/chat" || clean.startsWith("remote/chat/")
+        ? "index.html"
+        : clean === "favicon.ico"
+        ? "assets/favicon.ico"
+        : clean === "favicon.png" || clean === "apple-touch-icon.png"
+        ? "assets/favicon.png"
+        : clean;
+    const diskPath = path.join(androidWebDir, rel);
+    if (diskPath.startsWith(androidWebDir) && existsSync(diskPath)) {
+      if (clean.startsWith("assets/viewers/")) {
+        localViewerHits.push(clean);
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: assetMime(diskPath),
+        body: readFileSync(diskPath),
+      });
+      return;
+    }
+    await route.fulfill({ status: 404, body: "Not Found" });
+  });
+
+  await page.addInitScript(
+    ({ apiOrigin, authToken, devId }) => {
+      const dev = {
+        deviceId: devId,
+        alias: "Doc-PC",
+        origin: apiOrigin,
+        publicUrl: apiOrigin,
+        lanCandidates: [],
+        token: authToken,
+        lastActiveAt: Date.now(),
+      };
+      window.mcpMobile = {
+        getPlatform: () => "android",
+        getAppVersion: () => "0.3.2",
+        getAppVersionCode: () => 30200,
+        getApiBaseUrl: () => apiOrigin,
+        getAuthToken: () => authToken,
+        listDevicesJson: () => JSON.stringify([dev]),
+        getActiveDeviceJson: () => JSON.stringify(dev),
+        saveAndConnectDevice: () => true,
+        selectDevice: () => true,
+        removeDevice: () => true,
+        startQrScan: () => {},
+        startLanDiscovery: () => {},
+        stopLanDiscovery: () => {},
+        getLanPeersJson: () => "[]",
+        openConnectScreen: () => {},
+        syncTheme: () => {},
+        hapticTick: () => {},
+        notify: () => {},
+        consumePendingDeepLink: () => "",
+        consumePendingRouteJson: () => "",
+        peekPendingRouteJson: () => "",
+        setPendingRouteJson: () => {},
+        getSafeInsetsJson: () => '{"top":0,"bottom":0,"left":0,"right":0,"imeBottom":0}',
+        downloadUrl: () => true,
+        saveBase64Download: () => true,
+      };
+      localStorage.setItem("lmcp_ui_lang", "zh");
+    },
+    { apiOrigin: origin, authToken: mobileToken, devId: deviceId }
+  );
+
+  const failedReqs = [];
+  page.on("requestfailed", (req) => failedReqs.push(`${req.method()} ${req.url()} -> ${req.failure()?.errorText || ""}`));
+  page.on("response", (res) => {
+    if (res.status() >= 400) failedReqs.push(`${res.status()} ${res.url()}`);
+  });
+
+  await page.goto(
+    `${appShellOrigin}/remote/chat/${encodeURIComponent(deviceId)}/antigravity/session/${encodeURIComponent(sid)}`,
+    { waitUntil: "domcontentloaded" }
+  );
+  try {
+    await page.waitForSelector('.md-file-link[data-file-path*="contract_v1.docx"]', { timeout: 6000 });
+  } catch (err) {
+    throw new Error(`failedReqs=${JSON.stringify(failedReqs)} consoleErrors=${JSON.stringify(consoleErrors)}`);
+  }
+
+  // 3. DOCX preview loads locally from Android appassets (zero remote viewer fetch) and renders tracked changes
+  await page.locator('.md-file-link[data-file-path*="contract_v1.docx"]').click({ timeout: 10000 });
+  await page.waitForSelector("#wb-doc-stage .wb-docx-shadow-host", { timeout: 15000 });
+  await page.waitForSelector('[data-doc-action="toggle-changes"]', { timeout: 10000 });
+  assert.ok(localViewerHits.includes("assets/viewers/docx-viewer.js"), `Expected local docx-viewer.js hit, got ${JSON.stringify(localViewerHits)}`);
+  assert.equal(remoteViewerHits.includes("/assets/viewers/docx-viewer.js"), false);
+
+  // 4. PDF preview loads locally (including same-origin pdf-worker.js) and renders 2 pages
+  await page.locator('.md-file-link[data-file-path*="spec.pdf"]').click({ timeout: 10000 });
+  await page.waitForFunction(() => {
+    const canvases = document.querySelectorAll("#wb-doc-stage .wb-pdf-canvas");
+    return canvases.length === 2 && canvases[0].width > 100 && canvases[0].height > 100;
+  }, { timeout: 15000 });
+  assert.ok(localViewerHits.includes("assets/viewers/pdf-viewer.js"));
+
+  // 5. Missing local xlsx-viewer.js (404 on appassets) seamlessly falls back to remote host with CORS
+  await page.locator('.md-file-link[data-file-path*="metrics.xlsx"]').click({ timeout: 10000 });
+  await page.waitForSelector("#wb-doc-stage .wb-xlsx-table", { timeout: 15000 });
+  const xlsxText = await page.locator("#wb-doc-stage .wb-xlsx-table").textContent();
+  assert.ok(xlsxText?.includes("Summary Report"));
+  assert.ok(
+    remoteViewerHits.includes("/assets/viewers/xlsx-viewer.js"),
+    `Expected fallback fetch to remote xlsx-viewer.js, got ${JSON.stringify(remoteViewerHits)}`
+  );
+
+  // 6. Corrupted DOCX hides #wb-doc-toolbar (no stuck "Loading...") and renders proper Android download attrs
+  await page.evaluate((badPath) => {
+    const template = document.querySelector('.md-file-link[data-file-path*="contract_v1.docx"]');
+    const link = template ? template.cloneNode(true) : document.createElement("button");
+    link.dataset.filePath = badPath;
+    if (link.hasAttribute("href")) {
+      link.setAttribute("href", `file:///${badPath.replace(/\\/g, "/")}`);
+    }
+    link.textContent = "broken.docx";
+    link.id = "test-broken-docx-link";
+    (template?.parentElement || document.body).appendChild(link);
+    link.click();
+  }, brokenDocxPath);
+  await page.waitForSelector("#wb-doc-stage .wb-download-card", { timeout: 15000 });
+  const errCardState = await page.evaluate(() => {
+    const bar = document.getElementById("wb-doc-toolbar");
+    const dl = document.querySelector("#wb-doc-stage .wb-download-card a[download]");
+    return {
+      toolbarHidden: Boolean(bar?.hidden),
+      dlName: dl?.dataset?.downloadName || "",
+      p2pAttr: dl?.dataset?.p2pFileDownload || "",
+    };
+  });
+  assert.equal(errCardState.toolbarHidden, true, "Toolbar must hide when document preview fails");
+  assert.equal(errCardState.dlName, "broken.docx");
+  assert.equal(errCardState.p2pAttr, "1");
+
+  // Filter out the expected intentional 404 console noise from our simulated missing local xlsx-viewer.js test
+  const unexpectedErrors = consoleErrors.filter(
+    (e) => !/404|Failed to load resource/i.test(e)
+  );
+  assert.deepEqual(unexpectedErrors, [], `Unexpected console/page errors: ${unexpectedErrors.join(" | ")}`);
 });

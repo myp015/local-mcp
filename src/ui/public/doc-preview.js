@@ -19,32 +19,68 @@ function getUiAssetVersionSuffix() {
 
 let cachedCrossOriginPdfWorkerUrl = "";
 
-function getViewerAssetUrl(fileName) {
-  const pathWithVer = `/assets/viewers/${fileName}${getUiAssetVersionSuffix()}`;
-  const isMobileBridge =
-    typeof globalThis.__lmcpIsMobileBridge === "function" && globalThis.__lmcpIsMobileBridge();
-  if (isMobileBridge && typeof globalThis.__lmcpResolveApiUrl === "function") {
-    return globalThis.__lmcpResolveApiUrl(`/assets/viewers/${fileName}`);
+function getRemoteViewerOrigin() {
+  try {
+    const rawOrigin =
+      typeof globalThis.__lmcpResolveApiOrigin === "function"
+        ? String(globalThis.__lmcpResolveApiOrigin() || "").trim().replace(/\/+$/, "")
+        : "";
+    if (!rawOrigin || !/^https?:\/\//i.test(rawOrigin)) return "";
+    if (typeof window !== "undefined" && window.location?.origin && rawOrigin === window.location.origin) {
+      return "";
+    }
+    return rawOrigin;
+  } catch {
+    return "";
   }
-  return pathWithVer;
+}
+
+function getViewerAssetCandidates(fileName) {
+  const localUrl = `/assets/viewers/${fileName}${getUiAssetVersionSuffix()}`;
+  const remoteOrigin = getRemoteViewerOrigin();
+  const urls = [localUrl];
+  if (remoteOrigin) {
+    urls.push(`${remoteOrigin}/assets/viewers/${fileName}`);
+  }
+  return urls;
+}
+
+async function importViewerModule(fileName) {
+  const candidates = getViewerAssetCandidates(fileName);
+  let lastErr = null;
+  for (const url of candidates) {
+    try {
+      return await import(/* @vite-ignore */ url);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error(`Failed to load viewer module: ${fileName}`);
 }
 
 async function resolvePdfWorkerUrl() {
-  const rawUrl = getViewerAssetUrl("pdf-worker.js");
-  try {
-    const parsed = new URL(rawUrl, window.location.href);
-    if (parsed.origin === window.location.origin) {
-      return rawUrl;
-    }
-    if (cachedCrossOriginPdfWorkerUrl) return cachedCrossOriginPdfWorkerUrl;
-    const res = await fetch(rawUrl);
-    if (!res.ok) return rawUrl;
-    const code = await res.text();
-    cachedCrossOriginPdfWorkerUrl = URL.createObjectURL(new Blob([code], { type: "application/javascript" }));
-    return cachedCrossOriginPdfWorkerUrl;
-  } catch {
-    return rawUrl;
+  const candidates = getViewerAssetCandidates("pdf-worker.js");
+  const localUrl = candidates[0];
+  const remoteUrl = candidates[1] || "";
+  if (!remoteUrl) {
+    return localUrl;
   }
+  try {
+    const localRes = await fetch(localUrl);
+    if (localRes.ok) {
+      return localUrl;
+    }
+  } catch {}
+  if (cachedCrossOriginPdfWorkerUrl) return cachedCrossOriginPdfWorkerUrl;
+  try {
+    const res = await fetch(remoteUrl);
+    if (res.ok) {
+      const code = await res.text();
+      cachedCrossOriginPdfWorkerUrl = URL.createObjectURL(new Blob([code], { type: "application/javascript" }));
+      return cachedCrossOriginPdfWorkerUrl;
+    }
+  } catch {}
+  return localUrl;
 }
 
 function getCachedDocBuffer(url) {
@@ -483,7 +519,7 @@ function renderDocErrorCard(stageEl, file, errMsg, { wb, icons, formatBytes }) {
         <button type="button" class="btn btn-compact" data-action="file-menu-open-os" data-path="${esc(file.path)}" data-name="${esc(file.name)}">
           <span>${esc(wb.fileActionOpenOs || "Open with Default App")}</span>
         </button>
-        <a class="btn btn-gold btn-compact" href="${esc(downloadUrl)}" download="${esc(file.name)}">
+        <a class="btn btn-gold btn-compact" href="${esc(downloadUrl)}" download="${esc(file.name)}" data-p2p-file-download="1" data-file-size="${Number(file.size || 0)}" data-download-name="${esc(file.name)}" data-download-mime="${esc(file.mime || "")}">
           ${icons.download || ""}
           <span>${esc(wb.filesDownload || "Download")}</span>
         </a>
@@ -507,6 +543,7 @@ export async function mountWorkspaceDocumentPreview(stageEl, toolbarEl, file, { 
       }
     }
     if (toolbarEl && activeDocMount.meta) {
+      toolbarEl.hidden = false;
       toolbarEl.innerHTML = renderDocToolbarHtml(docType, activeDocMount.meta, wb);
       bindDocToolbarEvents(toolbarEl, docType, wb);
     }
@@ -514,6 +551,9 @@ export async function mountWorkspaceDocumentPreview(stageEl, toolbarEl, file, { 
   }
 
   disposeWorkspaceDocumentState({ keepBufferCache: true });
+  if (toolbarEl) {
+    toolbarEl.hidden = false;
+  }
 
   const ctrl = new AbortController();
   activeDocFetchCtrl = ctrl;
@@ -539,7 +579,7 @@ export async function mountWorkspaceDocumentPreview(stageEl, toolbarEl, file, { 
     let controller = null;
     if (docType === "pdf") {
       const [mod, workerUrl] = await Promise.all([
-        import(/* @vite-ignore */ getViewerAssetUrl("pdf-viewer.js")),
+        importViewerModule("pdf-viewer.js"),
         resolvePdfWorkerUrl(),
       ]);
       if (ctrl.signal.aborted || !stageEl.isConnected) return;
@@ -549,14 +589,14 @@ export async function mountWorkspaceDocumentPreview(stageEl, toolbarEl, file, { 
         onMeta: updateToolbar,
       });
     } else if (docType === "docx") {
-      const mod = await import(/* @vite-ignore */ getViewerAssetUrl("docx-viewer.js"));
+      const mod = await importViewerModule("docx-viewer.js");
       if (ctrl.signal.aborted || !stageEl.isConnected) return;
       controller = await mod.mountDocxViewer(stageEl, arrayBuffer, {
         showChanges: true,
         onMeta: updateToolbar,
       });
     } else if (docType === "xlsx" || docType === "xls" || docType === "ods") {
-      const mod = await import(/* @vite-ignore */ getViewerAssetUrl("xlsx-viewer.js"));
+      const mod = await importViewerModule("xlsx-viewer.js");
       if (ctrl.signal.aborted || !stageEl.isConnected) return;
       controller = await mod.mountXlsxViewer(stageEl, arrayBuffer, {
         labels: {
@@ -566,13 +606,13 @@ export async function mountWorkspaceDocumentPreview(stageEl, toolbarEl, file, { 
         onMeta: updateToolbar,
       });
     } else if (docType === "pptx") {
-      const mod = await import(/* @vite-ignore */ getViewerAssetUrl("pptx-viewer.js"));
+      const mod = await importViewerModule("pptx-viewer.js");
       if (ctrl.signal.aborted || !stageEl.isConnected) return;
       controller = await mod.mountPptxViewer(stageEl, arrayBuffer, {
         onMeta: updateToolbar,
       });
     } else if (docType === "zip") {
-      const mod = await import(/* @vite-ignore */ getViewerAssetUrl("zip-viewer.js"));
+      const mod = await importViewerModule("zip-viewer.js");
       if (ctrl.signal.aborted || !stageEl.isConnected) return;
       controller = await mod.mountZipViewer(stageEl, arrayBuffer, {
         labels: {
@@ -583,7 +623,7 @@ export async function mountWorkspaceDocumentPreview(stageEl, toolbarEl, file, { 
         onMeta: updateToolbar,
       });
     } else if (docType === "odt") {
-      const mod = await import(/* @vite-ignore */ getViewerAssetUrl("zip-viewer.js"));
+      const mod = await importViewerModule("zip-viewer.js");
       if (ctrl.signal.aborted || !stageEl.isConnected) return;
       controller = await mod.mountOdtViewer(stageEl, arrayBuffer, { onMeta: updateToolbar });
     } else if (docType === "rtf") {
@@ -621,6 +661,10 @@ export async function mountWorkspaceDocumentPreview(stageEl, toolbarEl, file, { 
   } catch (err) {
     if (ctrl.signal.aborted) return;
     if (stageEl.isConnected) {
+      const bar = document.getElementById("wb-doc-toolbar");
+      if (bar && bar.closest("#wb-doc-shell")?.dataset?.docKey === docKey) {
+        bar.hidden = true;
+      }
       renderDocErrorCard(stageEl, file, err?.message || "", { wb: wb || {}, icons: icons || {}, formatBytes });
     }
   } finally {

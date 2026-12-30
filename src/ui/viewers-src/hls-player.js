@@ -8,7 +8,7 @@ export function isSupported() {
   }
 }
 
-export function attachHlsPlayer(videoEl, { url, onError } = {}) {
+export function attachHlsPlayer(videoEl, { url, headers, onError } = {}) {
   if (!videoEl || !url) {
     return { destroy() {} };
   }
@@ -31,12 +31,34 @@ export function attachHlsPlayer(videoEl, { url, onError } = {}) {
     return { destroy() {} };
   }
 
+  const isSameOrigin = (() => {
+    try {
+      const parsed = new URL(url, window.location.href);
+      return parsed.origin === window.location.origin;
+    } catch {
+      return true;
+    }
+  })();
+
   let destroyed = false;
   const hls = new Hls({
     enableWorker: false,
     lowLatencyMode: false,
     xhrSetup(xhr) {
-      xhr.withCredentials = true;
+      if (isSameOrigin) {
+        xhr.withCredentials = true;
+      } else {
+        xhr.withCredentials = false;
+        if (headers && typeof headers === "object") {
+          for (const [k, v] of Object.entries(headers)) {
+            if (k && v) {
+              try {
+                xhr.setRequestHeader(k, String(v));
+              } catch {}
+            }
+          }
+        }
+      }
     },
   });
 

@@ -24,6 +24,17 @@ const STATIC_PUBLIC_COPY_LIST = Object.freeze([
   "presets/windows.png",
 ]);
 
+const VIEWER_PUBLIC_COPY_LIST = Object.freeze([
+  "viewers/pdf-viewer.js",
+  "viewers/pdf-worker.js",
+  "viewers/docx-viewer.js",
+  "viewers/xlsx-viewer.js",
+  "viewers/pptx-viewer.js",
+  "viewers/zip-viewer.js",
+  "viewers/mpegts-player.js",
+  "viewers/hls-player.js",
+]);
+
 const CONNECT_HTML_SUPPLEMENT_ASSETS = Object.freeze([
   "theme-init.js",
   "fonts/chakra-petch-500.woff2",
@@ -207,6 +218,18 @@ async function syncUnifiedAndroidAssets({ root, autoBuild, silent }) {
       recordCopied(targetRel, sz);
     }
 
+    for (const rel of VIEWER_PUBLIC_COPY_LIST) {
+      const targetRel = path.posix.join("assets", rel);
+      const dest = path.join(stageDir, targetRel);
+      if (fs.existsSync(dest)) continue;
+      const src = path.join(publicDir, rel);
+      if (!fs.existsSync(src)) {
+        throw new Error(`Missing lazy viewer bundle: ${src}; run \`npm run ui:viewers\` first.`);
+      }
+      const sz = copyFileEnsured(src, dest);
+      recordCopied(targetRel, sz);
+    }
+
     const totalBytes = filesManifest.reduce((sum, item) => sum + item.bytes, 0);
     const bundleDigest = hasher.digest("hex").slice(0, 16);
     const meta = {
@@ -318,6 +341,16 @@ export async function syncAndroidAssets({
       const src = path.join(publicDir, rel);
       if (!fs.existsSync(src)) {
         throw new Error(`Missing static web asset: ${src}`);
+      }
+      const targetRel = path.posix.join("assets", rel);
+      const sz = copyFileEnsured(src, path.join(stageDir, targetRel));
+      recordCopied(targetRel, sz);
+    }
+
+    for (const rel of VIEWER_PUBLIC_COPY_LIST) {
+      const src = path.join(publicDir, rel);
+      if (!fs.existsSync(src)) {
+        throw new Error(`Missing lazy viewer bundle: ${src}; run \`npm run ui:viewers\` first.`);
       }
       const targetRel = path.posix.join("assets", rel);
       const sz = copyFileEnsured(src, path.join(stageDir, targetRel));
