@@ -928,9 +928,199 @@ test("Android shell E2E: DOCX/PDF bundled viewers, cross-origin viewer CORS fall
   assert.equal(errCardState.dlName, "broken.docx");
   assert.equal(errCardState.p2pAttr, "1");
 
-  // Filter out the expected intentional 404 console noise from our simulated missing local xlsx-viewer.js test
+  // 7. P1 security regression: cross-origin HLS Bearer token stays scoped to allowedAuthOrigin
+  const hlsReqHeaders = new Map();
+  const thirdPartyOrigin = "https://thirdparty-cdn.invalid";
+  const playlistUrl = `${origin}/api/ui/test-hls/playlist.m3u8`;
+  const sameHostSegUrl = `${origin}/api/ui/test-hls/same-host-seg.ts`;
+  const thirdPartyKeyUrl = `${thirdPartyOrigin}/leak-check/key.bin`;
+  const thirdPartySegUrl = `${thirdPartyOrigin}/leak-check/seg0.ts`;
+  const thirdPartyPlaylistUrl = `${thirdPartyOrigin}/ext/playlist.m3u8`;
+
+  const tsPacket = Buffer.alloc(188, 0);
+  tsPacket[0] = 0x47;
+  const keyBytes = Buffer.alloc(16, 0xab);
+  const playlistBody = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    "#EXT-X-TARGETDURATION:2",
+    "#EXT-X-MEDIA-SEQUENCE:0",
+    `#EXT-X-KEY:METHOD=AES-128,URI="${thirdPartyKeyUrl}",IV=0x00000000000000000000000000000001`,
+    "#EXTINF:1.0,",
+    sameHostSegUrl,
+    "#EXTINF:1.0,",
+    thirdPartySegUrl,
+    "#EXT-X-ENDLIST",
+    "",
+  ].join("\n");
+
+  const handleCorsPreflight = async (route, allowOriginVal) => {
+    await route.fulfill({
+      status: 204,
+      headers: {
+        "access-control-allow-origin": allowOriginVal,
+        "access-control-allow-methods": "GET, OPTIONS",
+        "access-control-allow-headers": "authorization, content-type, range",
+      },
+    });
+  };
+
+  await ctx.route(`${origin}/api/ui/test-hls/**`, async (route) => {
+    const req = route.request();
+    const u = req.url();
+    if (req.method() === "OPTIONS") {
+      await handleCorsPreflight(route, appShellOrigin);
+      return;
+    }
+    hlsReqHeaders.set(u, await req.allHeaders());
+    if (u === playlistUrl) {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          "content-type": "application/vnd.apple.mpegurl; charset=utf-8",
+          "access-control-allow-origin": appShellOrigin,
+        },
+        body: playlistBody,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        "content-type": "video/mp2t",
+        "access-control-allow-origin": appShellOrigin,
+      },
+      body: tsPacket,
+    });
+  });
+
+  await ctx.route(`${thirdPartyOrigin}/**`, async (route) => {
+    const req = route.request();
+    const u = req.url();
+    if (req.method() === "OPTIONS") {
+      await handleCorsPreflight(route, "*");
+      return;
+    }
+    hlsReqHeaders.set(u, await req.allHeaders());
+    if (u === thirdPartyPlaylistUrl) {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          "content-type": "application/vnd.apple.mpegurl; charset=utf-8",
+          "access-control-allow-origin": "*",
+        },
+        body: "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-ENDLIST\n",
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        "content-type": u.endsWith(".bin") ? "application/octet-stream" : "video/mp2t",
+        "access-control-allow-origin": "*",
+      },
+      body: u.endsWith(".bin") ? keyBytes : tsPacket,
+    });
+  });
+
+  await page.evaluate(
+    async ({ plUrl, apiOrigin, tok }) => {
+      const hlsMod = await import("/assets/viewers/hls-player.js");
+      const video = document.createElement("video");
+      video.id = "test-hls-scope-video";
+      video.muted = true;
+      document.body.appendChild(video);
+      const handle = hlsMod.attachHlsPlayer(video, {
+        url: plUrl,
+        headers: { Authorization: `Bearer ${tok}` },
+        authOrigin: apiOrigin,
+      });
+      window.__testHlsHandle = handle;
+    },
+    { plUrl: playlistUrl, apiOrigin: origin, tok: mobileToken }
+  );
+
+  // Wait for playlist, same-host segment, and third-party key/segment requests
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    if (
+      hlsReqHeaders.has(playlistUrl) &&
+      hlsReqHeaders.has(sameHostSegUrl) &&
+      (hlsReqHeaders.has(thirdPartyKeyUrl) || hlsReqHeaders.has(thirdPartySegUrl))
+    ) {
+      break;
+    }
+    await page.waitForTimeout(100);
+  }
+  await page.evaluate(() => {
+    window.__testHlsHandle?.destroy?.();
+    delete window.__testHlsHandle;
+    document.getElementById("test-hls-scope-video")?.remove();
+  });
+
+  assert.equal(
+    hlsReqHeaders.get(playlistUrl)?.authorization,
+    `Bearer ${mobileToken}`,
+    `LocalMCP HLS playlist request must include Bearer token; got headers=${JSON.stringify(hlsReqHeaders.get(playlistUrl))}, all=${JSON.stringify([...hlsReqHeaders.entries()])}`
+  );
+  assert.equal(
+    hlsReqHeaders.get(sameHostSegUrl)?.authorization,
+    `Bearer ${mobileToken}`,
+    "Same-host LocalMCP HLS segment request must include Bearer token"
+  );
+  assert.ok(
+    hlsReqHeaders.has(thirdPartyKeyUrl) || hlsReqHeaders.has(thirdPartySegUrl),
+    `Expected third-party HLS request to fire, recorded keys: ${JSON.stringify([...hlsReqHeaders.keys()])}`
+  );
+  if (hlsReqHeaders.has(thirdPartyKeyUrl)) {
+    assert.equal(
+      hlsReqHeaders.get(thirdPartyKeyUrl)?.authorization,
+      undefined,
+      "Third-party HLS EXT-X-KEY URL must NOT receive LocalMCP Authorization header"
+    );
+  }
+  if (hlsReqHeaders.has(thirdPartySegUrl)) {
+    assert.equal(
+      hlsReqHeaders.get(thirdPartySegUrl)?.authorization,
+      undefined,
+      "Third-party HLS segment URL must NOT receive LocalMCP Authorization header"
+    );
+  }
+
+  // Also verify media-preview.js never forwards auth headers to a third-party HLS playlist origin
+  await page.evaluate(async (extPlUrl) => {
+    const kit = await import("/assets/workspace-kit.js");
+    const stage = document.createElement("div");
+    stage.id = "test-ext-hls-stage";
+    stage.dataset.mediaEngine = "hls";
+    stage.dataset.mediaUrl = extPlUrl;
+    const video = document.createElement("video");
+    video.setAttribute("data-media-player", "video");
+    stage.appendChild(video);
+    document.body.appendChild(stage);
+    await kit.mountWorkspaceMediaPlayer(stage, { kind: "video", mediaState: {} }, { wb: {} });
+  }, thirdPartyPlaylistUrl);
+
+  const extDeadline = Date.now() + 8000;
+  while (Date.now() < extDeadline && !hlsReqHeaders.has(thirdPartyPlaylistUrl)) {
+    await page.waitForTimeout(100);
+  }
+  await page.evaluate(async () => {
+    const kit = await import("/assets/workspace-kit.js");
+    kit.disposeWorkspaceMediaPlayer?.();
+    document.getElementById("test-ext-hls-stage")?.remove();
+  });
+
+  assert.equal(hlsReqHeaders.has(thirdPartyPlaylistUrl), true, "Third-party playlist request should fire");
+  assert.equal(
+    hlsReqHeaders.get(thirdPartyPlaylistUrl)?.authorization,
+    undefined,
+    "media-preview.js must NOT pass Bearer Authorization header to non-LocalMCP HLS origin"
+  );
+
+  // Filter out the expected intentional 404 / synthetic HLS parse console noise
   const unexpectedErrors = consoleErrors.filter(
-    (e) => !/404|Failed to load resource/i.test(e)
+    (e) => !/404|Failed to load resource|media|hls|ERR_FAILED|CORS/i.test(e)
   );
   assert.deepEqual(unexpectedErrors, [], `Unexpected console/page errors: ${unexpectedErrors.join(" | ")}`);
 });

@@ -8,20 +8,41 @@ export function isSupported() {
   }
 }
 
-export function attachMpegtsPlayer(videoEl, { url, type = "mpegts", headers, onError } = {}) {
+function normalizeHttpOrigin(rawUrl, baseHref) {
+  if (!rawUrl) return "";
+  try {
+    const parsed = new URL(String(rawUrl), baseHref);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.origin;
+  } catch {
+    return "";
+  }
+}
+
+export function attachMpegtsPlayer(videoEl, { url, type = "mpegts", headers, authOrigin, onError } = {}) {
   if (!videoEl || !url || !isSupported()) {
     onError?.(new Error("MSE playback not supported in this browser"));
     return { destroy() {} };
   }
 
-  const isSameOrigin = (() => {
-    try {
-      const parsed = new URL(url, window.location.href);
-      return parsed.origin === window.location.origin;
-    } catch {
-      return true;
-    }
-  })();
+  const pageHref =
+    typeof window !== "undefined" && window.location?.href ? window.location.href : "http://127.0.0.1/";
+  const pageOrigin =
+    typeof window !== "undefined" && window.location?.origin
+      ? window.location.origin
+      : normalizeHttpOrigin(pageHref, "http://127.0.0.1/");
+  const targetOrigin = normalizeHttpOrigin(url, pageHref);
+  const allowedAuthOrigin = authOrigin
+    ? normalizeHttpOrigin(authOrigin, pageHref)
+    : targetOrigin;
+  const allowHeaders = Boolean(
+    targetOrigin &&
+      targetOrigin !== pageOrigin &&
+      allowedAuthOrigin &&
+      targetOrigin === allowedAuthOrigin &&
+      headers &&
+      typeof headers === "object"
+  );
 
   const player = mpegts.createPlayer(
     {
@@ -34,7 +55,7 @@ export function attachMpegtsPlayer(videoEl, { url, type = "mpegts", headers, onE
       enableWorker: false,
       lazyLoad: true,
       autoCleanupSourceBuffer: true,
-      ...(!isSameOrigin && headers && typeof headers === "object" ? { headers } : {}),
+      ...(allowHeaders ? { headers } : {}),
     }
   );
 

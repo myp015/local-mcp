@@ -34,6 +34,27 @@ function getRemoteViewerOrigin() {
   }
 }
 
+function getScopedRemoteAuthOptions(targetUrl) {
+  const remoteOrigin = getRemoteViewerOrigin();
+  if (!remoteOrigin || !targetUrl) return {};
+  try {
+    const baseHref =
+      typeof window !== "undefined" && window.location?.href ? window.location.href : "http://127.0.0.1/";
+    const parsed = new URL(String(targetUrl), baseHref);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return {};
+    if (parsed.origin !== remoteOrigin) return {};
+  } catch {
+    return {};
+  }
+  const authHeaders =
+    typeof globalThis.__lmcpGetMobileAuthHeaders === "function"
+      ? globalThis.__lmcpGetMobileAuthHeaders()
+      : undefined;
+  return authHeaders && typeof authHeaders === "object"
+    ? { headers: authHeaders, authOrigin: remoteOrigin }
+    : { authOrigin: remoteOrigin };
+}
+
 async function importViewerModule(fileName) {
   let verSuffix = "";
   try {
@@ -848,14 +869,10 @@ export async function mountWorkspaceMediaPlayer(stageEl, file, { wb = {}, onErro
     try {
       const mod = await importViewerModule("mpegts-player.js");
       if (!mediaEl.isConnected) return;
-      const authHeaders =
-        typeof globalThis.__lmcpGetMobileAuthHeaders === "function"
-          ? globalThis.__lmcpGetMobileAuthHeaders()
-          : undefined;
       activeMediaPlayerHandle = mod.attachMpegtsPlayer(mediaEl, {
         url: targetUrl,
         type: engine === "mpegts-flv" ? "flv" : "mpegts",
-        headers: authHeaders,
+        ...getScopedRemoteAuthOptions(targetUrl),
         onError: handleEngineError,
       });
     } catch {
@@ -868,13 +885,9 @@ export async function mountWorkspaceMediaPlayer(stageEl, file, { wb = {}, onErro
     try {
       const mod = await importViewerModule("hls-player.js");
       if (!mediaEl.isConnected) return;
-      const authHeaders =
-        typeof globalThis.__lmcpGetMobileAuthHeaders === "function"
-          ? globalThis.__lmcpGetMobileAuthHeaders()
-          : undefined;
       activeMediaPlayerHandle = mod.attachHlsPlayer(mediaEl, {
         url: targetUrl,
-        headers: authHeaders,
+        ...getScopedRemoteAuthOptions(targetUrl),
         onError: handleEngineError,
       });
     } catch {

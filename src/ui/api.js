@@ -3141,7 +3141,7 @@ export function createUiRouter({
       if (proxied) return true;
     }
 
-    if (req.method === "OPTIONS" && pathname.startsWith("/assets/viewers/") && isTrustedMobileOriginHeader(req)) {
+    if (req.method === "OPTIONS" && pathname.startsWith("/assets/viewers/") && shouldAllowUiCorsOrigin(req)) {
       const preflightCors = buildUiCorsHeaders(req, { allowOrigin: true, isPreflight: true });
       res.writeHead(204, {
         ...SECURITY_HEADERS,
@@ -3205,7 +3205,7 @@ export function createUiRouter({
       const mappedRelFile = STATIC_ROUTE_FILES.get(pathname) || staticAssets.resolveRoute?.(pathname);
       if (mappedRelFile) {
         const viewerCors =
-          pathname.startsWith("/assets/viewers/") && isTrustedMobileOriginHeader(req)
+          pathname.startsWith("/assets/viewers/") && shouldAllowUiCorsOrigin(req)
             ? buildUiCorsHeaders(req, { allowOrigin: true })
             : {};
         staticAssets.serveAsset(req, res, url, mappedRelFile, {
