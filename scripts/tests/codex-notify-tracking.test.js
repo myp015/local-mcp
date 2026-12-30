@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
@@ -5,6 +6,7 @@ import { mkdir, writeFile, utimes } from "node:fs/promises";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { createAgentHub, markTaskResultUnverified } from "../../src/agents/hub.js";
+import { createCodexAdapter } from "../../src/agents/providers/codex.js";
 import {
   createDesktopDispatch,
   extractPromptNeedles,
@@ -893,4 +895,185 @@ test("createDesktopDispatch promotes steer per followUpQueueMode and deliveryMod
   const finalResult = await hub.getOrUpdateResult({ task_id: first.task.taskId });
   assert.equal(finalResult.task.status, "completed");
   assert.equal(finalResult.task.result.summary, "STEERED_REPLY_OK");
+
+  // 8. headless: true keeps message queued without invoking UI steer promotion
+  latest = { id: "active-turn-2", status: "inProgress" };
+  followUpMode = "steer";
+  const headlessSteer = await desktop.pushExisting({ threadId, cwd: dir, prompt: "headless steer", deliveryMode: "steer", headless: true });
+  assert.equal(headlessSteer.queued, true);
+  assert.equal(headlessSteer.steered, undefined);
+  assert.equal(steerCalls, 3);
+  const headlessAuto = await desktop.pushExisting({ threadId, cwd: dir, prompt: "headless auto", deliveryMode: "auto", headless: true });
+  assert.equal(headlessAuto.queued, true);
+  assert.equal(headlessAuto.steered, undefined);
+  assert.equal(steerCalls, 3);
+});
+
+test("steerQueuedCodexDesktopMessage refuses to mis-click thread A queued row when navigation lags or stalls", async () => {
+  const threadAElements = [
+    { role: "Document", name: "Thread A", frame: { x: 0, y: 0, w: 1200, h: 900 } },
+    { role: "Text", name: "tsk_threada00 unrelated item", frame: { x: 400, y: 700, w: 300, h: 24 } },
+    { role: "Button", name: "Steer", element_token: "tok-a", frame: { x: 760, y: 700, w: 50, h: 28 } },
+    { role: "Button", name: "Delete queued message 1", element_token: "tok-del-a", frame: { x: 820, y: 700, w: 28, h: 28 } },
+  ];
+  const threadBElements = [
+    { role: "Document", name: "Thread B", frame: { x: 0, y: 0, w: 1200, h: 900 } },
+    { role: "Text", name: "tsk_threadb99 target item", frame: { x: 400, y: 700, w: 300, h: 24 } },
+    { role: "Button", name: "Steer", element_token: "tok-b", frame: { x: 760, y: 700, w: 50, h: 28 } },
+    { role: "Button", name: "Delete queued message 1", element_token: "tok-del-b", frame: { x: 820, y: 700, w: 28, h: 28 } },
+  ];
+
+  // Case 1: Delayed switch — stays on Thread A for attempts 0..2, renders Thread B on attempt 3.
+  let navSeen = false;
+  let postNavPoll = 0;
+  let clickedTokens = [];
+  let removed = false;
+  const delayedCua = {
+    async callTool(name, args) {
+      if (name === "list_windows") {
+        return { structuredContent: { windows: [
+          { pid: 100, window_id: 1, app_name: "ChatGPT.exe", title: "ChatGPT", minimized: false, z_index: 4, is_on_screen: true, bounds: { x: 0, y: 0, width: 1200, height: 900 } },
+        ] } };
+      }
+      if (name === "get_window_state") {
+        if (!navSeen) return { structuredContent: { elements: threadAElements } };
+        const current = postNavPoll < 3 ? threadAElements : threadBElements;
+        postNavPoll += 1;
+        return { structuredContent: { elements: current } };
+      }
+      if (name === "click") {
+        clickedTokens.push(args.element_token);
+        if (args.element_token === "tok-b") removed = true;
+        return { isError: false };
+      }
+      return { isError: false };
+    },
+  };
+  const delayedRes = await steerQueuedCodexDesktopMessage({
+    threadId, clientId: "c-delay", queueId: "q-delay", prompt: "[Task tsk_threadb99] target item",
+    home: os.homedir(), platform: "win32", config: {}, cuaClient: delayedCua,
+    openThread: async () => { navSeen = true; },
+    readTurn: () => null,
+    readQueuePos: () => removed ? { present: false, position: 0, total: 0 } : { present: true, position: 1, total: 1 },
+    waitFn: async () => {},
+    autoRestoreFocus: false,
+  });
+  assert.equal(delayedRes.steered, true);
+  assert.deepEqual(clickedTokens, ["tok-b"]);
+
+  // Case 2: Stuck on Thread A across all 8 attempts — never clicks Thread A.
+  const stuckClicks = [];
+  const stuckCua = {
+    async callTool(name, args) {
+      if (name === "list_windows") {
+        return { structuredContent: { windows: [
+          { pid: 100, window_id: 1, app_name: "ChatGPT.exe", title: "ChatGPT", minimized: false, z_index: 4, is_on_screen: true, bounds: { x: 0, y: 0, width: 1200, height: 900 } },
+        ] } };
+      }
+      if (name === "get_window_state") {
+        return { structuredContent: { elements: threadAElements } };
+      }
+      if (name === "click") {
+        stuckClicks.push(args.element_token);
+        return { isError: false };
+      }
+      return { isError: false };
+    },
+  };
+  const stuckRes = await steerQueuedCodexDesktopMessage({
+    threadId, clientId: "c-stuck", queueId: "q-stuck", prompt: "[Task tsk_threadb99] target item",
+    home: os.homedir(), platform: "win32", config: {}, cuaClient: stuckCua,
+    openThread: async () => {},
+    readTurn: () => null,
+    readQueuePos: () => ({ present: true, position: 1, total: 1 }),
+    waitFn: async () => {},
+    autoRestoreFocus: false,
+  });
+  assert.equal(stuckRes.steered, false);
+  assert.equal(stuckRes.reason, "steer_button_not_found");
+  assert.deepEqual(stuckClicks, []);
+});
+
+test("createCodexAdapter forwards headless to desktop.pushExisting and skips CUA fallback when headless=true", async t => {
+  const dir = await temporary(t);
+  await mkdir(path.join(dir, ".codex"), { recursive: true });
+  await writeFile(path.join(dir, ".codex", "auth.json"), JSON.stringify({ tokens: { access_token: "tok" } }), "utf8");
+  const mockActiveWriterJs = path.join(dir, "mock-active-writer.mjs");
+  await writeFile(
+    mockActiveWriterJs,
+    [
+      "import readline from 'node:readline';",
+      "const rl = readline.createInterface({ input: process.stdin });",
+      "rl.on('line', (line) => {",
+      "  const t = line.trim(); if (!t) return;",
+      "  const msg = JSON.parse(t);",
+      "  if (msg.method === 'initialize') {",
+      "    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: 'Codex/0.177.4' } }) + '\\n');",
+      "  } else if (msg.method === 'thread/resume') {",
+      "    process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32600, message: `thread ${msg.params.threadId} already has an active writer` } }) + '\\n');",
+      "  }",
+      "});",
+    ].join("\n"),
+    "utf8"
+  );
+
+  const pushCalls = [];
+  let cuaCalls = 0;
+  const mockCua = {
+    async callTool(name) {
+      cuaCalls += 1;
+      if (name === "list_windows") {
+        return { structuredContent: { windows: [
+          { pid: 100, window_id: 1, app_name: "ChatGPT.exe", title: "ChatGPT", minimized: false, z_index: 4, is_on_screen: true, bounds: { x: 0, y: 0, width: 1200, height: 900 } },
+        ] } };
+      }
+      return { isError: false };
+    },
+  };
+  const mockDesktop = {
+    prefersSteer: () => true,
+    sessions: () => new Map(),
+    pushExisting: async (args) => {
+      pushCalls.push(args);
+      return { delivered: true, queued: true, transport: "codex_desktop_wake", desktopQueueId: "q-hl" };
+    },
+    inspect: async () => null,
+    cancel: async () => ({ ok: false }),
+  };
+
+  const codex = createCodexAdapter({
+    findBin: () => mockActiveWriterJs,
+    homeDir: dir,
+    env: {},
+    appServer: true,
+    cuaClient: mockCua,
+    desktopDispatch: mockDesktop,
+    spawnAppServer: ({ cwd, env }) =>
+      spawn(process.execPath, [mockActiveWriterJs], { cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true }),
+  });
+  t.after(() => codex.close());
+
+  const steerRes = await codex.steer({ targetId: threadId, message: "hl steer", cwd: dir, headless: true });
+  assert.equal(steerRes.queued, true);
+  assert.equal(steerRes.steered, false);
+  assert.equal(pushCalls.at(-1)?.headless, true);
+  assert.equal(pushCalls.at(-1)?.deliveryMode, "steer");
+
+  const pushRes = await codex.pushMessage({ targetId: threadId, message: "hl push", cwd: dir, deliveryMode: "auto", headless: true });
+  assert.equal(pushRes.queued, true);
+  assert.equal(pushCalls.at(-1)?.headless, true);
+  assert.equal(cuaCalls, 0);
+
+  // Without CLI, steer({ headless: true }) must NOT fall back to pushViaCua
+  const codexNoCli = createCodexAdapter({
+    findBin: () => "",
+    homeDir: dir,
+    env: {},
+    cuaClient: mockCua,
+    desktopDispatch: mockDesktop,
+  });
+  t.after(() => codexNoCli.close());
+  const noCliRes = await codexNoCli.steer({ targetId: threadId, message: "hl no cli", cwd: dir, headless: true });
+  assert.equal(noCliRes.supported, false);
+  assert.equal(cuaCalls, 0);
 });

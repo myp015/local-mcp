@@ -331,11 +331,7 @@ export function extractPromptNeedles(prompt) {
   return needles.slice(0, 3);
 }
 
-export function findQueuedSteerButton(
-  elements = [],
-  { promptNeedles = [], queuePosition = 0, queueCount = 0, windowBounds = null, requirePromptMatch = true } = {}
-) {
-  void windowBounds;
+function findPairedQueuedSteerButtons(elements = []) {
   const list = Array.isArray(elements) ? elements : [];
   const steerButtons = [];
   const deleteButtons = [];
@@ -377,6 +373,44 @@ export function findQueuedSteerButton(
       paired.push({ steerBtn: sb.el, steerPos: sb.pos, deleteBtn: best.el, position: best.position });
     }
   }
+  return paired;
+}
+
+function snapshotQueuedRows(elements = []) {
+  const list = Array.isArray(elements) ? elements : [];
+  const paired = findPairedQueuedSteerButtons(list);
+  if (paired.length === 0) {
+    return { hasPaired: false, signature: "" };
+  }
+  const docEl = list.find((el) => /document/.test(String(el?.role || el?.control_type || "").toLowerCase()));
+  const docName = docEl ? getElementLabel(docEl) : "";
+  const rows = paired.map((item) => {
+    const rowTexts = list
+      .filter((el) => {
+        if (el === item.steerBtn || el === item.deleteBtn) return false;
+        const role = String(el?.role || el?.control_type || "").toLowerCase();
+        if (/button|axbutton/.test(role)) return false;
+        const p = getElementCenter(el);
+        return p && Math.abs(p.cy - item.steerPos.cy) <= 40;
+      })
+      .map((el) => getElementText(el))
+      .filter(Boolean)
+      .sort();
+    return `${item.position}:${rowTexts.join("|")}`;
+  });
+  return {
+    hasPaired: true,
+    signature: `${docName}::${rows.sort().join(";;")}`,
+  };
+}
+
+export function findQueuedSteerButton(
+  elements = [],
+  { promptNeedles = [], queuePosition = 0, queueCount = 0, windowBounds = null, requirePromptMatch = true } = {}
+) {
+  void windowBounds;
+  const list = Array.isArray(elements) ? elements : [];
+  const paired = findPairedQueuedSteerButtons(list);
 
   if (paired.length === 0) return null;
 
@@ -506,6 +540,7 @@ export async function steerQueuedCodexDesktopMessage({
   let matched = null;
   let didNavigate = false;
   let usedForeground = false;
+  let preNavSnapshot = { hasPaired: false, signature: "" };
 
   try {
     // Phase 1: Zero-disruption background scan requiring prompt row match.
@@ -525,6 +560,8 @@ export async function steerQueuedCodexDesktopMessage({
           requirePromptMatch: true,
         });
         if (matched) break;
+        const snap = snapshotQueuedRows(elements);
+        if (snap.hasPaired) preNavSnapshot = snap;
       }
     }
 
@@ -552,12 +589,20 @@ export async function steerQueuedCodexDesktopMessage({
           if (refreshedWin) win = refreshedWin;
         }
         const elements = await queryWindowElements(win).catch(() => []);
+        const canRelaxFallback = promptNeedles.length === 0 || attempt >= 5;
+        let allowFallback = canRelaxFallback;
+        if (allowFallback && preNavSnapshot.hasPaired) {
+          const currentSnapshot = snapshotQueuedRows(elements);
+          if (currentSnapshot.hasPaired && currentSnapshot.signature === preNavSnapshot.signature) {
+            allowFallback = false;
+          }
+        }
         matched = findQueuedSteerButton(elements, {
           promptNeedles,
           queuePosition: status.position,
           queueCount: status.total,
           windowBounds: win.bounds,
-          requirePromptMatch: false,
+          requirePromptMatch: !allowFallback,
         });
         if (matched) break;
       }
@@ -796,7 +841,7 @@ export function createDesktopDispatch({
     return enqueueAndWake({ threadId, opts, prompt, taskId, store, checkQueueSupport: false });
   }
 
-  async function pushExisting({ threadId, cwd, prompt, taskId, store, deliveryMode = "auto" }) {
+  async function pushExisting({ threadId, cwd, prompt, taskId, store, deliveryMode = "auto", headless = false }) {
     if (!isUuid(threadId)) return { fallbackReason: "invalid_thread_id" };
     const notReady = await checkDesktopReady();
     let vscodeOnly = false;
@@ -828,7 +873,8 @@ export function createDesktopDispatch({
     const res = await enqueueAndWake({ threadId, opts, prompt, taskId, store, checkQueueSupport: true, vscodeOnly });
     const cleanMode = String(deliveryMode || "auto").trim().toLowerCase();
     const wantSteer = Boolean(
-      !vscodeOnly &&
+      !headless &&
+        !vscodeOnly &&
         canUseDefaultUiSteer &&
         (cleanMode === "steer" || (cleanMode !== "queue" && prefersSteer()))
     );

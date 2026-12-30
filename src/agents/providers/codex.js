@@ -469,7 +469,7 @@ export function createCodexAdapter({
       return codexRpc.getSessionStatus(sessionId);
     },
     writerReleased: codexRpc.writerReleased,
-    async steer({ targetId = "", message, title = "", cwd, model = "", effort = "", mode = "", profile = "", taskId, store } = {}) {
+    async steer({ targetId = "", message, title = "", cwd, model = "", effort = "", mode = "", profile = "", headless = false, taskId, store } = {}) {
       const cleanSid = String(targetId || "").trim();
       const resolvedSteerCwd = cwd ? resolveCwdPath(cwd) : "";
       if (cleanSid && codexRpc.hasActiveSession(cleanSid)) {
@@ -492,6 +492,7 @@ export function createCodexAdapter({
           taskId,
           store,
           deliveryMode: "steer",
+          headless: Boolean(headless),
         });
         if (!pushed?.fallbackReason && pushed?.delivered) {
           if (pushed.steered) {
@@ -512,7 +513,7 @@ export function createCodexAdapter({
           reason: pushed?.fallbackReason || "no_active_codex_rpc_turn",
         };
       }
-      if (!bin || !cliAuthed || !cleanSid) {
+      if (!headless && (!bin || !cliAuthed || !cleanSid)) {
         await winState.refresh();
         if (winState.get().detected) {
           return await pushViaCua({ engine: "codex", message, title, cwd, mode: "steer", cuaClient });
@@ -520,14 +521,14 @@ export function createCodexAdapter({
       }
       return { supported: false, reason: "no_active_codex_rpc_turn" };
     },
-    async pushMessage({ targetId = "", message, title = "", cwd, model = "", effort = "", mode = "", profile = "", deliveryMode = "auto", foreground = false, taskId, store, strictNativePermission = false, botContext = null, config: dispatchConfig = null }) {
+    async pushMessage({ targetId = "", message, title = "", cwd, model = "", effort = "", mode = "", profile = "", deliveryMode = "auto", foreground = false, headless = false, taskId, store, strictNativePermission = false, botContext = null, config: dispatchConfig = null }) {
       const effectiveConfig = dispatchConfig || config || null;
       const bin = findBin();
       const cliAuthed = Boolean(bin && inspectCodexAuth({ home: effectiveHome, env: effectiveEnv }).loggedIn);
       if (strictNativePermission && (!bin || !targetId || !cliAuthed || foreground || !resolveCodexApprovalPolicy(mode))) {
         throw new Error("Codex native permission policy cannot be enforced for this session.");
       }
-      if (foreground || !bin || !targetId || !cliAuthed) {
+      if (!headless && (foreground || !bin || !targetId || !cliAuthed)) {
         await winState.refresh();
         if (winState.get().detected && (foreground || !bin || !targetId || !cliAuthed)) {
           return await pushViaCua({
@@ -549,7 +550,7 @@ export function createCodexAdapter({
         cuaClient,
         message,
         title,
-        allowCuaFallback: !strictNativePermission,
+        allowCuaFallback: !strictNativePermission && !headless,
       });
       if (guard.cuaResult) return guard.cuaResult;
 
@@ -588,6 +589,7 @@ export function createCodexAdapter({
               taskId,
               store,
               deliveryMode,
+              headless: Boolean(headless),
             });
             if (!queued?.fallbackReason) return queued;
             throw err;
