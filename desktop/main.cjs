@@ -6301,6 +6301,30 @@ async function doOpenDir(){
           return await this.runtime.ensureDesktopWorkbench();
         case "workbenchApi":
           return await this.runtime.workbenchApiRequest(payload || {});
+        case "pickTransferFiles": {
+          const res = await dialog.showOpenDialog(this.win, {
+            title: "Select files",
+            properties: ["openFile", "multiSelections"],
+          });
+          if (res.canceled || !Array.isArray(res.filePaths)) return { canceled: true, paths: [] };
+          return { canceled: false, paths: res.filePaths };
+        }
+        case "pickTransferFolder": {
+          const res = await dialog.showOpenDialog(this.win, {
+            title: "Select folder",
+            properties: ["openDirectory", "createDirectory"],
+          });
+          if (res.canceled || !res.filePaths?.[0]) return { canceled: true, path: "" };
+          return { canceled: false, path: res.filePaths[0] };
+        }
+        case "pickTransferSavePath": {
+          const res = await dialog.showSaveDialog(this.win, {
+            title: "Save file",
+            defaultPath: String(payload?.defaultPath || payload?.fileName || "file"),
+          });
+          if (res.canceled || !res.filePath) return { canceled: true, path: "" };
+          return { canceled: false, path: res.filePath };
+        }
         case "openWorkbenchTab": {
           const url = this.buildWorkbenchTabUrl(payload?.tab || "messages", payload?.questionId || "");
           if (url) {

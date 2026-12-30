@@ -369,6 +369,7 @@ async function ensureUiRouter() {
             return map;
           },
           pingPeer: (deviceId) => peerTransport.pingPeer(deviceId, { timeoutMs: 3000, reconnectIfOffline: true }),
+          peerTransport,
         });
         uiRouterInstance = router;
         if (readonlySessionCtl) {
@@ -532,6 +533,8 @@ function isExcludedProtocolOrApiPath(pathname, mcpPath) {
     pathname.startsWith("/s/") ||
     pathname === "/f" ||
     pathname.startsWith("/f/") ||
+    pathname === "/drop" ||
+    pathname.startsWith("/drop/") ||
     pathname === "/bot/check" ||
     pathname === "/mcp" ||
     pathname.startsWith("/mcp/") ||
@@ -794,6 +797,7 @@ async function route(req, res) {
         url.pathname.startsWith("/remote/chat/") ||
         url.pathname.startsWith("/s/") ||
         url.pathname.startsWith("/f/") ||
+        url.pathname.startsWith("/drop/") ||
         url.pathname === "/assets" ||
         url.pathname.startsWith("/assets/") ||
         url.pathname.startsWith("/api/ui/") ||
@@ -802,7 +806,8 @@ async function route(req, res) {
         url.pathname.startsWith("/api/peers/") ||
         url.pathname.startsWith("/api/bot-shares/") ||
         url.pathname.startsWith("/api/share/") ||
-        url.pathname.startsWith("/api/file-share/");
+        url.pathname.startsWith("/api/file-share/") ||
+        url.pathname.startsWith("/api/drop/");
       const isPreviewRoute = url.pathname.startsWith("/p/") || url.pathname.startsWith("/r/");
       const originVal = String(req.headers.origin).trim().toLowerCase();
       const allowed = ["127.0.0.1", "localhost", "[::1]"].map(
@@ -868,6 +873,7 @@ async function route(req, res) {
     url.pathname.startsWith("/remote/chat/") ||
     url.pathname.startsWith("/s/") ||
     url.pathname.startsWith("/f/") ||
+    url.pathname.startsWith("/drop/") ||
     url.pathname.startsWith("/assets/") ||
     url.pathname.startsWith("/api/ui/") ||
     url.pathname === "/bot/check" ||
@@ -877,7 +883,8 @@ async function route(req, res) {
     url.pathname === "/api/peers" ||
     url.pathname.startsWith("/api/peers/") ||
     url.pathname.startsWith("/api/share/") ||
-    url.pathname.startsWith("/api/file-share/")
+    url.pathname.startsWith("/api/file-share/") ||
+    url.pathname.startsWith("/api/drop/")
   ) {
     if (await uiRouter.handle(req, res, url)) return;
   }

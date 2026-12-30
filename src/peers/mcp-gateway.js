@@ -2792,6 +2792,30 @@ export function createPeerMcpGateway({
     if (method === "ping") {
       return { jsonrpc: "2.0", id, result: {} };
     }
+    if (method.startsWith("transfer/")) {
+      const resolved = resolveInboundPeerContext({ peerDeviceId, permission, caller });
+      if (!resolved.allowed) {
+        return { jsonrpc: "2.0", id, error: { code: -32001, message: resolved.reason } };
+      }
+      const coord = boundUiRouter?.fileTransferCoordinator;
+      if (!coord || typeof coord.handleInboundTransferRpc !== "function") {
+        return { jsonrpc: "2.0", id, error: { code: -32601, message: "File transfer coordinator unavailable" } };
+      }
+      try {
+        const result = await coord.handleInboundTransferRpc(method, jsonRpcReq.params || {}, {
+          peerDeviceId: resolved.peerDeviceId || peerDeviceId,
+          permission: resolved.permission,
+          localRecord: resolved.localRecord || null,
+        });
+        return { jsonrpc: "2.0", id, result };
+      } catch (err) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: err?.statusCode === 403 ? -32001 : -32000, message: err?.message || "Transfer RPC failed" },
+        };
+      }
+    }
     if (method === "tools/list") {
       const resolved = resolveInboundPeerContext({ peerDeviceId, permission, caller });
       if (!resolved.allowed) {
@@ -3598,6 +3622,19 @@ export function createPeerMcpGateway({
     const resolved = resolveInboundPeerContext({ peerDeviceId: cleanId });
     if (!resolved.allowed) {
       stream?.close?.(resolved.reason);
+      return;
+    }
+    if (kind === "file_transfer_pull" || kind === "file_transfer_push") {
+      const coord = boundUiRouter?.fileTransferCoordinator;
+      if (!coord || typeof coord.handleInboundTransferStream !== "function") {
+        stream?.close?.("file_transfer_unavailable");
+        return;
+      }
+      await coord.handleInboundTransferStream(stream, {
+        deviceId: cleanId,
+        meta,
+        peerRecord: resolved.localRecord || null,
+      });
       return;
     }
     if (kind === "ui_ws") {

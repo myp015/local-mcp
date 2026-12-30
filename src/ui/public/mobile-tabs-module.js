@@ -1,4 +1,5 @@
 import { escHtml as esc } from "/assets/markdown.js";
+import { renderFileTransferEntryCardMarkup } from "/assets/file-transfer-module.js";
 import {
   buildReportIssueUrl,
   buildSanitizedDiagnostics,
@@ -1590,6 +1591,10 @@ export function renderMobileConnectTabMarkup({
       ${nodeCardHtml}
 
       ${externalAppGroupHtml}
+
+      <section class="mobile-tab-section">
+        ${renderFileTransferEntryCardMarkup({ copy: c.transfer || wbCopy?.transfer || {}, icons })}
+      </section>
 
       <section class="mobile-tab-section">
         <div class="mobile-tab-sec-head connect-sec-head-bar">

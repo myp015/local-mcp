@@ -24,6 +24,10 @@ import {
 } from "/assets/bot-avatar.js";
 import { renderBotProfileModalMarkup } from "/assets/bot-profile-module.js";
 import {
+  renderFileTransferEntryCardMarkup,
+  renderFileTransferViewMarkup,
+} from "/assets/file-transfer-module.js";
+import {
   parseExternalBotShareEnvelope,
   peekExternalBotShareDeliveryId,
   renderBotShareModalMarkup,
@@ -1427,6 +1431,121 @@ class DeviceScopedMap {
 class DeviceScopedSet extends DeviceScopedMap {
   add(key) { this.set(key, true); return this; }
 }
+
+async function refreshFtState() {
+  if (!state.ft) state.ft = { selected: { kind: "room", id: "personal" }, rooms: [], items: [], jobs: [], qrOpen: true, qrInfo: {} };
+  const sel = state.ft.selected || { kind: "room", id: "personal" };
+  try {
+    const [rRes, jRes] = await Promise.all([
+      apiFetch("/api/ui/transfer/rooms"),
+      apiFetch("/api/ui/transfer/jobs"),
+    ]);
+    if (rRes.ok && rRes.data) {
+      state.ft.rooms = Array.isArray(rRes.data.rooms) ? rRes.data.rooms : [];
+    }
+    if (jRes.ok && jRes.data) {
+      state.ft.jobs = Array.isArray(jRes.data.jobs) ? jRes.data.jobs : [];
+    }
+    if (sel.kind === "room") {
+      const [iRes, qRes] = await Promise.all([
+        apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(sel.id)}/items`),
+        apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(sel.id)}/qr`),
+      ]);
+      if (iRes.ok && iRes.data) state.ft.items = Array.isArray(iRes.data.items) ? iRes.data.items : [];
+      if (qRes.ok && qRes.data) state.ft.qrInfo = { dropUrl: qRes.data.dropUrl || "", qrSvg: qRes.data.qrSvg || "" };
+    }
+  } catch {}
+  patchSessionListOnly({ force: true });
+}
+
+async function loadFtFsSide(side, targetPath = "") {
+  if (!state.ft) return;
+  const devId = side === "local" ? "local" : state.ft.selected?.id || "";
+  if (!devId) return;
+  let pathToList = targetPath;
+  if (!pathToList) {
+    const rRes = await apiFetch(`/api/ui/transfer/fs/roots?deviceId=${encodeURIComponent(devId)}`);
+    pathToList = rRes.ok ? rRes.data?.roots?.[0]?.path || "" : "";
+  }
+  if (!pathToList) return;
+  const lRes = await apiFetch(`/api/ui/transfer/fs/list?deviceId=${encodeURIComponent(devId)}&path=${encodeURIComponent(pathToList)}`);
+  if (lRes.ok && lRes.data) {
+    if (side === "local") {
+      state.ft.localPath = lRes.data.path || pathToList;
+      state.ft.localParent = lRes.data.parent || "";
+      state.ft.localEntries = Array.isArray(lRes.data.entries) ? lRes.data.entries : [];
+      state.ft.localSelected = new Set();
+    } else {
+      state.ft.remotePath = lRes.data.path || pathToList;
+      state.ft.remoteParent = lRes.data.parent || "";
+      state.ft.remoteEntries = Array.isArray(lRes.data.entries) ? lRes.data.entries : [];
+      state.ft.remoteSelected = new Set();
+    }
+    patchSessionListOnly({ force: true });
+  }
+}
+
+async function loadFtDualPane(deviceId) {
+  if (!state.ft) state.ft = {};
+  state.ft.selected = { kind: "device", id: deviceId };
+  await Promise.all([loadFtFsSide("local", state.ft.localPath || ""), loadFtFsSide("remote", "")]);
+}
+
+async function uploadFtFiles(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
+  const rid = state.ft?.selected?.kind === "room" ? state.ft.selected.id : "personal";
+  for (const file of files) {
+    const initRes = await apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/upload/init`, {
+      method: "POST",
+      body: { name: file.name || "file", size: file.size || 0, mime: file.type || "application/octet-stream" },
+    });
+    if (!initRes.ok || !initRes.data?.uploadId) continue;
+    const uploadId = initRes.data.uploadId;
+    const total = Math.max(0, Number(file.size) || 0);
+    let offset = 0;
+    const step = 256 * 1024;
+    while (offset < total) {
+      const slice = new Uint8Array(await file.slice(offset, Math.min(total, offset + step)).arrayBuffer());
+      await fetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&offset=${offset}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream", "X-Drop-Offset": String(offset) },
+        credentials: "same-origin",
+        body: slice,
+      });
+      offset += slice.byteLength;
+    }
+    await apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/upload/complete`, {
+      method: "POST",
+      body: { uploadId },
+    });
+  }
+  await refreshFtState();
+}
+
+document.addEventListener("change", (ev) => {
+  const target = ev.target;
+  if (target?.id === "ft-file-input" && target.files?.length) {
+    void uploadFtFiles(target.files);
+    target.value = "";
+  } else if (target?.dataset?.ftSelPath && state.ft) {
+    const key = target.dataset.ftSelSide === "local" ? "localSelected" : "remoteSelected";
+    if (!(state.ft[key] instanceof Set)) state.ft[key] = new Set();
+    if (target.checked) state.ft[key].add(target.dataset.ftSelPath);
+    else state.ft[key].delete(target.dataset.ftSelPath);
+  }
+});
+
+document.addEventListener("drop", (ev) => {
+  const zone = ev.target?.closest?.('[data-ft-drop-zone="true"]');
+  if (!zone) return;
+  ev.preventDefault();
+  if (ev.dataTransfer?.files?.length) void uploadFtFiles(ev.dataTransfer.files);
+});
+
+document.addEventListener("dragover", (ev) => {
+  if (ev.target?.closest?.('[data-ft-drop-zone="true"]')) ev.preventDefault();
+});
 
 const state = {
   booting: true,
@@ -23271,6 +23390,14 @@ function renderSessionListMarkup() {
               connectActiveDeviceId
             )
           : state.serverName || activeMobile?.alias || "LocalMCP";
+      if (state.fileTransferOpen) {
+        return renderFileTransferViewMarkup({
+          ftState: state.ft || {},
+          peers: state.peersDevices || [],
+          copy: state.copy?.transfer || {},
+          icons: ICONS,
+        });
+      }
       return renderMobileConnectTabMarkup({
         serverName: connectServerName,
         deviceId: connectActiveDeviceId || state.deviceId || activeMobile?.deviceId || "",
@@ -37534,6 +37661,145 @@ document.addEventListener("click", async (e) => {
       scheduleStandaloneNodePoll();
     }
     patchSessionListOnly({ force: true });
+    return;
+  }
+
+  if (action === "ft-open-view") {
+    state.fileTransferOpen = true;
+    state.ft = state.ft || { selected: { kind: "room", id: "personal" }, rooms: [], items: [], jobs: [], qrOpen: true, qrInfo: {}, mobileDetailOpen: true };
+    patchSessionListOnly({ force: true });
+    void refreshFtState();
+    return;
+  }
+  if (action === "ft-close-view") {
+    state.fileTransferOpen = false;
+    patchSessionListOnly({ force: true });
+    return;
+  }
+  if (action === "ft-mobile-list") {
+    if (state.ft) state.ft.mobileDetailOpen = false;
+    patchSessionListOnly({ force: true });
+    return;
+  }
+  if (action === "ft-toggle-qr") {
+    if (state.ft) state.ft.qrOpen = state.ft.qrOpen === false;
+    patchSessionListOnly({ force: true });
+    return;
+  }
+  if (action === "ft-select-room") {
+    const rid = String(actionEl.dataset.roomId || "personal");
+    if (!state.ft) state.ft = {};
+    state.ft.selected = { kind: "room", id: rid };
+    state.ft.mobileDetailOpen = true;
+    patchSessionListOnly({ force: true });
+    void refreshFtState();
+    return;
+  }
+  if (action === "ft-select-device") {
+    const did = String(actionEl.dataset.deviceId || "");
+    if (!state.ft) state.ft = {};
+    state.ft.selected = { kind: "device", id: did };
+    state.ft.mobileDetailOpen = true;
+    patchSessionListOnly({ force: true });
+    void loadFtDualPane(did);
+    return;
+  }
+  if (action === "ft-new-qr") {
+    const res = await apiFetch("/api/ui/transfer/rooms", { method: "POST", body: { ttlKey: "1h" } });
+    if (res.ok && res.data?.room) {
+      if (!state.ft) state.ft = {};
+      state.ft.selected = { kind: "room", id: res.data.room.roomId };
+      state.ft.qrInfo = { dropUrl: res.data.dropUrl || "", qrSvg: res.data.qrSvg || "" };
+      state.ft.qrOpen = true;
+      state.ft.mobileDetailOpen = true;
+      await refreshFtState();
+    }
+    return;
+  }
+  if (action === "ft-revoke-room") {
+    const rid = String(actionEl.dataset.roomId || "");
+    if (rid && rid !== "personal") {
+      await apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}`, { method: "DELETE" });
+      if (state.ft) state.ft.selected = { kind: "room", id: "personal" };
+      await refreshFtState();
+    }
+    return;
+  }
+  if (action === "ft-copy-qr-url") {
+    const urlStr = state.ft?.qrInfo?.dropUrl || "";
+    if (urlStr) {
+      try { await navigator.clipboard.writeText(urlStr); } catch {}
+      pushToast(state.copy?.transfer?.qrCopiedToast || "Copied");
+    }
+    return;
+  }
+  if (action === "ft-copy-text") {
+    try { await navigator.clipboard.writeText(String(actionEl.dataset.text || "")); } catch {}
+    pushToast(state.copy?.transfer?.copiedTextToast || "Copied");
+    return;
+  }
+  if (action === "ft-pick-file") {
+    document.getElementById("ft-file-input")?.click();
+    return;
+  }
+  if (action === "ft-send-text") {
+    const inputEl = document.getElementById("ft-text-input");
+    const text = String(inputEl?.value || "").trim();
+    if (!text) return;
+    if (inputEl) inputEl.value = "";
+    const rid = state.ft?.selected?.kind === "room" ? state.ft.selected.id : "personal";
+    await apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/text`, { method: "POST", body: { text } });
+    await refreshFtState();
+    return;
+  }
+  if (action === "ft-receive-item") {
+    const rid = String(actionEl.dataset.roomId || "personal");
+    const iid = String(actionEl.dataset.itemId || "");
+    if (!iid) return;
+    await apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/${encodeURIComponent(iid)}/receive`, { method: "POST", body: {} });
+    await refreshFtState();
+    return;
+  }
+  if (action === "ft-fs-open" || action === "ft-fs-up") {
+    const side = actionEl.dataset.side === "local" ? "local" : "remote";
+    const p = String(actionEl.dataset.path || "");
+    if (p) void loadFtFsSide(side, p);
+    return;
+  }
+  if (action === "ft-fs-toggle") {
+    const side = actionEl.dataset.side === "local" ? "local" : "remote";
+    const p = String(actionEl.dataset.path || "");
+    if (state.ft && p) {
+      const key = side === "local" ? "localSelected" : "remoteSelected";
+      if (!(state.ft[key] instanceof Set)) state.ft[key] = new Set();
+      if (state.ft[key].has(p)) state.ft[key].delete(p); else state.ft[key].add(p);
+      patchSessionListOnly({ force: true });
+    }
+    return;
+  }
+  if (action === "ft-dual-push" || action === "ft-dual-pull") {
+    const isPush = action === "ft-dual-push";
+    const did = state.ft?.selected?.id || "";
+    const sel = isPush ? state.ft?.localSelected : state.ft?.remoteSelected;
+    const entries = isPush ? state.ft?.localEntries || [] : state.ft?.remoteEntries || [];
+    const chosen = entries.filter((en) => !en.isDir && sel instanceof Set && sel.has(en.path));
+    if (did && chosen.length > 0) {
+      await apiFetch("/api/ui/transfer/jobs/start", {
+        method: "POST",
+        body: {
+          direction: isPush ? "push" : "pull",
+          peerDeviceId: did,
+          destDir: isPush ? state.ft?.remotePath || "" : state.ft?.localPath || "",
+          items: chosen.map((en) => ({ sourcePath: en.path, fileName: en.name, totalBytes: en.size })),
+        },
+      });
+      await refreshFtState();
+    }
+    return;
+  }
+  if (action === "ft-clear-done") {
+    await apiFetch("/api/ui/transfer/jobs/clear-finished", { method: "POST" });
+    await refreshFtState();
     return;
   }
 

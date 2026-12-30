@@ -1,0 +1,260 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import {
+  createFileTransferStore,
+  isValidDropToken,
+  resolveUniqueTargetPath,
+  sanitizeDropFilename,
+} from "../../src/core/file-transfer-store.js";
+import { createScopedDropP2pHandler } from "../../src/core/file-transfer-p2p.js";
+import { decodeFileChunkFrame, encodeFileChunkFrame } from "../../src/core/file-share-p2p.js";
+import { createFileTransferRoutes } from "../../src/ui/file-transfer-routes.js";
+import { uploadDropFile } from "../../src/ui/public/file-drop-transport.js";
+
+function sha256(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function makeTempDir(prefix = "lmcp-ft-drop-") {
+  return mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test("sanitizeDropFilename and resolveUniqueTargetPath prevent traversal and collisions", async () => {
+  const dir = makeTempDir();
+  try {
+    assert.equal(sanitizeDropFilename("../../etc/passwd"), "passwd");
+    assert.equal(sanitizeDropFilename("..\\..\\windows\\system32\\cmd.exe"), "cmd.exe");
+    assert.equal(sanitizeDropFilename("CON.txt"), "_CON.txt");
+    assert.equal(sanitizeDropFilename("..."), "file");
+
+    const r1 = await resolveUniqueTargetPath(dir, "report.pdf");
+    writeFileSync(r1.targetPath, "a");
+    const r2 = await resolveUniqueTargetPath(dir, "report.pdf");
+    assert.equal(path.basename(r2.targetPath), "report (1).pdf");
+    assert.equal(path.dirname(r2.targetPath).toLowerCase(), realpathSync.native(dir).toLowerCase());
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("zero-copy register blocks sensitive paths, never leaks sourcePath, and re-verifies symlink drift", async () => {
+  const root = makeTempDir();
+  const recvDir = path.join(root, "recv");
+  const secretFile = path.join(root, ".env");
+  const normalFile = path.join(root, "hello.txt");
+  const evilLink = path.join(root, "swap.txt");
+  const realTarget = path.join(root, "target.txt");
+  try {
+    writeFileSync(secretFile, "SECRET=123");
+    writeFileSync(normalFile, "hello transfer");
+    writeFileSync(realTarget, "safe data");
+
+    const store = createFileTransferStore({
+      config: { state: { port: 24992, serverName: "TestPC", readOnly: false } },
+      receiveDir: recvDir,
+    });
+    const dropRoom = store.createDropRoom({ ttlKey: "1h", title: "Phone Drop" });
+    assert.equal(isValidDropToken(dropRoom.token), true);
+    assert.ok(Buffer.from(dropRoom.token, "base64url").length >= 32, "token must be >=256-bit");
+
+    await assert.rejects(() => store.registerLocalFiles(dropRoom.roomId, [secretFile]), /Sensitive path/);
+
+    const [item] = await store.registerLocalFiles(dropRoom.roomId, [normalFile], { senderName: "WinPC" });
+    const dropView = store.serializeItemForDrop(item);
+    assert.equal("sourcePath" in dropView, false);
+    assert.equal("savedPath" in dropView, false);
+    assert.equal("senderDeviceId" in dropView, false);
+
+    // Verify openItemReadStream works for valid file
+    const opened = await store.openItemReadStream(item.itemId, { roomId: dropRoom.roomId });
+    assert.equal(opened.totalSize, 14);
+    opened.stream.destroy();
+
+    // Symlink swap check (skip gracefully if Windows lacks symlink privilege)
+    try {
+      symlinkSync(realTarget, evilLink);
+      const [linkItem] = await store.registerLocalFiles(dropRoom.roomId, [evilLink]);
+      // Tamper internal target to simulate post-register symlink replacement
+      store.getItem(linkItem.itemId).sourcePath = evilLink;
+      await assert.rejects(() => store.openItemReadStream(linkItem.itemId, { roomId: dropRoom.roomId }), /symlink|Sensitive/i);
+    } catch (err) {
+      if (err?.code !== "EPERM") throw err;
+    }
+
+    store.dispose();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("drop HTTP endpoints enforce sandbox headers, Range resume, chunk upload, and SHA-256", async () => {
+  const root = makeTempDir();
+  const recvDir = path.join(root, "recv");
+  const sampleFile = path.join(root, "xss.html");
+  const samplePayload = Buffer.from("<script>alert(1)</script>" + "A".repeat(140_000));
+  const sampleSha = sha256(samplePayload);
+  writeFileSync(sampleFile, samplePayload);
+
+  const store = createFileTransferStore({
+    config: { state: { port: 0, serverName: "HostPC", allowPublicShare: true, readOnly: false } },
+    receiveDir: recvDir,
+  });
+  const room = store.createDropRoom({ ttlKey: "15m", title: "Room1" });
+  const [registered] = await store.registerLocalFiles(room.roomId, [sampleFile]);
+
+  const routes = createFileTransferRoutes({
+    config: { state: { port: 0, serverName: "HostPC", allowPublicShare: true, readOnly: false } },
+    transferStore: store,
+    transferCoordinator: {
+      listOwnPeerDevices: () => [],
+      broadcastPersonalItem: async () => {},
+      syncPersonalFromPeer: async () => 0,
+    },
+    webrtcMgr: { createPeer: () => { throw new Error("not used"); }, getPeer: () => null },
+    getBrowserIceServers: () => [],
+    sendSsrHtml: (req, res, html, headers, status = 200) => {
+      res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", ...headers });
+      res.end(html);
+    },
+    getAssetVersion: () => "test",
+    resolveUiAuth: () => ({ authenticated: true, isOwner: true }),
+    resolveStrictLivePermission: () => ({ permission: "owner", canWrite: true }),
+    securityHeaders: { "X-Frame-Options": "DENY" },
+  });
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname.startsWith("/drop/")) return void routes.handlePublicDropPage(req, res, url);
+    if (url.pathname.startsWith("/api/drop/")) return void routes.handlePublicDropApi(req, res, url);
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  const origin = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Public drop HTML renders without leaking private host state
+    const pageRes = await fetch(`${origin}/drop/${room.token}`);
+    assert.equal(pageRes.status, 200);
+    const pageHtml = await pageRes.text();
+    assert.ok(pageHtml.includes("Room1"));
+    assert.equal(pageHtml.includes(sampleFile), false);
+
+    // 2. Download enforces attachment + nosniff + sandbox CSP (anti-XSS)
+    const dlRes = await fetch(`${origin}/api/drop/${room.token}/items/${registered.itemId}/download`, {
+      headers: { Range: "bytes=10-99" },
+    });
+    assert.equal(dlRes.status, 206);
+    assert.match(dlRes.headers.get("content-disposition") || "", /^attachment;/i);
+    assert.equal(dlRes.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(dlRes.headers.get("content-security-policy"), "sandbox");
+    const slice = Buffer.from(await dlRes.arrayBuffer());
+    assert.deepEqual(slice, samplePayload.subarray(10, 100));
+
+    // 3. Full download matches SHA-256
+    const fullRes = await fetch(`${origin}/api/drop/${room.token}/items/${registered.itemId}/download`);
+    assert.equal(fullRes.status, 200);
+    assert.equal(sha256(Buffer.from(await fullRes.arrayBuffer())), sampleSha);
+
+    // 4. Upload via client helper (LAN HTTP chunks)
+    const upBuf = Buffer.alloc(180_000, 0x42);
+    const fakeFile = {
+      name: "../../mobile-photo.bin",
+      size: upBuf.length,
+      type: "application/octet-stream",
+      slice: (s, e) => ({ arrayBuffer: async () => upBuf.subarray(s, e).buffer.slice(upBuf.subarray(s, e).byteOffset, upBuf.subarray(s, e).byteOffset + (e - s)) }),
+    };
+    const upRes = await uploadDropFile({
+      file: fakeFile,
+      token: room.token,
+      origin,
+      pageProtocol: "http:",
+      pageHostname: "127.0.0.1",
+      rtcPeerConnectionCtor: null,
+    });
+    assert.equal(upRes.transport, "lan");
+    assert.equal(upRes.item.fileName, "mobile-photo.bin");
+    const savedPath = store.getItem(upRes.item.itemId).savedPath;
+    assert.equal(path.dirname(savedPath).toLowerCase(), realpathSync.native(path.join(recvDir, "Drop")).toLowerCase());
+    assert.equal(sha256(readFileSync(savedPath)), sha256(upBuf));
+
+    // 5. Revoked room returns 404
+    store.revokeDropRoom(room.roomId);
+    const goneRes = await fetch(`${origin}/api/drop/${room.token}/state`);
+    assert.equal(goneRes.status, 404);
+  } finally {
+    routes.dispose();
+    store.dispose();
+    await new Promise((r) => server.close(r));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("bidirectional WebRTC DataChannel handler supports pull and push 64KB frames", async () => {
+  const root = makeTempDir();
+  const recvDir = path.join(root, "recv");
+  const srcPath = path.join(root, "p2p.bin");
+  const srcData = Buffer.alloc(150_000);
+  for (let i = 0; i < srcData.length; i += 1) srcData[i] = i % 251;
+  writeFileSync(srcPath, srcData);
+
+  const store = createFileTransferStore({
+    config: { state: { port: 0, serverName: "Host" } },
+    receiveDir: recvDir,
+  });
+  const room = store.createDropRoom({ ttlKey: "1h" });
+  const [srcItem] = await store.registerLocalFiles(room.roomId, [srcPath]);
+  const handler = createScopedDropP2pHandler({ roomId: room.roomId, transferStore: store, chunkBytes: 32768 });
+
+  const sentJson = [];
+  const pulledChunks = [];
+  const fakeChannel = {
+    isOpen: () => true,
+    getBufferedBytes: () => 0,
+    sendJson: (obj) => { sentJson.push(obj); return true; },
+    sendBinary: (buf) => { pulledChunks.push(decodeFileChunkFrame(buf).payload); return true; },
+  };
+
+  try {
+    // Pull direction
+    await handler.handleMessage(fakeChannel, {
+      isBinary: false,
+      data: JSON.stringify({ type: "file_pull_req", itemId: srcItem.itemId, offset: 0 }),
+    });
+    assert.equal(sha256(Buffer.concat(pulledChunks)), sha256(srcData));
+    assert.ok(sentJson.some((m) => m.type === "file_pull_done"));
+
+    // Push direction
+    const pushData = Buffer.from("Hello over WebRTC P2P upload! ".repeat(2000));
+    await handler.handleMessage(fakeChannel, {
+      isBinary: false,
+      data: JSON.stringify({ type: "file_push_init", name: "p2p-up.txt", size: pushData.length, sha256: sha256(pushData) }),
+    });
+    await handler.handleMessage(fakeChannel, {
+      isBinary: true,
+      data: encodeFileChunkFrame(0, pushData.subarray(0, 30000)),
+    });
+    await handler.handleMessage(fakeChannel, {
+      isBinary: true,
+      data: encodeFileChunkFrame(30000, pushData.subarray(30000)),
+    });
+    await handler.handleMessage(fakeChannel, {
+      isBinary: false,
+      data: JSON.stringify({ type: "file_push_done", sha256: sha256(pushData) }),
+    });
+    const okMsg = sentJson.find((m) => m.type === "file_push_ok");
+    assert.ok(okMsg, "expected file_push_ok");
+    assert.equal(okMsg.item.fileName, "p2p-up.txt");
+    assert.equal(sha256(readFileSync(store.getItem(okMsg.item.itemId).savedPath)), sha256(pushData));
+  } finally {
+    store.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

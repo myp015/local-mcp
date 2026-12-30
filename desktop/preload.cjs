@@ -1,6 +1,6 @@
 "use strict";
 
-const { contextBridge, ipcRenderer, webFrame } = require("electron");
+const { contextBridge, ipcRenderer, webFrame, webUtils } = require("electron");
 
 try {
   const p = webFrame?.setVisualZoomLevelLimits?.(1, 1);
@@ -22,6 +22,13 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 contextBridge.exposeInMainWorld("mcpDesktop", {
   platform: process.platform,
   arch: process.arch,
+  getPathForFile: (file) => {
+    try {
+      return typeof webUtils?.getPathForFile === "function" ? webUtils.getPathForFile(file) : file?.path || "";
+    } catch {
+      return file?.path || "";
+    }
+  },
   invoke: (action, payload) => ipcRenderer.invoke("mcp-desktop:invoke", action, payload),
   cancelUpdateDownload: () => ipcRenderer.invoke("mcp-desktop:invoke", "cancelUpdateDownload"),
   getTailscaleFunnelStatus: () => ipcRenderer.invoke("mcp-desktop:invoke", "getTailscaleFunnelStatus"),

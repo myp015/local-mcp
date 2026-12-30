@@ -75,6 +75,10 @@ const DeviceDetailModal = lazy(() =>
 const UpdatePromptModal = lazy(() =>
   import("./UpdatePromptModal.jsx").then((m) => ({ default: m.UpdatePromptModal }))
 );
+const FileTransferView = lazy(() =>
+  import("./FileTransferView.jsx").then((m) => ({ default: m.FileTransferView }))
+);
+import { FileTransferCard } from "./components/FileTransferCard.jsx";
 import {
   UPDATE_SNOOZE_MS,
   cleanVersionString,
@@ -181,6 +185,11 @@ const WECHAT_GROUP_QR_URLS = [
 const getAuthorEmail = () => ["tongfeng5861", String.fromCharCode(64), "foxmail.com"].join("");
 
 const api = typeof window !== "undefined" ? window.mcpDesktop : null;
+
+function allStagePeersForTransfer(peersState) {
+  const list = Array.isArray(peersState?.peers) ? peersState.peers : [];
+  return list.filter((p) => p && p.contactType !== "contact");
+}
 
 function getModShortBtnClass(label) {
   const text = String(label || "").trim();
@@ -2346,6 +2355,24 @@ export default function App() {
     error: "",
     reloadNonce: 0,
   });
+  const [transferSummary, setTransferSummary] = useState({ unreadCount: 0, lastPreview: "" });
+  useEffect(() => {
+    let alive = true;
+    const pull = async () => {
+      try {
+        const res = await api.invoke("workbenchApi", { method: "GET", pathname: "/api/ui/transfer/summary" });
+        if (alive && res?.ok && res.data) {
+          setTransferSummary({
+            unreadCount: Number(res.data.unreadCount || 0),
+            lastPreview: String(res.data.personal?.lastPreview || ""),
+          });
+        }
+      } catch {}
+    };
+    void pull();
+    const timer = setInterval(() => void pull(), 8000);
+    return () => { alive = false; clearInterval(timer); };
+  }, [api, view]);
   const [skillScopeJump, setSkillScopeJump] = useState("");
   const [isDark, setIsDark] = useState(false);
   const [guideText, setGuideText] = useState("");
@@ -5236,7 +5263,7 @@ export default function App() {
   const isSyncingState =
     isWatchdogSyncing || state.phase === "connecting" || state.phase === "disconnecting";
   const showOptics = !liteEffective;
-  const isConnectView = view === "connect";
+  const isConnectView = view === "connect" || view === "file-transfer";
 
   const coreFrameClass =
     isSyncingState
@@ -5947,6 +5974,18 @@ export default function App() {
                   </div>
                 )}
               </section>
+            )}
+
+            {view === "file-transfer" && (
+              <Suspense fallback={null}>
+                <FileTransferView
+                  api={api}
+                  copy={UI_COPY.transfer || {}}
+                  peers={allStagePeersForTransfer(peersState)}
+                  onBack={() => setView("connect")}
+                  onToast={(msg) => pushToast(String(msg || ""))}
+                />
+              </Suspense>
             )}
 
             {view === "connect" && (
@@ -7031,6 +7070,25 @@ export default function App() {
                         </div>
 
                         <div className="hg-devices-body relative z-10 flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-[var(--hg-connect-pad-x)] py-[var(--hg-connect-pad-y)]">
+                          <FileTransferCard
+                            copy={UI_COPY.transfer || {}}
+                            unreadCount={transferSummary.unreadCount}
+                            lastPreview={transferSummary.lastPreview}
+                            onOpen={() => setView("file-transfer")}
+                            onDropFiles={async (paths) => {
+                              try {
+                                const res = await api.invoke("workbenchApi", {
+                                  method: "POST",
+                                  pathname: "/api/ui/transfer/rooms/personal/items/local-files",
+                                  body: { paths },
+                                });
+                                if (res?.ok) {
+                                  pushToast(UI_COPY.transfer?.statusSent || "Sent");
+                                  setView("file-transfer");
+                                }
+                              } catch {}
+                            }}
+                          />
                           {deviceGroups.map((grp) => (
                             <section
                               key={grp.kind}

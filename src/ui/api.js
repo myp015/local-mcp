@@ -47,6 +47,9 @@ import {
   parseByteRange,
 } from "../core/file-share-store.js";
 import { createScopedFileShareP2pHandler } from "../core/file-share-p2p.js";
+import { createFileTransferStore } from "../core/file-transfer-store.js";
+import { createFileTransferCoordinator } from "../core/file-transfer-peer.js";
+import { createFileTransferRoutes } from "./file-transfer-routes.js";
 import { getUnifiedUpdateStatus, invokeSelfUpdate, recordUiActivityForMcp } from "../core/updater-client.js";
 import { acceptWebSocketUpgrade } from "../core/ws-server.js";
 import { extractInlineSkillNames } from "./public/user-message-collapse.js";
@@ -679,6 +682,7 @@ export function createUiRouter({
   peersRouter: providedPeersRouter = null,
   getPeerPresence = null,
   pingPeer = null,
+  peerTransport = null,
   webrtc = {},
   now = () => Date.now(),
   resolvePeerCredential = null,
@@ -687,6 +691,7 @@ export function createUiRouter({
   enableRoomScheduleTimer = true,
   shareStore: providedShareStore = null,
   fileShareStore: providedFileShareStore = null,
+  fileTransferStore: providedFileTransferStore = null,
   sharesDir = "",
   botDataDir = "",
   botMemorySummarize = null,
@@ -921,6 +926,20 @@ export function createUiRouter({
       config,
       storeDir: sharesDir ? path.join(sharesDir, "files") : "",
       now,
+    });
+  let fileTransferRoutesRef = null;
+  let fileTransferCoordinator = null;
+  let fileTransferRoutes = null;
+  const fileTransferStore =
+    providedFileTransferStore ||
+    createFileTransferStore({
+      config,
+      uiDb: null,
+      now,
+      onEvent: (ev) => {
+        broadcastLiveEvent(ev);
+        fileTransferRoutesRef?.handleStoreEvent?.(ev);
+      },
     });
 
   async function loadSessionForShare(sessionId) {
@@ -2504,6 +2523,29 @@ export function createUiRouter({
   if (ROOMS_FEATURE_ENABLED && agentHub && typeof agentHub.setRoomService === "function" && !agentHub.roomService) {
     agentHub.setRoomService(roomService);
   }
+  if (fileTransferStore && roomService?.uiDb && typeof fileTransferStore.bindUiDb === "function") {
+    fileTransferStore.bindUiDb(roomService.uiDb);
+  }
+  fileTransferCoordinator = createFileTransferCoordinator({
+    config,
+    transferStore: fileTransferStore,
+    peerStore,
+    peerTransport,
+    peerGateway,
+  });
+  fileTransferRoutes = createFileTransferRoutes({
+    config,
+    transferStore: fileTransferStore,
+    transferCoordinator: fileTransferCoordinator,
+    webrtcMgr,
+    getBrowserIceServers,
+    sendSsrHtml,
+    getAssetVersion: () => staticAssets.getVersion(),
+    resolveUiAuth,
+    resolveStrictLivePermission,
+    securityHeaders: SECURITY_HEADERS,
+  });
+  fileTransferRoutesRef = fileTransferRoutes;
   const handleRoomsRoute = createRoomsHttpHandler({
     roomService,
     sendJson: (res, status, payload) => sendJson(res, status, payload, SECURITY_HEADERS),
@@ -3153,6 +3195,9 @@ export function createUiRouter({
 
     // 1. Root portal (GET /), Remote Chat shell (/remote/chat), and static assets (/assets/*)
     if (req.method === "GET" || req.method === "HEAD") {
+      if (pathname.startsWith("/drop/")) {
+        return fileTransferRoutes.handlePublicDropPage(req, res, url);
+      }
       if (pathname === "/") {
         const accept = String(req.headers.accept || "");
         if (!/(?:text\/html|application\/xhtml\+xml)/i.test(accept)) {
@@ -3390,6 +3435,10 @@ export function createUiRouter({
           200
         );
       }
+    }
+
+    if (pathname.startsWith("/api/drop/")) {
+      return fileTransferRoutes.handlePublicDropApi(req, res, url);
     }
 
     if (pathname.startsWith("/api/file-share/")) {
@@ -4185,6 +4234,15 @@ export function createUiRouter({
       );
       return true;
     }
+    if (pathname.startsWith("/api/ui/transfer")) {
+      return fileTransferRoutes.handleAuthenticatedApi(req, res, url, {
+        ...authState,
+        isOwner,
+        peerAuth,
+        peerRecord: peerContext?.localRecord || null,
+      });
+    }
+
     if (req.method === "POST" && pathname === "/api/ui/ws-ticket") {
       const issuedTicket = issueWsTicket(authState, currentNowMs(), { isOwner, peerAuth });
       sendJson(
@@ -9175,6 +9233,8 @@ export function createUiRouter({
     shellMgr.closeAll();
     shareStore.dispose();
     fileShareStore.dispose();
+    fileTransferRoutes.dispose();
+    fileTransferStore.dispose();
     agentHub?.setSessionSearcher?.(null);
     sessionCtl.close();
     void tailremoteManager?.close?.();
@@ -9217,6 +9277,8 @@ export function createUiRouter({
     shellMgr,
     shareStore,
     fileShareStore,
+    fileTransferStore,
+    fileTransferCoordinator,
     replyTicketStore,
     webrtcMgr,
     getAssetVersion: () => staticAssets.getVersion(),
