@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, mkdirSync } from "node:fs";
-import { lstat, mkdir, open, realpath, rename, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -24,10 +24,44 @@ export const DEFAULT_MAX_DROP_ROOM_BYTES = 8 * 1024 * 1024 * 1024; // 8 GiB
 export const DEFAULT_MAX_DROP_ROOMS = 64;
 export const DEFAULT_MAX_ROOM_ITEMS = 500;
 export const DEFAULT_MAX_UPLOAD_SESSIONS = 32;
+export const DEFAULT_MAX_UPLOADS_PER_ROOM = 8;
+export const DEFAULT_MAX_UPLOADS_PER_IP = 4;
 export const DEFAULT_UPLOAD_TTL_MS = 2 * 60 * 60 * 1000;
 export const DEFAULT_TEXT_MAX_BYTES = 256 * 1024;
+export const MAX_RATE_BUCKETS = 4096;
+export const MAX_JOBS_MEM = 200;
 export const DROP_TOKEN_BYTES = 32; // 256-bit CSPRNG entropy
 const DROP_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
+
+const RASTER_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/bmp",
+  "image/avif",
+]);
+const RASTER_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif"]);
+const SAFE_MIME_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;\s*charset=[a-z0-9._-]+)?$/i;
+const PERSISTENCE_DIR_SEGMENTS = new Set([".git", ".ssh", ".gnupg", ".aws", ".kube"]);
+const PERSISTENCE_RC_FILENAMES = new Set([
+  ".bashrc",
+  ".bash_profile",
+  ".profile",
+  ".zshrc",
+  ".zprofile",
+  ".zshenv",
+  ".cshrc",
+  ".tcshrc",
+  ".kshrc",
+  "config.fish",
+  "profile.ps1",
+  "microsoft.powershell_profile.ps1",
+]);
+const PERSISTENCE_SUBPATH_RE =
+  /(?:^|\/)(?:library\/launchagents|library\/launchdaemons|start menu\/programs\/startup|\.config\/autostart|\.config\/systemd)(?:\/|$)/i;
+const UNIX_SYSTEM_PATH_RE = /^\/etc\/(?:cron|systemd|profile|sudoers)(?:[./-]|\/|$)/i;
+const WIN_SYSTEM_PATH_RE = /^[a-z]:\/(?:windows|program files|program files \(x86\))(?:\/|$)/i;
 
 const EXTRA_MIME_BY_EXT = Object.freeze({
   ".txt": "text/plain; charset=utf-8",
@@ -82,26 +116,117 @@ export function isValidDropToken(raw) {
 
 export function guessTransferMime(fileNameOrPath) {
   const media = classifyExtensionMedia(fileNameOrPath);
-  if (media?.mime) return media.mime;
+  if (media?.mime && media.mime !== "application/octet-stream") return media.mime;
   const ext = path.extname(String(fileNameOrPath || "")).toLowerCase();
   return EXTRA_MIME_BY_EXT[ext] || "application/octet-stream";
 }
 
+export function isUnsafeWindowsPathSyntax(rawPath) {
+  if (typeof rawPath !== "string") return true;
+  if (rawPath.includes("\0")) return true;
+  const s = rawPath.trim();
+  if (!s) return true;
+  if (/^\\\\[^?.\s]/.test(s) || /^\/\/[^/\s]/.test(s) || /^\\\\\?\\UNC\\/i.test(s)) return true;
+  if (/^\\\\[.?]\\/.test(s) || /^\/\/[.?]\//.test(s)) return true;
+  const withoutDrive = /^[A-Za-z]:/.test(s) ? s.slice(2) : s;
+  if (process.platform === "win32" && withoutDrive.includes(":")) return true;
+  if (/:\$DATA\b/i.test(withoutDrive)) return true;
+  return false;
+}
+
+export function isTransferSensitivePath(candidate, { homeDir = os.homedir(), forWrite = false } = {}) {
+  const raw = String(candidate || "").trim();
+  if (!raw) return false;
+  if (isSensitiveReadOnlyPath(raw, { homeDir })) return true;
+  const normalized = raw.replace(/\\/g, "/");
+  const segments = normalized.split("/").filter(Boolean);
+  if (segments.length === 0) return false;
+  const lowerSegments = segments.map((s) => s.toLowerCase());
+  const baseName = lowerSegments[lowerSegments.length - 1];
+  const lower = normalized.toLowerCase();
+
+  for (const seg of lowerSegments) {
+    if (seg === ".env" || seg.startsWith(".env.")) return true;
+  }
+
+  if (forWrite) {
+    for (const seg of lowerSegments) {
+      if (PERSISTENCE_DIR_SEGMENTS.has(seg)) return true;
+    }
+    if (PERSISTENCE_RC_FILENAMES.has(baseName)) return true;
+    if (PERSISTENCE_SUBPATH_RE.test(lower)) return true;
+    if (UNIX_SYSTEM_PATH_RE.test(lower)) return true;
+    if (WIN_SYSTEM_PATH_RE.test(lower)) return true;
+  }
+  return false;
+}
+
+export async function resolveExistingAncestorRealpath(absPath) {
+  let cur = path.resolve(String(absPath || ""));
+  const tail = [];
+  while (true) {
+    try {
+      const ancestorReal = stripWindowsVerbatimPrefix(await realpath(cur));
+      const relTail = tail.length > 0 ? path.join(...tail) : "";
+      const projectedReal = tail.length > 0 ? path.join(ancestorReal, ...tail) : ancestorReal;
+      return { ancestorReal, relTail, projectedReal };
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        throw err;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        return {
+          ancestorReal: cur,
+          relTail: tail.length > 0 ? path.join(...tail) : "",
+          projectedReal: path.resolve(String(absPath || "")),
+        };
+      }
+      tail.unshift(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+export function sanitizeTransferMime(rawMime, fileName = "") {
+  const clean = String(rawMime || "").trim();
+  if (clean && !/[\r\n\0]/.test(clean) && SAFE_MIME_RE.test(clean)) {
+    return clean;
+  }
+  return guessTransferMime(fileName);
+}
+
 export function isPreviewableRasterImageMime(mime, fileName = "") {
   const m = String(mime || "").toLowerCase().split(";")[0].trim();
-  if (["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp", "image/avif"].includes(m)) {
-    return true;
+  if (!RASTER_IMAGE_MIMES.has(m)) return false;
+  if (fileName) {
+    const ext = path.extname(String(fileName)).toLowerCase();
+    return RASTER_IMAGE_EXTS.has(ext);
   }
-  const ext = path.extname(String(fileName || "")).toLowerCase();
-  return [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif"].includes(ext);
+  return true;
+}
+
+function truncateUtf8(str, maxBytes) {
+  const limit = Math.max(0, Math.floor(Number(maxBytes) || 0));
+  if (limit === 0) return "";
+  let out = "";
+  let used = 0;
+  for (const ch of String(str || "")) {
+    const bytes = Buffer.byteLength(ch, "utf8");
+    if (used + bytes > limit) break;
+    out += ch;
+    used += bytes;
+  }
+  return out;
 }
 
 /**
- * Strip directory segments, control chars, Windows reserved characters/names,
- * and trailing dots/spaces so uploaded filenames can never escape the target dir.
+ * Strip directory segments, control/BiDi chars, Windows reserved characters/names,
+ * and trailing dots/spaces, capping length to 200 UTF-8 bytes.
  */
 export function sanitizeDropFilename(rawName, fallback = "file") {
-  const norm = String(rawName ?? "").replace(/\\/g, "/");
+  const stripped = String(rawName ?? "").replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, "");
+  const norm = stripped.replace(/\\/g, "/");
   let base = path.posix.basename(norm);
   base = base.replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, "_").trim();
   base = base.replace(/^\.+/, "").replace(/[. ]+$/, "").trim();
@@ -109,13 +234,14 @@ export function sanitizeDropFilename(rawName, fallback = "file") {
     base = fallback;
   }
   const stemExt = path.parse(base);
-  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stemExt.name)) {
+  if (/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(stemExt.name)) {
     base = `_${base}`;
   }
-  if (base.length > 180) {
-    const ext = stemExt.ext.slice(0, 24);
-    const maxStem = Math.max(1, 180 - ext.length);
-    base = `${stemExt.name.slice(0, maxStem)}${ext}`;
+  if (Buffer.byteLength(base, "utf8") > 200) {
+    const parsed = path.parse(base);
+    const ext = truncateUtf8(parsed.ext, 24);
+    const maxStemBytes = Math.max(1, 200 - Buffer.byteLength(ext, "utf8"));
+    base = `${truncateUtf8(parsed.name, maxStemBytes)}${ext}`;
   }
   return base || fallback;
 }
@@ -270,6 +396,7 @@ export function createFileTransferStore({
       } catch {}
     }
 
+    tokenToRoomId.clear();
     const roomRows = db.prepare("SELECT * FROM transfer_rooms").all();
     for (const r of roomRows) {
       const room = {
@@ -285,6 +412,8 @@ export function createFileTransferStore({
         settings: safeJsonObj(r.settings_json),
       };
       roomsMem.set(room.roomId, room);
+    }
+    for (const room of roomsMem.values()) {
       if (room.tokenHash && !room.revokedAtMs) {
         tokenToRoomId.set(room.tokenHash, room.roomId);
       }
@@ -499,12 +628,47 @@ export function createFileTransferStore({
     return room;
   }
 
+  function runDbTransaction(fn) {
+    if (!hasDb()) return;
+    const db = dbHandle.getDb();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      fn(db);
+      db.exec("COMMIT");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+      throw err;
+    }
+  }
+
+  async function cleanupOrphanStagingParts() {
+    const dir = stagingDir();
+    let names = [];
+    try {
+      names = await readdir(dir);
+    } catch {
+      return 0;
+    }
+    let removed = 0;
+    for (const name of names) {
+      if (!name.endsWith(".part")) continue;
+      const uploadId = name.slice(0, -".part".length);
+      if (uploadsMem.has(uploadId)) continue;
+      await rm(path.join(dir, name), { force: true }).catch(() => {});
+      removed += 1;
+    }
+    return removed;
+  }
+
   try {
     initDbSchema();
   } catch {
     // Fall back cleanly to in-memory store if DB is unavailable
   }
   ensurePersonalRoom();
+  void cleanupOrphanStagingParts();
 
   function isRoomActive(room, nowMs = now()) {
     if (!room) return false;
@@ -515,12 +679,38 @@ export function createFileTransferStore({
     return true;
   }
 
+  function abortUploadsForRoom(roomId) {
+    const ids = [];
+    for (const [uploadId, u] of uploadsMem.entries()) {
+      if (u.roomId === roomId) ids.push(uploadId);
+    }
+    for (const id of ids) {
+      void abortUpload(id);
+    }
+    return ids.length;
+  }
+
+  function abortDropUploads() {
+    const ids = [];
+    for (const [uploadId, u] of uploadsMem.entries()) {
+      const room = roomsMem.get(u.roomId);
+      if (u.isPublicDrop || room?.kind === "drop") {
+        ids.push(uploadId);
+      }
+    }
+    for (const id of ids) {
+      void abortUpload(id);
+    }
+    return ids.length;
+  }
+
   function pruneExpired(nowMs = now()) {
     let removedRooms = 0;
     let removedItems = 0;
     for (const [roomId, room] of Array.from(roomsMem.entries())) {
       if (roomId === PERSONAL_TRANSFER_ROOM_ID) continue;
       if (!isRoomActive(room, nowMs)) {
+        abortUploadsForRoom(roomId);
         if (room.tokenHash) tokenToRoomId.delete(room.tokenHash);
         roomsMem.delete(roomId);
         removedRooms += 1;
@@ -532,11 +722,13 @@ export function createFileTransferStore({
         }
         if (hasDb()) {
           try {
-            const db = dbHandle.getDb();
-            db.prepare("DELETE FROM transfer_items WHERE room_id = ?").run(roomId);
-            db.prepare("DELETE FROM transfer_rooms WHERE room_id = ?").run(roomId);
+            runDbTransaction((db) => {
+              db.prepare("DELETE FROM transfer_items WHERE room_id = ?").run(roomId);
+              db.prepare("DELETE FROM transfer_rooms WHERE room_id = ?").run(roomId);
+            });
           } catch {}
         }
+        emit({ type: "transfer_rooms_updated", roomId, reason: "expired" });
       }
     }
     for (const [itemId, item] of Array.from(itemsMem.entries())) {
@@ -552,8 +744,7 @@ export function createFileTransferStore({
     }
     for (const [uploadId, u] of Array.from(uploadsMem.entries())) {
       if (u.expiresAtMs <= nowMs) {
-        uploadsMem.delete(uploadId);
-        void rm(u.partPath, { force: true }).catch(() => {});
+        void abortUpload(uploadId);
       }
     }
     for (const [key, b] of Array.from(rateBuckets.entries())) {
@@ -571,6 +762,15 @@ export function createFileTransferStore({
     const nowMs = now();
     let entry = rateBuckets.get(bucketKey);
     if (!entry || entry.resetAt <= nowMs) {
+      if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+        for (const [k, b] of Array.from(rateBuckets.entries())) {
+          if (b.resetAt <= nowMs) rateBuckets.delete(k);
+        }
+        if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+          const oldestKey = rateBuckets.keys().next().value;
+          if (oldestKey !== undefined) rateBuckets.delete(oldestKey);
+        }
+      }
       entry = { count: 0, resetAt: nowMs + windowMs };
       rateBuckets.set(bucketKey, entry);
     }
@@ -578,7 +778,7 @@ export function createFileTransferStore({
     return entry.count <= limit;
   }
 
-  function serializeRoomForOwner(room) {
+  function serializeRoomForOwner(room, { includeSecrets = true } = {}) {
     if (!room) return null;
     let itemCount = 0;
     let totalBytes = 0;
@@ -593,11 +793,10 @@ export function createFileTransferStore({
         lastPreview = item.kind === "text" ? item.textContent.slice(0, 60) : item.fileName;
       }
     }
-    return {
+    const base = {
       roomId: room.roomId,
       kind: room.kind,
       title: room.title,
-      token: room.token,
       createdAtMs: room.createdAtMs,
       expiresAtMs: room.expiresAtMs,
       remainingMs: room.expiresAtMs ? Math.max(0, room.expiresAtMs - now()) : null,
@@ -608,6 +807,10 @@ export function createFileTransferStore({
       lastActivityMs,
       lastPreview,
     };
+    if (includeSecrets) {
+      base.token = room.token;
+    }
+    return base;
   }
 
   function serializeRoomForDrop(room) {
@@ -624,7 +827,7 @@ export function createFileTransferStore({
     };
   }
 
-  function serializeItemForOwner(item) {
+  function serializeItemForOwner(item, { redactPaths = false } = {}) {
     return {
       itemId: item.itemId,
       roomId: item.roomId,
@@ -640,7 +843,7 @@ export function createFileTransferStore({
       sourcePeerId: item.sourcePeerId,
       sourceItemId: item.sourceItemId || "",
       hasLocalFile: Boolean(item.savedPath || (item.sourceMode !== "peer_ref" && item.sourcePath)),
-      savedPath: item.savedPath || "",
+      savedPath: redactPaths ? "" : item.savedPath || "",
       receiveStatus: item.receiveStatus,
       isImage: item.kind === "image" || isPreviewableRasterImageMime(item.mime, item.fileName),
       createdAtMs: item.createdAtMs,
@@ -665,7 +868,7 @@ export function createFileTransferStore({
     };
   }
 
-  function serializeJob(job) {
+  function serializeJob(job, { redactPaths = false } = {}) {
     return {
       jobId: job.jobId,
       direction: job.direction,
@@ -680,19 +883,20 @@ export function createFileTransferStore({
       speedBps: job.speedBps,
       sha256: job.sha256,
       error: job.error,
-      targetPath: job.targetPath,
+      targetPath: redactPaths ? "" : job.targetPath,
       createdAtMs: job.createdAtMs,
       updatedAtMs: job.updatedAtMs,
     };
   }
 
-  function listRooms() {
+  function listRooms({ includeSecrets = true, personalOnly = false } = {}) {
     pruneExpired();
     ensurePersonalRoom();
     const out = [];
     for (const room of roomsMem.values()) {
       if (!isRoomActive(room)) continue;
-      out.push(serializeRoomForOwner(room));
+      if (personalOnly && room.kind !== "personal") continue;
+      out.push(serializeRoomForOwner(room, { includeSecrets }));
     }
     out.sort((a, b) => {
       if (a.kind === "personal" && b.kind !== "personal") return -1;
@@ -735,7 +939,7 @@ export function createFileTransferStore({
     room.tokenHash = hashDropToken(tok);
     tokenToRoomId.set(room.tokenHash, room.roomId);
     persistRoom(room);
-    emit({ type: "transfer_rooms_updated", roomId: room.roomId });
+    emit({ type: "transfer_rooms_updated", roomId: room.roomId, reason: "token_rotated" });
     return serializeRoomForOwner(room);
   }
 
@@ -786,6 +990,7 @@ export function createFileTransferStore({
   function revokeDropRoom(roomId) {
     const room = roomsMem.get(String(roomId || ""));
     if (!room || room.kind !== "drop") return false;
+    abortUploadsForRoom(room.roomId);
     room.revokedAtMs = now();
     if (room.tokenHash) tokenToRoomId.delete(room.tokenHash);
     roomsMem.delete(room.roomId);
@@ -794,12 +999,13 @@ export function createFileTransferStore({
     }
     if (hasDb()) {
       try {
-        const db = dbHandle.getDb();
-        db.prepare("DELETE FROM transfer_items WHERE room_id = ?").run(room.roomId);
-        db.prepare("DELETE FROM transfer_rooms WHERE room_id = ?").run(room.roomId);
+        runDbTransaction((db) => {
+          db.prepare("DELETE FROM transfer_items WHERE room_id = ?").run(room.roomId);
+          db.prepare("DELETE FROM transfer_rooms WHERE room_id = ?").run(room.roomId);
+        });
       } catch {}
     }
-    emit({ type: "transfer_rooms_updated", roomId: room.roomId });
+    emit({ type: "transfer_rooms_updated", roomId: room.roomId, reason: "revoked" });
     return true;
   }
 
@@ -807,6 +1013,15 @@ export function createFileTransferStore({
     let total = 0;
     for (const item of itemsMem.values()) {
       if (item.roomId === roomId) total += Number(item.fileSize) || 0;
+    }
+    return total;
+  }
+
+  function getRoomInFlightBytes(roomId, excludeUploadId = "") {
+    let total = 0;
+    for (const u of uploadsMem.values()) {
+      if (u.roomId !== roomId || u.aborted || u.uploadId === excludeUploadId) continue;
+      total += Math.max(Number(u.declaredSize) || 0, Number(u.receivedBytes) || 0);
     }
     return total;
   }
@@ -830,7 +1045,7 @@ export function createFileTransferStore({
     }
   }
 
-  function listItems(roomId, { forDrop = false, limit = 200 } = {}) {
+  function listItems(roomId, { forDrop = false, redactPaths = false, limit = 200 } = {}) {
     pruneExpired();
     const room = getRoom(roomId);
     if (!room) return [];
@@ -841,7 +1056,9 @@ export function createFileTransferStore({
     }
     items.sort((a, b) => a.createdAtMs - b.createdAtMs);
     const sliced = items.slice(-maxN);
-    return sliced.map((it) => (forDrop ? serializeItemForDrop(it) : serializeItemForOwner(it)));
+    return sliced.map((it) =>
+      forDrop ? serializeItemForDrop(it) : serializeItemForOwner(it, { redactPaths })
+    );
   }
 
   function getItem(itemId) {
@@ -911,16 +1128,19 @@ export function createFileTransferStore({
       err.statusCode = 400;
       throw err;
     }
-    if (rawPath.includes("\0")) {
-      const err = new Error("Invalid path: null byte forbidden.");
+    if (isUnsafeWindowsPathSyntax(rawPath)) {
+      const err = new Error("Invalid path syntax.");
       err.statusCode = 400;
       throw err;
     }
     const abs = path.resolve(rawPath.trim());
+    if (isTransferSensitivePath(abs)) {
+      const err = new Error("Sensitive path blocked by sensitive path guard.");
+      err.statusCode = 403;
+      throw err;
+    }
     const real = stripWindowsVerbatimPrefix(await realpath(abs));
-    const baseName = path.basename(real).toLowerCase();
-    const isDotEnv = baseName === ".env" || baseName.startsWith(".env.");
-    if (isDotEnv || isSensitiveReadOnlyPath(abs) || isSensitiveReadOnlyPath(real)) {
+    if (isTransferSensitivePath(real)) {
       const err = new Error("Sensitive path blocked by sensitive path guard.");
       err.statusCode = 403;
       throw err;
@@ -1003,7 +1223,7 @@ export function createFileTransferStore({
       textContent: kind === "text" ? String(payload.textContent || "").slice(0, DEFAULT_TEXT_MAX_BYTES) : "",
       fileName: kind === "text" ? "" : sanitizeDropFilename(payload.fileName || "file"),
       fileSize: kind === "text" ? 0 : Math.max(0, Number(payload.fileSize) || 0),
-      mime: kind === "text" ? "text/plain; charset=utf-8" : String(payload.mime || guessTransferMime(payload.fileName || "")),
+      mime: kind === "text" ? "text/plain; charset=utf-8" : sanitizeTransferMime(payload.mime || "", payload.fileName || ""),
       sha256: String(payload.sha256 || "").toLowerCase(),
       sourceMode: kind === "text" ? "text" : "peer_ref",
       sourcePath: "",
@@ -1024,7 +1244,7 @@ export function createFileTransferStore({
   /**
    * Re-verify realpath and sensitive path guard on EVERY read stream open.
    */
-  async function openItemReadStream(itemId, { roomId = "", rangeHeader = "", startOffset = null } = {}) {
+  async function openItemReadStream(itemId, { roomId = "", rangeHeader = "", startOffset = null, skipStream = false } = {}) {
     const item = getItem(itemId);
     if (!item || item.kind === "text") {
       const err = new Error("Transfer file item not found or expired.");
@@ -1043,6 +1263,11 @@ export function createFileTransferStore({
       err.code = "REMOTE_FILE_NOT_RECEIVED";
       throw err;
     }
+    if (isUnsafeWindowsPathSyntax(candidatePath)) {
+      const err = new Error("Invalid file path syntax.");
+      err.statusCode = 400;
+      throw err;
+    }
     const currentReal = stripWindowsVerbatimPrefix(await realpath(candidatePath));
     const expectedReal = stripWindowsVerbatimPrefix(candidatePath);
     if (currentReal.toLowerCase() !== expectedReal.toLowerCase() && process.platform === "win32") {
@@ -1055,7 +1280,7 @@ export function createFileTransferStore({
       err.statusCode = 403;
       throw err;
     }
-    if (isSensitiveReadOnlyPath(currentReal)) {
+    if (isTransferSensitivePath(currentReal)) {
       const err = new Error("Sensitive path blocked by sensitive path guard.");
       err.statusCode = 403;
       throw err;
@@ -1070,9 +1295,9 @@ export function createFileTransferStore({
 
     let range = { kind: "none" };
     if (typeof startOffset === "number" && Number.isFinite(startOffset) && startOffset > 0) {
-      if (startOffset >= st.size && st.size > 0) {
+      if (startOffset >= st.size) {
         range = { kind: "unsatisfiable" };
-      } else if (st.size > 0) {
+      } else {
         range = { kind: "range", start: Math.floor(startOffset), end: st.size - 1 };
       }
     } else if (rangeHeader) {
@@ -1084,7 +1309,10 @@ export function createFileTransferStore({
     }
     const start = range.kind === "range" ? range.start : 0;
     const end = range.kind === "range" ? range.end : Math.max(0, st.size - 1);
-    const stream = st.size === 0 ? null : createReadStream(currentReal, { start, end, highWaterMark: TRANSFER_CHUNK_BYTES });
+    const stream =
+      skipStream || st.size === 0
+        ? null
+        : createReadStream(currentReal, { start, end, highWaterMark: TRANSFER_CHUNK_BYTES });
     return {
       item,
       filePath: currentReal,
@@ -1110,7 +1338,19 @@ export function createFileTransferStore({
     return digest;
   }
 
-  async function initUpload(roomId, { fileName = "file", size = 0, mime = "", senderDeviceId = "", senderName = "", sha256 = "" } = {}) {
+  async function initUpload(
+    roomId,
+    {
+      fileName = "file",
+      size = 0,
+      mime = "",
+      senderDeviceId = "",
+      senderName = "",
+      sha256 = "",
+      clientIp = "",
+      isPublicDrop = false,
+    } = {}
+  ) {
     pruneExpired();
     const room = getRoom(roomId);
     if (!room) {
@@ -1124,13 +1364,31 @@ export function createFileTransferStore({
       err.statusCode = 413;
       throw err;
     }
-    if (getRoomBytes(room.roomId) + declaredSize > room.maxBytes) {
+    if (getRoomBytes(room.roomId) + getRoomInFlightBytes(room.roomId) + declaredSize > room.maxBytes) {
       const err = new Error("Room storage limit exceeded.");
       err.statusCode = 413;
       throw err;
     }
     if (uploadsMem.size >= DEFAULT_MAX_UPLOAD_SESSIONS) {
       const err = new Error("Too many concurrent uploads.");
+      err.statusCode = 429;
+      throw err;
+    }
+    let roomActiveUploads = 0;
+    let ipActiveUploads = 0;
+    const cleanIp = String(clientIp || "").trim();
+    for (const u of uploadsMem.values()) {
+      if (u.aborted) continue;
+      if (u.roomId === room.roomId) roomActiveUploads += 1;
+      if (cleanIp && u.clientIp === cleanIp) ipActiveUploads += 1;
+    }
+    if (roomActiveUploads >= DEFAULT_MAX_UPLOADS_PER_ROOM) {
+      const err = new Error("Too many concurrent uploads in this room.");
+      err.statusCode = 429;
+      throw err;
+    }
+    if (cleanIp && ipActiveUploads >= DEFAULT_MAX_UPLOADS_PER_IP) {
+      const err = new Error("Too many concurrent uploads from this client.");
       err.statusCode = 429;
       throw err;
     }
@@ -1148,10 +1406,14 @@ export function createFileTransferStore({
       fileName: safeName,
       declaredSize,
       receivedBytes: 0,
-      mime: String(mime || guessTransferMime(safeName)),
+      mime: sanitizeTransferMime(mime, safeName),
       senderDeviceId: String(senderDeviceId || ""),
       senderName: String(senderName || "Guest").slice(0, 80),
       expectedSha256: String(sha256 || "").trim().toLowerCase(),
+      clientIp: cleanIp,
+      isPublicDrop: Boolean(isPublicDrop || room.kind === "drop"),
+      aborted: false,
+      completing: false,
       partPath,
       hash: createHash("sha256"),
       expiresAtMs: now() + DEFAULT_UPLOAD_TTL_MS,
@@ -1168,9 +1430,14 @@ export function createFileTransferStore({
 
   function writeUploadChunk(uploadId, chunkBuf, offset = null, { roomId = "" } = {}) {
     const upload = uploadsMem.get(String(uploadId || ""));
-    if (!upload || (roomId && upload.roomId !== roomId)) {
+    if (!upload || (roomId && upload.roomId !== roomId) || upload.aborted) {
       const err = new Error("Upload session not found or expired.");
       err.statusCode = 404;
+      return Promise.reject(err);
+    }
+    if (upload.completing) {
+      const err = new Error("Upload session is already completing.");
+      err.statusCode = 409;
       return Promise.reject(err);
     }
     const buf = Buffer.isBuffer(chunkBuf) ? chunkBuf : Buffer.from(chunkBuf || []);
@@ -1179,7 +1446,18 @@ export function createFileTransferStore({
       err.statusCode = 413;
       return Promise.reject(err);
     }
-    upload.queue = upload.queue.then(async () => {
+    const run = upload.queue.catch(() => {}).then(async () => {
+      if (upload.aborted || !uploadsMem.has(upload.uploadId)) {
+        const err = new Error("Upload session aborted or expired.");
+        err.statusCode = 404;
+        throw err;
+      }
+      const room = getRoom(upload.roomId);
+      if (!room || !isRoomActive(room)) {
+        const err = new Error("Transfer room expired or revoked.");
+        err.statusCode = 404;
+        throw err;
+      }
       if (offset !== null && offset !== undefined) {
         const expected = upload.receivedBytes;
         const given = Math.floor(Number(offset));
@@ -1190,8 +1468,19 @@ export function createFileTransferStore({
           throw err;
         }
       }
-      if (upload.receivedBytes + buf.length > maxDropFileBytes) {
+      const nextReceived = upload.receivedBytes + buf.length;
+      if (nextReceived > maxDropFileBytes) {
         const err = new Error("Upload exceeded single-file size limit.");
+        err.statusCode = 413;
+        throw err;
+      }
+      if (nextReceived > upload.declaredSize) {
+        const err = new Error("Upload exceeded declared file size.");
+        err.statusCode = 413;
+        throw err;
+      }
+      if (getRoomBytes(room.roomId) + getRoomInFlightBytes(room.roomId, upload.uploadId) + nextReceived > room.maxBytes) {
+        const err = new Error("Room storage limit exceeded.");
         err.statusCode = 413;
         throw err;
       }
@@ -1202,28 +1491,55 @@ export function createFileTransferStore({
         await fh.close();
       }
       upload.hash.update(buf);
-      upload.receivedBytes += buf.length;
+      upload.receivedBytes = nextReceived;
       upload.expiresAtMs = now() + DEFAULT_UPLOAD_TTL_MS;
       return { uploadId: upload.uploadId, receivedBytes: upload.receivedBytes };
     });
-    return upload.queue;
+    upload.queue = run.catch(() => {});
+    return run;
   }
 
   async function completeUpload(uploadId, { roomId = "", expectedSha256 = "" } = {}) {
     const upload = uploadsMem.get(String(uploadId || ""));
-    if (!upload || (roomId && upload.roomId !== roomId)) {
+    if (!upload || (roomId && upload.roomId !== roomId) || upload.aborted) {
       const err = new Error("Upload session not found or expired.");
       err.statusCode = 404;
       throw err;
     }
-    await upload.queue;
+    if (upload.completing) {
+      const err = new Error("Upload is already finalizing.");
+      err.statusCode = 409;
+      err.code = "UPLOAD_ALREADY_COMPLETING";
+      throw err;
+    }
+    upload.completing = true;
+    await upload.queue.catch(() => {});
+    if (upload.aborted || !uploadsMem.has(upload.uploadId)) {
+      await rm(upload.partPath, { force: true }).catch(() => {});
+      const err = new Error("Upload session aborted or expired.");
+      err.statusCode = 404;
+      throw err;
+    }
     uploadsMem.delete(upload.uploadId);
 
     const room = getRoom(upload.roomId);
-    if (!room) {
+    if (!room || !isRoomActive(room)) {
       await rm(upload.partPath, { force: true }).catch(() => {});
       const err = new Error("Transfer room expired before upload completed.");
       err.statusCode = 404;
+      throw err;
+    }
+    if (upload.receivedBytes !== upload.declaredSize) {
+      await rm(upload.partPath, { force: true }).catch(() => {});
+      const err = new Error(`Upload size mismatch: expected ${upload.declaredSize}, got ${upload.receivedBytes}.`);
+      err.statusCode = 400;
+      err.code = "UPLOAD_SIZE_MISMATCH";
+      throw err;
+    }
+    if (getRoomBytes(room.roomId) + getRoomInFlightBytes(room.roomId, upload.uploadId) + upload.receivedBytes > room.maxBytes) {
+      await rm(upload.partPath, { force: true }).catch(() => {});
+      const err = new Error("Room storage limit exceeded.");
+      err.statusCode = 413;
       throw err;
     }
 
@@ -1273,7 +1589,9 @@ export function createFileTransferStore({
   async function abortUpload(uploadId) {
     const upload = uploadsMem.get(String(uploadId || ""));
     if (!upload) return false;
+    upload.aborted = true;
     uploadsMem.delete(upload.uploadId);
+    await upload.queue.catch(() => {});
     await rm(upload.partPath, { force: true }).catch(() => {});
     return true;
   }
@@ -1290,9 +1608,10 @@ export function createFileTransferStore({
     return item;
   }
 
-  function deleteItem(itemId) {
+  function deleteItem(itemId, { roomId = "" } = {}) {
     const item = itemsMem.get(String(itemId || ""));
     if (!item) return false;
+    if (roomId && item.roomId !== roomId) return false;
     itemsMem.delete(item.itemId);
     if (hasDb()) {
       try {
@@ -1313,6 +1632,7 @@ export function createFileTransferStore({
       itemId: String(fields.itemId || ""),
       fileName: sanitizeDropFilename(fields.fileName || "file"),
       sourcePath: String(fields.sourcePath || ""),
+      destDir: String(fields.destDir || ""),
       targetPath: String(fields.targetPath || ""),
       totalBytes: Math.max(0, Number(fields.totalBytes) || 0),
       transferredBytes: Math.max(0, Number(fields.transferredBytes) || 0),
@@ -1324,6 +1644,19 @@ export function createFileTransferStore({
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
     };
+    if (jobsMem.size >= MAX_JOBS_MEM) {
+      const finished = Array.from(jobsMem.values())
+        .filter((j) => ["done", "error", "canceled"].includes(j.status))
+        .sort((a, b) => a.updatedAtMs - b.updatedAtMs);
+      for (const old of finished) {
+        if (jobsMem.size < MAX_JOBS_MEM) break;
+        jobsMem.delete(old.jobId);
+      }
+      if (jobsMem.size >= MAX_JOBS_MEM) {
+        const oldestKey = jobsMem.keys().next().value;
+        if (oldestKey !== undefined) jobsMem.delete(oldestKey);
+      }
+    }
     jobsMem.set(job.jobId, job);
     persistJob(job);
     emit({ type: "transfer_job_updated", job: serializeJob(job) });
@@ -1345,11 +1678,11 @@ export function createFileTransferStore({
     return jobsMem.get(String(jobId || "")) || null;
   }
 
-  function listJobs() {
+  function listJobs({ redactPaths = false } = {}) {
     return Array.from(jobsMem.values())
       .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
       .slice(0, 100)
-      .map(serializeJob);
+      .map((j) => serializeJob(j, { redactPaths }));
   }
 
   function clearFinishedJobs() {
@@ -1375,20 +1708,42 @@ export function createFileTransferStore({
 
   async function setReceiveDir(nextDir) {
     const raw = String(nextDir || "").trim();
-    if (!raw || raw.includes("\0")) {
+    if (isUnsafeWindowsPathSyntax(raw)) {
       const err = new Error("Invalid receive directory.");
       err.statusCode = 400;
       throw err;
     }
     const resolved = path.resolve(raw);
-    if (isSensitiveReadOnlyPath(resolved)) {
+    if (isTransferSensitivePath(resolved, { forWrite: true })) {
+      const err = new Error("Sensitive directory cannot be used as receive directory.");
+      err.statusCode = 403;
+      throw err;
+    }
+    const { ancestorReal, projectedReal } = await resolveExistingAncestorRealpath(resolved);
+    if (
+      isTransferSensitivePath(ancestorReal, { forWrite: true }) ||
+      isTransferSensitivePath(projectedReal, { forWrite: true })
+    ) {
       const err = new Error("Sensitive directory cannot be used as receive directory.");
       err.statusCode = 403;
       throw err;
     }
     await mkdir(resolved, { recursive: true });
-    configuredReceiveDir = stripWindowsVerbatimPrefix(await realpath(resolved));
+    const finalReal = stripWindowsVerbatimPrefix(await realpath(resolved));
+    const st = await stat(finalReal);
+    if (!st.isDirectory()) {
+      const err = new Error("Receive path is not a directory.");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (isTransferSensitivePath(finalReal, { forWrite: true })) {
+      const err = new Error("Sensitive directory cannot be used as receive directory.");
+      err.statusCode = 403;
+      throw err;
+    }
+    configuredReceiveDir = finalReal;
     persistSettings();
+    void cleanupOrphanStagingParts();
     emit({ type: "transfer_settings_updated", receiveDir: configuredReceiveDir });
     return configuredReceiveDir;
   }
@@ -1449,17 +1804,17 @@ export function createFileTransferStore({
     return out;
   }
 
-  function getSummary() {
+  function getSummary({ includeSecrets = true } = {}) {
     pruneExpired();
-    const personal = serializeRoomForOwner(ensurePersonalRoom());
-    const unreadCount = listItems(PERSONAL_TRANSFER_ROOM_ID).filter(
+    const personal = serializeRoomForOwner(ensurePersonalRoom(), { includeSecrets });
+    const unreadCount = listItems(PERSONAL_TRANSFER_ROOM_ID, { redactPaths: !includeSecrets }).filter(
       (it) => it.kind !== "text" && it.receiveStatus === "ready"
     ).length;
     return {
-      receiveDir: configuredReceiveDir,
+      receiveDir: includeSecrets ? configuredReceiveDir : "",
       personal,
       unreadCount,
-      roomCount: listRooms().length,
+      roomCount: includeSecrets ? listRooms().length : 1,
       activeJobs: listJobs().filter((j) => ["running", "queued"].includes(j.status)).length,
     };
   }
@@ -1467,6 +1822,7 @@ export function createFileTransferStore({
   function dispose() {
     clearInterval(pruneTimer);
     for (const u of uploadsMem.values()) {
+      u.aborted = true;
       void rm(u.partPath, { force: true }).catch(() => {});
     }
     uploadsMem.clear();
@@ -1478,6 +1834,7 @@ export function createFileTransferStore({
     try {
       initDbSchema();
       ensurePersonalRoom();
+      void cleanupOrphanStagingParts();
     } catch {}
   }
 
@@ -1505,6 +1862,9 @@ export function createFileTransferStore({
     writeUploadChunk,
     completeUpload,
     abortUpload,
+    abortUploadsForRoom,
+    abortDropUploads,
+    cleanupOrphanStagingParts,
     markItemSaved,
     deleteItem,
     createJob,

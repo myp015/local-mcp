@@ -6323,6 +6323,7 @@ async function doOpenDir(){
             defaultPath: String(payload?.defaultPath || payload?.fileName || "file"),
           });
           if (res.canceled || !res.filePath) return { canceled: true, path: "" };
+          this.runtime?.registerApprovedTransferSavePath?.(res.filePath);
           return { canceled: false, path: res.filePath };
         }
         case "openWorkbenchTab": {

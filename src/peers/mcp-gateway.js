@@ -3634,6 +3634,7 @@ export function createPeerMcpGateway({
         deviceId: cleanId,
         meta,
         peerRecord: resolved.localRecord || null,
+        permission: resolved.permission,
       });
       return;
     }

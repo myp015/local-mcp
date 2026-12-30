@@ -1496,29 +1496,53 @@ async function uploadFtFiles(fileList) {
   if (!files.length) return;
   const rid = state.ft?.selected?.kind === "room" ? state.ft.selected.id : "personal";
   for (const file of files) {
+    const total = Math.max(0, Number(file.size) || 0);
     const initRes = await apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/upload/init`, {
       method: "POST",
-      body: { name: file.name || "file", size: file.size || 0, mime: file.type || "application/octet-stream" },
+      body: JSON.stringify({
+        name: file.name || "file",
+        size: total,
+        mime: file.type || "application/octet-stream",
+      }),
     });
-    if (!initRes.ok || !initRes.data?.uploadId) continue;
+    if (!initRes.ok || !initRes.data?.uploadId) {
+      pushToast(initRes.data?.error || state.copy?.transfer?.uploadFailed || "Upload init failed");
+      continue;
+    }
     const uploadId = initRes.data.uploadId;
-    const total = Math.max(0, Number(file.size) || 0);
     let offset = 0;
     const step = 256 * 1024;
+    let failed = false;
     while (offset < total) {
-      const slice = new Uint8Array(await file.slice(offset, Math.min(total, offset + step)).arrayBuffer());
-      await fetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&offset=${offset}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/octet-stream", "X-Drop-Offset": String(offset) },
-        credentials: "same-origin",
-        body: slice,
-      });
-      offset += slice.byteLength;
+      const end = Math.min(total, offset + step);
+      const sliceBlob = file.slice(offset, end);
+      const chunkResp = await unifiedFetch(
+        toActiveDeviceUiUrl(
+          `/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&offset=${offset}`
+        ),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream", "X-Drop-Offset": String(offset) },
+          body: sliceBlob,
+          skipDefaultJsonContentType: true,
+        }
+      );
+      const chunkData = await chunkResp.json().catch(() => ({}));
+      if (!chunkResp.ok || !chunkData?.ok) {
+        pushToast(chunkData?.error || state.copy?.transfer?.uploadFailed || "Chunk upload failed");
+        failed = true;
+        break;
+      }
+      offset = Number(chunkData.receivedBytes ?? end);
     }
-    await apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/upload/complete`, {
+    if (failed) continue;
+    const doneRes = await apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/upload/complete`, {
       method: "POST",
-      body: { uploadId },
+      body: JSON.stringify({ uploadId }),
     });
+    if (!doneRes.ok || !doneRes.data?.ok) {
+      pushToast(doneRes.data?.error || state.copy?.transfer?.uploadFailed || "Upload complete failed");
+    }
   }
   await refreshFtState();
 }
@@ -37705,7 +37729,7 @@ document.addEventListener("click", async (e) => {
     return;
   }
   if (action === "ft-new-qr") {
-    const res = await apiFetch("/api/ui/transfer/rooms", { method: "POST", body: { ttlKey: "1h" } });
+    const res = await apiFetch("/api/ui/transfer/rooms", { method: "POST", body: JSON.stringify({ ttlKey: "1h" }) });
     if (res.ok && res.data?.room) {
       if (!state.ft) state.ft = {};
       state.ft.selected = { kind: "room", id: res.data.room.roomId };
@@ -37713,6 +37737,8 @@ document.addEventListener("click", async (e) => {
       state.ft.qrOpen = true;
       state.ft.mobileDetailOpen = true;
       await refreshFtState();
+    } else if (!res.ok) {
+      pushToast(res.data?.error || "Failed to create QR room");
     }
     return;
   }
@@ -37748,7 +37774,11 @@ document.addEventListener("click", async (e) => {
     if (!text) return;
     if (inputEl) inputEl.value = "";
     const rid = state.ft?.selected?.kind === "room" ? state.ft.selected.id : "personal";
-    await apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/text`, { method: "POST", body: { text } });
+    const res = await apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/text`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    });
+    if (!res.ok) pushToast(res.data?.error || "Failed to send text");
     await refreshFtState();
     return;
   }
@@ -37756,7 +37786,11 @@ document.addEventListener("click", async (e) => {
     const rid = String(actionEl.dataset.roomId || "personal");
     const iid = String(actionEl.dataset.itemId || "");
     if (!iid) return;
-    await apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/${encodeURIComponent(iid)}/receive`, { method: "POST", body: {} });
+    const res = await apiFetch(`/api/ui/transfer/rooms/${encodeURIComponent(rid)}/items/${encodeURIComponent(iid)}/receive`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) pushToast(res.data?.error || "Receive failed");
     await refreshFtState();
     return;
   }
@@ -37784,15 +37818,16 @@ document.addEventListener("click", async (e) => {
     const entries = isPush ? state.ft?.localEntries || [] : state.ft?.remoteEntries || [];
     const chosen = entries.filter((en) => !en.isDir && sel instanceof Set && sel.has(en.path));
     if (did && chosen.length > 0) {
-      await apiFetch("/api/ui/transfer/jobs/start", {
+      const res = await apiFetch("/api/ui/transfer/jobs/start", {
         method: "POST",
-        body: {
+        body: JSON.stringify({
           direction: isPush ? "push" : "pull",
           peerDeviceId: did,
           destDir: isPush ? state.ft?.remotePath || "" : state.ft?.localPath || "",
           items: chosen.map((en) => ({ sourcePath: en.path, fileName: en.name, totalBytes: en.size })),
-        },
+        }),
       });
+      if (!res.ok) pushToast(res.data?.error || "Transfer start failed");
       await refreshFtState();
     }
     return;

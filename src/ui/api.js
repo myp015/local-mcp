@@ -4234,7 +4234,7 @@ export function createUiRouter({
       );
       return true;
     }
-    if (pathname.startsWith("/api/ui/transfer")) {
+    if (pathname === "/api/ui/transfer" || pathname.startsWith("/api/ui/transfer/")) {
       return fileTransferRoutes.handleAuthenticatedApi(req, res, url, {
         ...authState,
         isOwner,
@@ -6553,6 +6553,10 @@ export function createUiRouter({
         }
         const enabled = body.allowPublicShare;
         config.state.allowPublicShare = enabled;
+        if (!enabled) {
+          fileTransferRoutes?.closeAllPublicDropConnections?.("public_share_disabled");
+          void fileTransferStore?.abortDropUploads?.();
+        }
 
         // Persist ALLOW_PUBLIC_SHARE=1|0 to env file when present
         const envFile = String(config.state.envFilePath || "").trim();

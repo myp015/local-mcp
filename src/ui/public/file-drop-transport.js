@@ -54,6 +54,8 @@ export async function probeDropLanBase(lanApiBases = [], { pageProtocol = "", fe
   const allowed = list.filter((base) => {
     try {
       const u = new URL(base);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+      if (!isLocalHostName(u.hostname)) return false;
       if (isHttps && u.protocol === "http:" && u.hostname !== "127.0.0.1" && u.hostname !== "localhost") return false;
       return true;
     } catch {
@@ -218,60 +220,103 @@ async function uploadViaWebRtcP2p({
     }
     await opened;
 
-    let resolveDone;
-    let rejectDone;
-    const waitReady = () =>
+    let resolveDone = null;
+    let rejectDone = null;
+    let activeTimer = null;
+    const clearActiveWaiter = () => {
+      if (activeTimer) {
+        clearTimeout(activeTimer);
+        activeTimer = null;
+      }
+      resolveDone = null;
+      rejectDone = null;
+    };
+    const failActive = (err) => {
+      const fn = rejectDone;
+      clearActiveWaiter();
+      if (fn) fn(err instanceof Error ? err : new Error(String(err || "p2p_closed")));
+    };
+    const waitReady = (timeoutMs = 15000) =>
       new Promise((resolve, reject) => {
-        resolveDone = resolve;
-        rejectDone = reject;
+        clearActiveWaiter();
+        resolveDone = (val) => {
+          clearActiveWaiter();
+          resolve(val);
+        };
+        rejectDone = (err) => {
+          clearActiveWaiter();
+          reject(err);
+        };
+        activeTimer = setTimeout(() => {
+          failActive(new Error("p2p_ack_timeout"));
+        }, timeoutMs);
       });
 
-    let waiter = waitReady();
+    const onAbort = () => failActive(new Error("Upload aborted"));
+    if (signal) {
+      if (signal.aborted) return null;
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    dc.onclose = () => failActive(new Error("p2p_dc_closed"));
+    dc.onerror = () => failActive(new Error("p2p_dc_error"));
+    pc.onconnectionstatechange = () => {
+      const st = String(pc.connectionState || "").toLowerCase();
+      if (st === "failed" || st === "closed" || st === "disconnected") {
+        failActive(new Error(`p2p_state_${st}`));
+      }
+    };
     dc.onmessage = (ev) => {
       try {
         const msg = JSON.parse(String(ev.data || ""));
         if (msg.type === "file_push_ready") resolveDone?.(msg);
         else if (msg.type === "file_push_ok") resolveDone?.(msg);
-        else if (msg.type === "file_push_err") rejectDone?.(new Error(msg.message || "p2p_push_error"));
+        else if (msg.type === "file_push_err") failActive(new Error(msg.message || "p2p_push_error"));
       } catch {}
     };
 
-    dc.send(JSON.stringify({
-      type: "file_push_init",
-      name: file.name || "file",
-      size: file.size || 0,
-      mime: file.type || "application/octet-stream",
-      senderName,
-    }));
-    const readyMsg = await waiter;
-    const chunkBytes = Math.max(8192, Math.min(DEFAULT_CHUNK_BYTES, Number(readyMsg?.chunkBytes) || DEFAULT_CHUNK_BYTES));
-    const total = Math.max(0, Number(file.size) || 0);
-    let offset = 0;
+    try {
+      let waiter = waitReady(15000);
+      dc.send(JSON.stringify({
+        type: "file_push_init",
+        name: file.name || "file",
+        size: file.size || 0,
+        mime: file.type || "application/octet-stream",
+        senderName,
+      }));
+      const readyMsg = await waiter;
+      const chunkBytes = Math.max(8192, Math.min(DEFAULT_CHUNK_BYTES, Number(readyMsg?.chunkBytes) || DEFAULT_CHUNK_BYTES));
+      const total = Math.max(0, Number(file.size) || 0);
+      let offset = 0;
 
-    while (offset < total) {
-      if (signal?.aborted) throw new Error("Upload aborted");
-      if (dc.bufferedAmount > chunkBytes * 4) {
-        await new Promise((r) => {
-          dc.bufferedAmountLowThreshold = chunkBytes;
-          const onLow = () => {
-            dc.removeEventListener?.("bufferedamountlow", onLow);
-            r();
-          };
-          dc.addEventListener?.("bufferedamountlow", onLow);
-          setTimeout(onLow, 120);
-        });
+      while (offset < total) {
+        if (signal?.aborted) throw new Error("Upload aborted");
+        if (dc.readyState && dc.readyState !== "open") throw new Error("p2p_dc_closed");
+        if (dc.bufferedAmount > chunkBytes * 4) {
+          await new Promise((r) => {
+            dc.bufferedAmountLowThreshold = chunkBytes;
+            const onLow = () => {
+              dc.removeEventListener?.("bufferedamountlow", onLow);
+              r();
+            };
+            dc.addEventListener?.("bufferedamountlow", onLow);
+            setTimeout(onLow, 120);
+          });
+        }
+        const end = Math.min(total, offset + chunkBytes);
+        const ab = await file.slice(offset, end).arrayBuffer();
+        dc.send(encodeChunkFrame(offset, new Uint8Array(ab)));
+        offset = end;
+        onProgress?.({ sent: offset, total, transport: "p2p" });
       }
-      const end = Math.min(total, offset + chunkBytes);
-      const ab = await file.slice(offset, end).arrayBuffer();
-      dc.send(encodeChunkFrame(offset, new Uint8Array(ab)));
-      offset = end;
-      onProgress?.({ sent: offset, total, transport: "p2p" });
-    }
 
-    waiter = waitReady();
-    dc.send(JSON.stringify({ type: "file_push_done" }));
-    const okMsg = await waiter;
-    return { item: okMsg.item, transport: "p2p" };
+      waiter = waitReady(30000);
+      dc.send(JSON.stringify({ type: "file_push_done" }));
+      const okMsg = await waiter;
+      return { item: okMsg.item, transport: "p2p" };
+    } finally {
+      clearActiveWaiter();
+      if (signal) signal.removeEventListener("abort", onAbort);
+    }
   } catch {
     return null;
   } finally {

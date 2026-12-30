@@ -12570,12 +12570,107 @@ class RuntimeManager extends EventEmitter {
     }
   }
 
-  async workbenchApiRequest({ method = "GET", pathname = "", body = null } = {}) {
+  registerApprovedTransferSavePath(filePath) {
+    const clean = String(filePath || "").trim();
+    if (!clean) return;
+    if (!this._approvedTransferSavePaths) this._approvedTransferSavePaths = new Map();
+    const now = Date.now();
+    for (const [k, exp] of Array.from(this._approvedTransferSavePaths.entries())) {
+      if (exp <= now) this._approvedTransferSavePaths.delete(k);
+    }
+    while (this._approvedTransferSavePaths.size >= 32) {
+      const oldest = this._approvedTransferSavePaths.keys().next().value;
+      if (oldest === undefined) break;
+      this._approvedTransferSavePaths.delete(oldest);
+    }
+    const resolved = path.resolve(clean);
+    const key = process.platform === "linux" ? resolved : resolved.toLowerCase();
+    this._approvedTransferSavePaths.set(key, now + 5 * 60 * 1000);
+  }
+
+  _hasApprovedTransferSavePath(filePath) {
+    const clean = String(filePath || "").trim();
+    if (!clean || !this._approvedTransferSavePaths) return false;
+    const now = Date.now();
+    for (const [k, exp] of Array.from(this._approvedTransferSavePaths.entries())) {
+      if (exp <= now) this._approvedTransferSavePaths.delete(k);
+    }
+    const resolved = path.resolve(clean);
+    const key = process.platform === "linux" ? resolved : resolved.toLowerCase();
+    const exp = this._approvedTransferSavePaths.get(key);
+    return typeof exp === "number" && exp > now;
+  }
+
+  _matchAllowedTransferApi(cleanPath, cleanMethod) {
+    if (!cleanPath || !cleanPath.startsWith("/api/ui/transfer")) return null;
+    if (/[#\\\x00-\x1f\x7f]/.test(cleanPath) || cleanPath.includes("//")) return null;
+    let parsed;
+    try {
+      parsed = new URL(cleanPath, "http://127.0.0.1");
+    } catch {
+      return null;
+    }
+    if (parsed.origin !== "http://127.0.0.1") return null;
+    if (parsed.pathname !== "/api/ui/transfer" && !parsed.pathname.startsWith("/api/ui/transfer/")) return null;
+    const rel = parsed.pathname.slice("/api/ui/transfer/".length);
+    const rawSegs = rel.split("/").filter(Boolean);
+    const segs = [];
+    for (const raw of rawSegs) {
+      let decoded;
+      try {
+        decoded = decodeURIComponent(raw);
+      } catch {
+        return null;
+      }
+      if (!decoded || decoded === "." || decoded === ".." || /[\/\\?#\x00-\x1f\x7f]/.test(decoded)) {
+        return null;
+      }
+      segs.push(decoded);
+    }
+    const n = segs.length;
+    let allowed = false;
+    let isChunkUpload = false;
+    let isReceive = false;
+    if (n === 1 && segs[0] === "summary" && cleanMethod === "GET") allowed = true;
+    else if (n === 1 && segs[0] === "settings" && cleanMethod === "POST") allowed = true;
+    else if (n === 1 && segs[0] === "rooms" && (cleanMethod === "GET" || cleanMethod === "POST")) allowed = true;
+    else if (n === 2 && segs[0] === "rooms" && cleanMethod === "DELETE") allowed = true;
+    else if (n === 3 && segs[0] === "rooms" && segs[2] === "qr" && cleanMethod === "GET") allowed = true;
+    else if (n === 3 && segs[0] === "rooms" && (segs[2] === "rotate-token" || segs[2] === "extend") && cleanMethod === "POST") allowed = true;
+    else if (n === 3 && segs[0] === "rooms" && segs[2] === "items" && cleanMethod === "GET") allowed = true;
+    else if (n === 4 && segs[0] === "rooms" && segs[2] === "items" && (segs[3] === "text" || segs[3] === "local-files") && cleanMethod === "POST") allowed = true;
+    else if (n === 5 && segs[0] === "rooms" && segs[2] === "items" && segs[3] === "upload" && cleanMethod === "POST") {
+      if (segs[4] === "init" || segs[4] === "complete") allowed = true;
+      else if (segs[4] === "chunk") {
+        allowed = true;
+        isChunkUpload = true;
+      }
+    } else if (n === 4 && segs[0] === "rooms" && segs[2] === "items" && cleanMethod === "DELETE") allowed = true;
+    else if (n === 5 && segs[0] === "rooms" && segs[2] === "items" && segs[4] === "receive" && cleanMethod === "POST") {
+      allowed = true;
+      isReceive = true;
+    } else if (n === 2 && segs[0] === "fs" && (segs[1] === "roots" || segs[1] === "list") && cleanMethod === "GET") allowed = true;
+    else if (n === 2 && segs[0] === "fs" && segs[1] === "mkdir" && cleanMethod === "POST") allowed = true;
+    else if (n === 1 && segs[0] === "jobs" && cleanMethod === "GET") allowed = true;
+    else if (n === 2 && segs[0] === "jobs" && (segs[1] === "start" || segs[1] === "clear-finished") && cleanMethod === "POST") allowed = true;
+    else if (n === 3 && segs[0] === "jobs" && (segs[2] === "pause" || segs[2] === "resume" || segs[2] === "cancel") && cleanMethod === "POST") allowed = true;
+    if (!allowed) return null;
+    return {
+      normalizedPath: `${parsed.pathname}${parsed.search}`,
+      searchParams: parsed.searchParams,
+      isChunkUpload,
+      isReceive,
+    };
+  }
+
+  async workbenchApiRequest({ method = "GET", pathname = "", body = null, bodyBase64 = "", headers: callerHeaders = null } = {}) {
     const allowedPaths = new Set(["/api/ui/policy", "/api/ui/preferences", "/api/ui/questions"]);
     const cleanPath = String(pathname || "").trim();
-    const cleanMethod = ["GET", "POST", "PUT"].includes(String(method || "GET").toUpperCase())
-      ? String(method || "GET").toUpperCase()
-      : "GET";
+    const upperMethod = String(method || "GET").toUpperCase();
+    const cleanMethod = ["GET", "POST", "PUT", "DELETE"].includes(upperMethod) ? upperMethod : "";
+    if (!cleanMethod) {
+      return { ok: false, error: "Unsupported workbench API method" };
+    }
     const peerUiProxyMatch =
       /^\/api\/peers\/([^/?#\\]+)\/ui\/(connection-info|update-status|update\/check|update\/apply)$/.exec(cleanPath);
     let isAllowedPeerUiProxy = false;
@@ -12601,30 +12696,66 @@ class RuntimeManager extends EventEmitter {
         }
       }
     }
-    if (!allowedPaths.has(cleanPath) && !isAllowedPeerUiProxy) {
+    const transferMatch = this._matchAllowedTransferApi(cleanPath, cleanMethod);
+    if (!allowedPaths.has(cleanPath) && !isAllowedPeerUiProxy && !transferMatch) {
       return { ok: false, error: "Unsupported workbench API path" };
     }
     const wb = await this.ensureDesktopWorkbench();
     if (!wb?.ready || !wb.port || !wb.uiToken) {
       return { ok: false, error: "Desktop workbench backend is unavailable" };
     }
+    const reqHeaders = {
+      Authorization: `Bearer ${wb.uiToken}`,
+      Accept: "application/json",
+    };
+    let reqBody = undefined;
+    if (transferMatch?.isChunkUpload && bodyBase64) {
+      if (typeof bodyBase64 !== "string" || bodyBase64.length > 6 * 1024 * 1024) {
+        return { ok: false, status: 413, error: "Upload chunk too large." };
+      }
+      const rawBuf = Buffer.from(bodyBase64, "base64");
+      if (rawBuf.length > 4 * 1024 * 1024) {
+        return { ok: false, status: 413, error: "Upload chunk too large." };
+      }
+      reqHeaders["Content-Type"] = "application/octet-stream";
+      const offsetHdr = callerHeaders?.["X-Drop-Offset"] ?? callerHeaders?.["x-drop-offset"] ?? transferMatch.searchParams.get("offset");
+      if (offsetHdr !== null && offsetHdr !== undefined && /^\d+$/.test(String(offsetHdr))) {
+        reqHeaders["X-Drop-Offset"] = String(offsetHdr);
+      }
+      reqBody = rawBuf;
+    } else if (cleanMethod !== "GET" && cleanMethod !== "DELETE" && body !== null) {
+      reqHeaders["Content-Type"] = "application/json";
+      reqBody = JSON.stringify(body);
+    } else if (cleanMethod !== "GET" && cleanMethod !== "DELETE") {
+      reqHeaders["Content-Type"] = "application/json";
+    }
+    if (transferMatch?.isReceive && body?.destPath && this._hasApprovedTransferSavePath(body.destPath)) {
+      const secret = String(
+        this._getLivePeerBackendEndpoint?.()?.secret || this.sessionSecret || this.idleWorkbenchSecret || ""
+      ).trim();
+      if (secret) {
+        const exp = String(Date.now() + 60_000);
+        const sig = crypto
+          .createHmac("sha256", secret)
+          .update(`${exp}\n${path.resolve(String(body.destPath))}`)
+          .digest("hex");
+        reqHeaders["x-localmcp-save-proof"] = `${exp}.${sig}`;
+      }
+    }
     const timeoutMs =
-      peerProxyEndpoint === "update/apply"
+      peerProxyEndpoint === "update/apply" || transferMatch
         ? 30000
         : peerProxyEndpoint === "update/check"
           ? 25000
           : isAllowedPeerUiProxy
             ? 15000
             : 5000;
+    const targetPath = transferMatch ? transferMatch.normalizedPath : cleanPath;
     try {
-      const res = await fetch(`http://127.0.0.1:${wb.port}${cleanPath}`, {
+      const res = await fetch(`http://127.0.0.1:${wb.port}${targetPath}`, {
         method: cleanMethod,
-        headers: {
-          Authorization: `Bearer ${wb.uiToken}`,
-          Accept: "application/json",
-          ...(cleanMethod !== "GET" ? { "Content-Type": "application/json" } : {}),
-        },
-        ...(cleanMethod !== "GET" && body !== null ? { body: JSON.stringify(body) } : {}),
+        headers: reqHeaders,
+        ...(reqBody !== undefined ? { body: reqBody } : {}),
         signal: AbortSignal.timeout(timeoutMs),
       });
       const data = await res.json().catch(() => ({}));

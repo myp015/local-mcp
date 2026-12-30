@@ -555,8 +555,10 @@ export function FileTransferView({
                     size="xs"
                     className="h-7 flex-1 gap-1 text-[13px]"
                     onClick={async () => {
-                      await navigator.clipboard?.writeText?.(qrInfo.dropUrl);
-                      onToast?.(copy.qrCopiedToast || "Copied link");
+                      try {
+                        await navigator.clipboard?.writeText?.(qrInfo.dropUrl);
+                        onToast?.(copy.qrCopiedToast || "Copied link");
+                      } catch {}
                     }}
                   >
                     <Copy size={13} strokeWidth={ICON_STROKE} />
@@ -571,8 +573,8 @@ export function FileTransferView({
                       title={copy.qrRotateBtn || "Rotate"}
                       onClick={async () => {
                         const res = await wbApi(api, "POST", "/api/ui/transfer/rooms/personal/rotate-token");
-                        if (res?.ok && res.data) {
-                          setQrInfo({ dropUrl: res.data.dropUrl || "", qrSvg: res.data.qrSvg || "" });
+                        if (res?.ok) {
+                          setQrInfo({ dropUrl: res.dropUrl || "", qrSvg: res.qrSvg || "" });
                         }
                       }}
                     >
@@ -611,9 +613,11 @@ export function FileTransferView({
                             size="xs"
                             className="h-7 shrink-0 gap-1 px-2 text-[13px]"
                             onClick={async () => {
-                              await navigator.clipboard?.writeText?.(it.textContent || "");
-                              setCopiedId(it.itemId);
-                              setTimeout(() => setCopiedId(""), 1200);
+                              try {
+                                await navigator.clipboard?.writeText?.(it.textContent || "");
+                                setCopiedId(it.itemId);
+                                setTimeout(() => setCopiedId(""), 1200);
+                              } catch {}
                             }}
                           >
                             {copiedId === it.itemId ? <Check size={13} /> : <Copy size={13} />}

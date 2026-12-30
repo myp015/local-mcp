@@ -1,18 +1,26 @@
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, open, readdir, realpath, rename, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { isSensitiveReadOnlyPath } from "./config.js";
+import { isPathInside, isSensitiveReadOnlyPath } from "./config.js";
+import { computeFileSha256 } from "./file-share-store.js";
 import {
+  isTransferSensitivePath,
+  isUnsafeWindowsPathSyntax,
   PERSONAL_TRANSFER_ROOM_ID,
+  resolveExistingAncestorRealpath,
   resolveUniqueTargetPath,
   sanitizeDropFilename,
   stripWindowsVerbatimPrefix,
   TRANSFER_CHUNK_BYTES,
 } from "./file-transfer-store.js";
-import { CROSS_DEVICE_CHUNK_BYTES, extractPhoneToolPayload } from "../peers/phone-file-bridge.js";
+import {
+  CROSS_DEVICE_CHUNK_BYTES,
+  extractPhoneToolPayload,
+  validatePhoneRelativePath,
+} from "../peers/phone-file-bridge.js";
 import { hasDirectOwnDeviceTrust } from "../peers/store.js";
 
 const STREAM_PULL_KIND = "file_transfer_pull";
@@ -52,7 +60,7 @@ async function listLocalFsRoots(config) {
   for (const item of getCommonLocalRoots(config)) {
     try {
       const real = stripWindowsVerbatimPrefix(await realpath(item.path));
-      if (isSensitiveReadOnlyPath(real)) continue;
+      if (isTransferSensitivePath(real)) continue;
       const st = await stat(real);
       if (!st.isDirectory()) continue;
       out.push({ id: item.id, label: item.label, path: real });
@@ -74,16 +82,32 @@ async function listLocalFsRoots(config) {
   return out;
 }
 
-async function assertSafeLocalFsDir(rawPath) {
+async function assertSafeLocalFsDir(rawPath, { forWrite = false, allowMissing = false } = {}) {
   if (typeof rawPath !== "string" || !rawPath.trim()) {
     throw makeErr("INVALID_PATH", "Directory path is required.", 400);
   }
-  if (rawPath.includes("\0")) {
-    throw makeErr("INVALID_PATH", "Invalid path.", 400);
+  if (isUnsafeWindowsPathSyntax(rawPath)) {
+    throw makeErr("INVALID_PATH", "Invalid path syntax.", 400);
   }
   const abs = path.resolve(rawPath.trim());
-  const real = stripWindowsVerbatimPrefix(await realpath(abs));
-  if (isSensitiveReadOnlyPath(abs) || isSensitiveReadOnlyPath(real)) {
+  if (isTransferSensitivePath(abs, { forWrite })) {
+    throw makeErr("SENSITIVE_PATH_BLOCKED", "Sensitive path blocked by sensitive path guard.", 403);
+  }
+  let real = "";
+  try {
+    real = stripWindowsVerbatimPrefix(await realpath(abs));
+  } catch (err) {
+    if (!allowMissing || err?.code !== "ENOENT") throw err;
+    const { ancestorReal, projectedReal } = await resolveExistingAncestorRealpath(abs);
+    if (
+      isTransferSensitivePath(ancestorReal, { forWrite }) ||
+      isTransferSensitivePath(projectedReal, { forWrite })
+    ) {
+      throw makeErr("SENSITIVE_PATH_BLOCKED", "Sensitive path blocked by sensitive path guard.", 403);
+    }
+    return projectedReal;
+  }
+  if (isTransferSensitivePath(real, { forWrite })) {
     throw makeErr("SENSITIVE_PATH_BLOCKED", "Sensitive path blocked by sensitive path guard.", 403);
   }
   const st = await stat(real);
@@ -100,7 +124,7 @@ async function listLocalFsDir(rawPath) {
   for (const d of dirents) {
     if (d.name === "." || d.name === "..") continue;
     const fullPath = path.join(dir, d.name);
-    if (isSensitiveReadOnlyPath(fullPath)) continue;
+    if (isTransferSensitivePath(fullPath)) continue;
     let isDir = d.isDirectory();
     let size = 0;
     let mtimeMs = 0;
@@ -134,18 +158,29 @@ async function listLocalFsDir(rawPath) {
 }
 
 async function mkdirLocalFs(parentDir, folderName) {
-  const base = await assertSafeLocalFsDir(parentDir);
-  const safe = sanitizeDropFilename(folderName, "");
+  const rawName = String(folderName ?? "").trim();
+  if (!rawName) {
+    throw makeErr("INVALID_NAME", "Folder name is required.", 400);
+  }
+  const base = await assertSafeLocalFsDir(parentDir, { forWrite: true });
+  const safe = sanitizeDropFilename(rawName, "");
   if (!safe || safe === "." || safe === "..") {
     throw makeErr("INVALID_NAME", "Invalid folder name.", 400);
   }
   const target = path.join(base, safe);
-  if (isSensitiveReadOnlyPath(target)) {
+  if (!isPathInside(base, target)) {
+    throw makeErr("INVALID_NAME", "Folder path escapes parent directory.", 400);
+  }
+  if (isTransferSensitivePath(target, { forWrite: true })) {
     throw makeErr("SENSITIVE_PATH_BLOCKED", "Sensitive path blocked by sensitive path guard.", 403);
   }
   await mkdir(target, { recursive: false });
   return { path: stripWindowsVerbatimPrefix(await realpath(target)), name: safe };
 }
+
+const MAX_CONTROL_LINE_BYTES = 64 * 1024;
+const READER_HIGH_WATER_BYTES = 2 * 1024 * 1024;
+const READER_LOW_WATER_BYTES = 512 * 1024;
 
 function readStreamControlLine(stream, timeoutMs = 15_000) {
   return new Promise((resolve, reject) => {
@@ -177,7 +212,7 @@ function readStreamControlLine(stream, timeoutMs = 15_000) {
         stream.pause?.();
         cleanup();
         resolve({ line, rest });
-      } else if (acc.length > 64 * 1024) {
+      } else if (acc.length > MAX_CONTROL_LINE_BYTES) {
         cleanup();
         reject(makeErr("STREAM_HEADER_TOO_LARGE", "Stream header exceeded limit.", 400));
       }
@@ -200,11 +235,16 @@ function readStreamControlLine(stream, timeoutMs = 15_000) {
 
 function createLineAndBinaryReader(stream, initialRest = Buffer.alloc(0)) {
   const queue = [];
+  let queuedBytes = 0;
+  let paused = false;
   let ended = Boolean(stream?.readableEnded || stream?.destroyed);
   let streamErr = null;
   let waiter = null;
 
-  if (initialRest && initialRest.length > 0) queue.push(initialRest);
+  if (initialRest && initialRest.length > 0) {
+    queue.push(initialRest);
+    queuedBytes += initialRest.length;
+  }
 
   const wake = () => {
     if (!waiter) return;
@@ -214,7 +254,13 @@ function createLineAndBinaryReader(stream, initialRest = Buffer.alloc(0)) {
   };
 
   const onData = (chunk) => {
-    queue.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    queue.push(buf);
+    queuedBytes += buf.length;
+    if (!paused && queuedBytes >= READER_HIGH_WATER_BYTES) {
+      paused = true;
+      stream.pause?.();
+    }
     wake();
   };
   const onEnd = () => {
@@ -229,6 +275,7 @@ function createLineAndBinaryReader(stream, initialRest = Buffer.alloc(0)) {
 
   stream.on("data", onData);
   stream.once("end", onEnd);
+  stream.once("close", onEnd);
   stream.once("error", onErr);
 
   return {
@@ -238,16 +285,98 @@ function createLineAndBinaryReader(stream, initialRest = Buffer.alloc(0)) {
           waiter = r;
         });
       }
-      if (queue.length > 0) return queue.shift();
+      if (queue.length > 0) {
+        const out = queue.shift();
+        queuedBytes = Math.max(0, queuedBytes - out.length);
+        if (paused && queuedBytes < READER_LOW_WATER_BYTES) {
+          paused = false;
+          stream.resume?.();
+        }
+        return out;
+      }
       if (streamErr) throw streamErr;
       return null;
     },
     dispose() {
       stream.off?.("data", onData);
       stream.off?.("end", onEnd);
+      stream.off?.("close", onEnd);
       stream.off?.("error", onErr);
     },
   };
+}
+
+async function readLineFromReader(reader, timeoutMs = 30_000) {
+  let timer = null;
+  let timedOut = false;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(makeErr("STREAM_ACK_TIMEOUT", "Timed out waiting for stream acknowledgment.", 504));
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  const readPromise = (async () => {
+    let acc = Buffer.alloc(0);
+    while (!timedOut) {
+      const chunk = await reader.next();
+      if (chunk === null) {
+        if (acc.length > 0) return acc.toString("utf8");
+        throw makeErr("STREAM_CLOSED", "Stream closed before acknowledgment.", 502);
+      }
+      acc = acc.length ? Buffer.concat([acc, chunk]) : chunk;
+      const idx = acc.indexOf(0x0a);
+      if (idx >= 0) {
+        return acc.subarray(0, idx).toString("utf8");
+      }
+      if (acc.length > MAX_CONTROL_LINE_BYTES) {
+        throw makeErr("STREAM_HEADER_TOO_LARGE", "Stream acknowledgment exceeded limit.", 400);
+      }
+    }
+    throw makeErr("STREAM_ACK_TIMEOUT", "Timed out waiting for stream acknowledgment.", 504);
+  })();
+  try {
+    return await Promise.race([readPromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function waitFsWriteDrain(ws) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      ws.off?.("drain", onDrain);
+      ws.off?.("error", onErr);
+      ws.off?.("close", onClose);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve();
+    };
+    const onErr = (err) => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      reject(makeErr("WRITE_STREAM_CLOSED", "Destination write stream closed unexpectedly.", 502));
+    };
+    ws.once("drain", onDrain);
+    ws.once("error", onErr);
+    ws.once("close", onClose);
+  });
+}
+
+function isAllowedWritePerm(raw) {
+  const p = String(raw || "").trim().toLowerCase();
+  return p === "full" || p === "readwrite";
+}
+
+function sameFsPath(a, b) {
+  const cleanA = stripWindowsVerbatimPrefix(String(a || ""));
+  const cleanB = stripWindowsVerbatimPrefix(String(b || ""));
+  if (process.platform === "linux") return cleanA === cleanB;
+  return cleanA.toLowerCase() === cleanB.toLowerCase();
 }
 
 function isPhonePeerRecord(peer) {
@@ -270,9 +399,14 @@ function waitWritable(stream) {
     const finish = () => {
       if (settled) return;
       settled = true;
+      stream.off?.("drain", finish);
+      stream.off?.("error", finish);
+      stream.off?.("close", finish);
       resolve();
     };
     stream.once?.("drain", finish);
+    stream.once?.("error", finish);
+    stream.once?.("close", finish);
     setTimeout(finish, 15).unref?.();
   });
 }
@@ -311,9 +445,96 @@ export function createFileTransferCoordinator({
     return peerStore.listDevices().filter((d) => d && d.contactType !== "contact" && d.deviceId !== peerStore.getSelfDeviceId?.());
   }
 
-  function isPeerReadOnly(peer) {
-    const perm = String(peer?.permission || "").toLowerCase();
-    return Boolean(config?.state?.readOnly || perm === "readonly");
+  function isPeerReadOnly(peer, ctxPermission = "") {
+    if (config?.state?.readOnly) return true;
+    if (!peer || peer.contactType === "contact") return true;
+    if (peer.ownerAccessRevoked === true) return true;
+    if (!hasDirectOwnDeviceTrust(peer)) return true;
+    if (!isAllowedWritePerm(peer.permission)) return true;
+    if (ctxPermission && !isAllowedWritePerm(ctxPermission)) return true;
+    return false;
+  }
+
+  async function resolveAllowedReceiveRoots() {
+    const out = [];
+    const candidates = [transferStore.getReceiveDir()];
+    if (Array.isArray(config?.state?.allowedRoots)) {
+      for (const r of config.state.allowedRoots) {
+        if (typeof r === "string" && r.trim()) candidates.push(r.trim());
+      }
+    }
+    for (const raw of candidates) {
+      try {
+        const abs = path.resolve(raw);
+        const { projectedReal } = await resolveExistingAncestorRealpath(abs);
+        out.push(projectedReal);
+      } catch {}
+    }
+    return out;
+  }
+
+  async function assertSafeReceiveDestPath(rawDestPath, { srcRealPath = "", srcStat = null, saveApproved = false } = {}) {
+    if (isUnsafeWindowsPathSyntax(rawDestPath)) {
+      throw makeErr("INVALID_DEST_PATH", "Invalid destination path syntax.", 400);
+    }
+    const absDest = path.resolve(rawDestPath.trim());
+    if (isTransferSensitivePath(absDest, { forWrite: true })) {
+      throw makeErr("SENSITIVE_PATH_BLOCKED", "Destination path blocked by sensitive path guard.", 403);
+    }
+    const { ancestorReal, projectedReal } = await resolveExistingAncestorRealpath(absDest);
+    if (
+      isTransferSensitivePath(ancestorReal, { forWrite: true }) ||
+      isTransferSensitivePath(projectedReal, { forWrite: true })
+    ) {
+      throw makeErr("SENSITIVE_PATH_BLOCKED", "Destination path blocked by sensitive path guard.", 403);
+    }
+
+    const allowedRoots = saveApproved ? [] : await resolveAllowedReceiveRoots();
+    if (!saveApproved) {
+      const inAllowed = allowedRoots.some((root) => isPathInside(root, projectedReal));
+      if (!inAllowed) {
+        throw makeErr("DEST_OUTSIDE_ALLOWED_DIR", "Destination path must be inside the receive directory or an allowed root.", 403);
+      }
+    }
+
+    let existingReal = "";
+    let existingStat = null;
+    try {
+      const lst = await lstat(absDest);
+      if (lst.isSymbolicLink()) {
+        throw makeErr("DEST_SYMLINK_FORBIDDEN", "Destination cannot be a symbolic link.", 403);
+      }
+      if (lst.isDirectory()) {
+        throw makeErr("DEST_IS_DIRECTORY", "Destination path is a directory.", 400);
+      }
+      existingReal = stripWindowsVerbatimPrefix(await realpath(absDest));
+      if (isTransferSensitivePath(existingReal, { forWrite: true })) {
+        throw makeErr("SENSITIVE_PATH_BLOCKED", "Destination target blocked by sensitive path guard.", 403);
+      }
+      if (!saveApproved && !allowedRoots.some((root) => isPathInside(root, existingReal))) {
+        throw makeErr("DEST_OUTSIDE_ALLOWED_DIR", "Destination target escapes allowed directory.", 403);
+      }
+      existingStat = await stat(existingReal);
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+
+    if (srcRealPath) {
+      if (sameFsPath(projectedReal, srcRealPath) || (existingReal && sameFsPath(existingReal, srcRealPath))) {
+        throw makeErr("SAME_SOURCE_AND_DEST", "Destination path cannot be the same as source file.", 400);
+      }
+      if (
+        srcStat &&
+        existingStat &&
+        srcStat.ino &&
+        existingStat.ino &&
+        srcStat.dev === existingStat.dev &&
+        srcStat.ino === existingStat.ino
+      ) {
+        throw makeErr("SAME_SOURCE_AND_DEST", "Destination refers to the same file as source.", 400);
+      }
+    }
+    return projectedReal;
   }
 
   async function broadcastPersonalItem(item) {
@@ -384,9 +605,8 @@ export function createFileTransferCoordinator({
     if (!peerRecord || peerRecord.contactType === "contact") {
       throw makeErr("PEER_PERMISSION_DENIED", "External contacts cannot access device file transfer.", 403);
     }
-    const trust = hasDirectOwnDeviceTrust(peerRecord);
-    if (!trust && context.permission === "readonly" && method !== "transfer/list_items" && method !== "transfer/item_announce") {
-      throw makeErr("PEER_PERMISSION_DENIED", "Readonly peer cannot invoke this transfer method.", 403);
+    if (isPeerReadOnly(peerRecord, context.permission)) {
+      throw makeErr("PEER_PERMISSION_DENIED", "Transfer RPC requires trusted full/readwrite peer permission.", 403);
     }
 
     if (method === "transfer/item_announce") {
@@ -415,21 +635,12 @@ export function createFileTransferCoordinator({
     }
 
     if (method === "transfer/fs_roots") {
-      if (isPeerReadOnly(peerRecord) || config?.state?.readOnly) {
-        throw makeErr("PEER_PERMISSION_DENIED", "Filesystem browse blocked in readonly mode.", 403);
-      }
       return { ok: true, roots: await listLocalFsRoots(config) };
     }
     if (method === "transfer/fs_list") {
-      if (isPeerReadOnly(peerRecord) || config?.state?.readOnly) {
-        throw makeErr("PEER_PERMISSION_DENIED", "Filesystem browse blocked in readonly mode.", 403);
-      }
       return { ok: true, ...(await listLocalFsDir(params.path || "")) };
     }
     if (method === "transfer/fs_mkdir") {
-      if (isPeerReadOnly(peerRecord) || config?.state?.readOnly) {
-        throw makeErr("PEER_PERMISSION_DENIED", "mkdir blocked in readonly mode.", 403);
-      }
       return { ok: true, ...(await mkdirLocalFs(params.parentPath || "", params.name || "")) };
     }
     throw makeErr("METHOD_NOT_FOUND", `Unknown transfer RPC method: ${method}`, 404);
@@ -438,12 +649,12 @@ export function createFileTransferCoordinator({
   /**
    * Inbound PeerStream handler for zero-copy streaming pull & push.
    */
-  async function handleInboundTransferStream(stream, { deviceId = "", meta = {}, peerRecord = null } = {}) {
+  async function handleInboundTransferStream(stream, { deviceId = "", meta = {}, peerRecord = null, permission = "" } = {}) {
     const kind = String(meta?.kind || "").trim();
     if (kind !== STREAM_PULL_KIND && kind !== STREAM_PUSH_KIND) return false;
 
     const record = peerRecord || resolveOwnPeer(deviceId);
-    if (!record || record.contactType === "contact") {
+    if (!record || record.contactType === "contact" || isPeerReadOnly(record, permission)) {
       stream.write(`${ERR_PREFIX}${JSON.stringify({ code: "PEER_PERMISSION_DENIED", message: "Forbidden." })}\n`);
       stream.end();
       return true;
@@ -452,6 +663,7 @@ export function createFileTransferCoordinator({
     if (kind === STREAM_PULL_KIND) {
       let opened = null;
       let fileStream = null;
+      let sourceRealPath = "";
       try {
         const startOffset = Math.max(0, Math.floor(Number(meta.offset) || 0));
         if (meta.itemId) {
@@ -462,6 +674,7 @@ export function createFileTransferCoordinator({
           if (opened.range?.kind === "unsatisfiable") {
             throw makeErr("INVALID_OFFSET", "Offset exceeds file size.", 416);
           }
+          sourceRealPath = opened.filePath;
           fileStream = opened.stream;
           const hdr = {
             ok: true,
@@ -472,10 +685,8 @@ export function createFileTransferCoordinator({
           };
           stream.write(`${HEADER_PREFIX}${JSON.stringify(hdr)}\n`);
         } else if (meta.path) {
-          if (isPeerReadOnly(record) || config?.state?.readOnly) {
-            throw makeErr("PEER_PERMISSION_DENIED", "Pulling arbitrary path blocked in readonly mode.", 403);
-          }
           const checked = await transferStore.assertSafeLocalReadableFile(String(meta.path));
+          sourceRealPath = checked.realPath;
           if (startOffset > checked.stat.size) {
             throw makeErr("INVALID_OFFSET", "Offset exceeds file size.", 416);
           }
@@ -502,7 +713,6 @@ export function createFileTransferCoordinator({
         const hash = createHash("sha256");
         let sent = 0;
         if (fileStream) {
-            if (fileStream) {
           for await (const rawChunk of fileStream) {
             if (stream.destroyed || stream.closed) break;
             const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
@@ -513,8 +723,14 @@ export function createFileTransferCoordinator({
             }
           }
         }
+        const chunkSha256 = hash.digest("hex");
+        let fullSha256 = chunkSha256;
+        if (startOffset > 0) {
+          fullSha256 = meta.itemId
+            ? await transferStore.ensureItemSha256(String(meta.itemId))
+            : await computeFileSha256(sourceRealPath);
         }
-        stream.write(`${SHA_PREFIX}${JSON.stringify({ sentBytes: sent, chunkSha256: hash.digest("hex") })}\n`);
+        stream.write(`${SHA_PREFIX}${JSON.stringify({ sentBytes: sent, chunkSha256, fullSha256 })}\n`);
         stream.end();
       } catch (err) {
         try { fileStream?.destroy?.(); } catch {}
@@ -525,47 +741,59 @@ export function createFileTransferCoordinator({
     }
 
     if (kind === STREAM_PUSH_KIND) {
-      if (isPeerReadOnly(record) || config?.state?.readOnly) {
-        stream.write(`${ERR_PREFIX}${JSON.stringify({ code: "PEER_PERMISSION_DENIED", message: "Push blocked in readonly mode." })}\n`);
-        stream.end();
-        return true;
-      }
       let partPath = "";
       let ws = null;
       const reader = createLineAndBinaryReader(stream);
       try {
         const destDir = meta.destDir
-          ? await assertSafeLocalFsDir(String(meta.destDir))
+          ? await assertSafeLocalFsDir(String(meta.destDir), { forWrite: true, allowMissing: true })
           : transferStore.getReceiveDir();
+        if (isTransferSensitivePath(destDir, { forWrite: true })) {
+          throw makeErr("SENSITIVE_PATH_BLOCKED", "Destination directory blocked by sensitive path guard.", 403);
+        }
         await mkdir(destDir, { recursive: true });
+        const realDestDir = stripWindowsVerbatimPrefix(await realpath(destDir));
+        if (isTransferSensitivePath(realDestDir, { forWrite: true })) {
+          throw makeErr("SENSITIVE_PATH_BLOCKED", "Destination directory blocked by sensitive path guard.", 403);
+        }
         const safeName = sanitizeDropFilename(meta.fileName || "file");
         const { targetPath, fileName } = await resolveUniqueTargetPath(destDir, safeName);
+        if (isTransferSensitivePath(targetPath, { forWrite: true })) {
+          throw makeErr("SENSITIVE_PATH_BLOCKED", "Destination file blocked by sensitive path guard.", 403);
+        }
         partPath = `${targetPath}.lmcp-${Date.now().toString(36)}.part`;
         ws = createWriteStream(partPath, { flags: "w" });
         const hash = createHash("sha256");
         let received = 0;
         const maxBytes = 4 * 1024 * 1024 * 1024;
-        const expectedTotal = Math.max(0, Number(meta.totalBytes) || 0);
+        const hasExpectedTotal =
+          meta.totalBytes !== undefined &&
+          meta.totalBytes !== null &&
+          Number.isFinite(Number(meta.totalBytes)) &&
+          Number(meta.totalBytes) >= 0;
+        const expectedTotal = hasExpectedTotal ? Math.floor(Number(meta.totalBytes)) : 0;
         let remainingExpected = expectedTotal;
         stream.resume?.();
         try {
-          while (true) {
-            const chunk = await reader.next();
-            if (chunk === null) break;
-            if (received + chunk.length > maxBytes) {
-              throw makeErr("FILE_TOO_LARGE", "Push file exceeds 4 GiB limit.", 413);
-            }
-            const take = expectedTotal > 0 ? Math.min(chunk.length, remainingExpected) : chunk.length;
-            if (take > 0) {
-              const part = take < chunk.length ? chunk.subarray(0, take) : chunk;
-              hash.update(part);
-              received += part.length;
-              if (expectedTotal > 0) remainingExpected -= part.length;
-              if (!ws.write(part)) {
-                await new Promise((r) => ws.once("drain", r));
+          if (!hasExpectedTotal || expectedTotal > 0) {
+            while (true) {
+              const chunk = await reader.next();
+              if (chunk === null) break;
+              if (received + chunk.length > maxBytes) {
+                throw makeErr("FILE_TOO_LARGE", "Push file exceeds 4 GiB limit.", 413);
               }
+              const take = hasExpectedTotal ? Math.min(chunk.length, remainingExpected) : chunk.length;
+              if (take > 0) {
+                const part = take < chunk.length ? chunk.subarray(0, take) : chunk;
+                hash.update(part);
+                received += part.length;
+                if (hasExpectedTotal) remainingExpected -= part.length;
+                if (!ws.write(part)) {
+                  await waitFsWriteDrain(ws);
+                }
+              }
+              if (hasExpectedTotal && remainingExpected <= 0) break;
             }
-            if (expectedTotal > 0 && remainingExpected <= 0) break;
           }
         } finally {
           reader.dispose();
@@ -574,7 +802,7 @@ export function createFileTransferCoordinator({
           ws.end((err) => (err ? reject(err) : resolve(true)));
         });
         ws = null;
-        if (expectedTotal > 0 && received < expectedTotal) {
+        if (hasExpectedTotal && received < expectedTotal) {
           throw makeErr("INCOMPLETE_UPLOAD", `Push stream ended early (${received}/${expectedTotal}).`, 502);
         }
         await rename(partPath, targetPath);
@@ -583,6 +811,7 @@ export function createFileTransferCoordinator({
         stream.write(`${SHA_PREFIX}${JSON.stringify({ ok: true, targetPath, fileName, receivedBytes: received, sha256: actualSha })}\n`);
         stream.end();
       } catch (err) {
+        reader.dispose();
         try { ws?.destroy?.(); } catch {}
         if (partPath) await rm(partPath, { force: true }).catch(() => {});
         stream.write(`${ERR_PREFIX}${JSON.stringify({ code: err?.code || "PUSH_FAILED", message: err?.message || "Push failed." })}\n`);
@@ -645,8 +874,9 @@ export function createFileTransferCoordinator({
     if (isPhonePeerRecord(peer)) {
       const raw = String(targetPath || "inbox:");
       const location = raw.startsWith("storage:") ? "storage" : "inbox";
-      const relPath = raw.replace(/^(?:storage|inbox):\/?/, "");
-      const data = await callPhoneFiles(peer.deviceId, { action: "list", location, path: relPath || "" });
+      const relRaw = raw.replace(/^(?:storage|inbox):\/?/, "");
+      const relPath = relRaw ? validatePhoneRelativePath(relRaw) : "";
+      const data = await callPhoneFiles(peer.deviceId, { action: "list", location, path: relPath });
       const items = Array.isArray(data.entries) ? data.entries : Array.isArray(data.items) ? data.items : [];
       const mapped = items.map((e) => {
         const name = String(e.name || path.basename(String(e.path || "")));
@@ -684,6 +914,9 @@ export function createFileTransferCoordinator({
   }
 
   async function mkdirFs(deviceId = "local", parentPath = "", name = "") {
+    if (!String(name ?? "").trim()) {
+      throw makeErr("INVALID_NAME", "Folder name is required.", 400);
+    }
     if (!deviceId || deviceId === "local") {
       return await mkdirLocalFs(parentPath, name);
     }
@@ -692,9 +925,13 @@ export function createFileTransferCoordinator({
     if (isPhonePeerRecord(peer)) {
       const raw = String(parentPath || "inbox:");
       const location = raw.startsWith("storage:") ? "storage" : "inbox";
-      const rel = raw.replace(/^(?:storage|inbox):\/?/, "");
+      const relRaw = raw.replace(/^(?:storage|inbox):\/?/, "");
+      const rel = relRaw ? validatePhoneRelativePath(relRaw) : "";
       const safe = sanitizeDropFilename(name, "");
-      const targetRel = rel ? `${rel}/${safe}` : safe;
+      if (!safe || safe === "." || safe === "..") {
+        throw makeErr("INVALID_NAME", "Invalid folder name.", 400);
+      }
+      const targetRel = validatePhoneRelativePath(rel ? `${rel}/${safe}` : safe);
       await callPhoneFiles(peer.deviceId, { action: "mkdir", location, path: targetRel });
       return { path: `${location}:${targetRel}`, name: safe };
     }
@@ -712,9 +949,16 @@ export function createFileTransferCoordinator({
       return;
     }
 
-    const ctrl = { abort: () => {}, mode: "" };
-    activeJobControllers.set(job.jobId, ctrl);
     let aborted = false;
+    let activeStream = null;
+    const ctrl = {
+      abort: () => {
+        aborted = true;
+        try { activeStream?.destroy?.(); } catch {}
+      },
+      mode: "",
+    };
+    activeJobControllers.set(job.jobId, ctrl);
 
     const baseDir = destPath ? path.dirname(path.resolve(destPath)) : transferStore.getReceiveDir();
     let finalTarget = destPath ? path.resolve(destPath) : job.targetPath;
@@ -722,7 +966,7 @@ export function createFileTransferCoordinator({
       const unique = await resolveUniqueTargetPath(baseDir, job.fileName);
       finalTarget = unique.targetPath;
     }
-    const partPath = `${finalTarget}.lmcp.part`;
+    const partPath = `${finalTarget}.${job.jobId}.lmcp.part`;
 
     let existingOffset = 0;
     try {
@@ -743,13 +987,20 @@ export function createFileTransferCoordinator({
       try {
         const raw = String(remotePath || "inbox:");
         const location = raw.startsWith("storage:") ? "storage" : "inbox";
-        const rel = raw.replace(/^(?:storage|inbox):\/?/, "");
+        const rel = validatePhoneRelativePath(raw.replace(/^(?:storage|inbox):\/?/, ""));
         await mkdir(path.dirname(finalTarget), { recursive: true });
+        if (aborted) {
+          if (ctrl.mode === "cancel") await rm(partPath, { force: true }).catch(() => {});
+          transferStore.updateJob(job.jobId, {
+            status: ctrl.mode === "cancel" ? "canceled" : "paused",
+            transferredBytes: existingOffset,
+            speedBps: 0,
+          });
+          return;
+        }
         const fh = await open(partPath, existingOffset > 0 ? "a" : "w");
         let offset = existingOffset;
-        const hash = createHash("sha256");
         const startTime = Date.now();
-        ctrl.abort = () => { aborted = true; };
         try {
           while (!aborted) {
             const data = await callPhoneFiles(peer.deviceId, {
@@ -763,7 +1014,6 @@ export function createFileTransferCoordinator({
             const chunk = Buffer.from(String(data.content || ""), "base64");
             if (chunk.length > 0) {
               await fh.write(chunk, 0, chunk.length, null);
-              hash.update(chunk);
               offset += chunk.length;
               transferStore.updateJob(job.jobId, {
                 transferredBytes: offset,
@@ -785,8 +1035,8 @@ export function createFileTransferCoordinator({
           });
           return;
         }
+        const sha = await computeFileSha256(partPath);
         await rename(partPath, finalTarget);
-        const sha = hash.digest("hex");
         transferStore.updateJob(job.jobId, {
           status: "done",
           transferredBytes: offset,
@@ -803,21 +1053,32 @@ export function createFileTransferCoordinator({
       return;
     }
 
-    let stream = null;
     let fh = null;
     try {
       await mkdir(path.dirname(finalTarget), { recursive: true });
-      stream = await peerTransport.openStream(peer.deviceId, {
+      if (aborted) {
+        if (ctrl.mode === "cancel") await rm(partPath, { force: true }).catch(() => {});
+        transferStore.updateJob(job.jobId, {
+          status: ctrl.mode === "cancel" ? "canceled" : "paused",
+          speedBps: 0,
+        });
+        return;
+      }
+      activeStream = await peerTransport.openStream(peer.deviceId, {
         kind: STREAM_PULL_KIND,
         ...(remoteItemId ? { itemId: remoteItemId } : { path: remotePath }),
         offset: existingOffset,
       });
-      ctrl.abort = () => {
-        aborted = true;
-        try { stream.destroy?.(); } catch {}
-      };
-      const marker = Buffer.from(HEADER_PREFIX, "utf8");
-      const { line, rest } = await readStreamControlLine(stream);
+      if (aborted) {
+        try { activeStream.destroy?.(); } catch {}
+        if (ctrl.mode === "cancel") await rm(partPath, { force: true }).catch(() => {});
+        transferStore.updateJob(job.jobId, {
+          status: ctrl.mode === "cancel" ? "canceled" : "paused",
+          speedBps: 0,
+        });
+        return;
+      }
+      const { line, rest } = await readStreamControlLine(activeStream);
       if (line.startsWith(ERR_PREFIX)) {
         const errInfo = JSON.parse(line.slice(ERR_PREFIX.length));
         throw makeErr(errInfo.code || "PULL_FAILED", errInfo.message || "Remote rejected pull.", 502);
@@ -826,11 +1087,16 @@ export function createFileTransferCoordinator({
         throw makeErr("BAD_STREAM_HEADER", "Unexpected stream header from peer.", 502);
       }
       const hdr = JSON.parse(line.slice(HEADER_PREFIX.length));
-      const totalBytes = Math.max(0, Number(hdr.totalBytes) || job.totalBytes || 0);
+      const hasKnownTotal =
+        hdr.totalBytes !== undefined &&
+        hdr.totalBytes !== null &&
+        Number.isFinite(Number(hdr.totalBytes)) &&
+        Number(hdr.totalBytes) >= 0;
+      const totalBytes = hasKnownTotal ? Math.floor(Number(hdr.totalBytes)) : Math.max(0, job.totalBytes || 0);
       transferStore.updateJob(job.jobId, { totalBytes, transport: parsePeerTier(peerTransport, peer.deviceId) });
 
       fh = await open(partPath, existingOffset > 0 ? "a" : "w");
-      const reader = createLineAndBinaryReader(stream, rest);
+      const reader = createLineAndBinaryReader(activeStream, rest);
       const expectedPayloadBytes = Math.max(0, totalBytes - existingOffset);
       let remainingFileBytes = expectedPayloadBytes;
       let received = existingOffset;
@@ -838,26 +1104,37 @@ export function createFileTransferCoordinator({
       let lastEmitBytes = received;
       let trailerBuf = Buffer.alloc(0);
       let trailer = null;
-      stream.resume?.();
+      const chunkHash = createHash("sha256");
+      activeStream.resume?.();
 
       try {
         while (!aborted) {
           const chunk = await reader.next();
           if (chunk === null) break;
-          if (totalBytes > 0) {
+          if (hasKnownTotal) {
             if (remainingFileBytes > 0) {
               const take = Math.min(chunk.length, remainingFileBytes);
-              await fh.write(chunk, 0, take, null);
-              received += take;
-              remainingFileBytes -= take;
+              const filePart = take < chunk.length ? chunk.subarray(0, take) : chunk;
+              await fh.write(filePart, 0, filePart.length, null);
+              chunkHash.update(filePart);
+              received += filePart.length;
+              remainingFileBytes -= filePart.length;
               if (take < chunk.length) {
-                trailerBuf = Buffer.concat([trailerBuf, chunk.subarray(take)]);
+                const extra = chunk.subarray(take);
+                if (trailerBuf.length + extra.length > MAX_CONTROL_LINE_BYTES) {
+                  throw makeErr("STREAM_TRAILER_TOO_LARGE", "Stream trailer exceeded 64 KB limit.", 502);
+                }
+                trailerBuf = Buffer.concat([trailerBuf, extra]);
               }
             } else {
+              if (trailerBuf.length + chunk.length > MAX_CONTROL_LINE_BYTES) {
+                throw makeErr("STREAM_TRAILER_TOO_LARGE", "Stream trailer exceeded 64 KB limit.", 502);
+              }
               trailerBuf = Buffer.concat([trailerBuf, chunk]);
             }
           } else {
             await fh.write(chunk, 0, chunk.length, null);
+            chunkHash.update(chunk);
             received += chunk.length;
           }
 
@@ -903,7 +1180,7 @@ export function createFileTransferCoordinator({
         return;
       }
 
-      if (totalBytes > 0 && received < totalBytes) {
+      if (hasKnownTotal && received < totalBytes) {
         transferStore.updateJob(job.jobId, {
           status: "paused",
           transferredBytes: received,
@@ -914,22 +1191,27 @@ export function createFileTransferCoordinator({
         return;
       }
 
-      await rename(partPath, finalTarget);
-      const finalSha = await new Promise((resolve, reject) => {
-        const h = createHash("sha256");
-        const rs = createReadStream(finalTarget, { highWaterMark: TRANSFER_CHUNK_BYTES });
-        rs.on("data", (c) => h.update(c));
-        rs.on("end", () => resolve(h.digest("hex")));
-        rs.on("error", reject);
-      });
-      if (existingOffset === 0 && trailer?.chunkSha256 && trailer.chunkSha256 !== finalSha) {
+      const actualChunkSha = chunkHash.digest("hex");
+      if (trailer?.chunkSha256 && trailer.chunkSha256 !== actualChunkSha) {
+        await rm(partPath, { force: true }).catch(() => {});
+        throw makeErr("SHA256_MISMATCH", "Downloaded chunk SHA-256 verification failed.", 500);
+      }
+
+      const finalSha = await computeFileSha256(partPath);
+      const expectedFullSha = String(
+        trailer?.fullSha256 || (existingOffset === 0 ? trailer?.chunkSha256 : "") || ""
+      ).trim().toLowerCase();
+      if (expectedFullSha && expectedFullSha !== finalSha) {
+        await rm(partPath, { force: true }).catch(() => {});
         throw makeErr("SHA256_MISMATCH", "Downloaded file SHA-256 verification failed.", 500);
       }
+
+      await rename(partPath, finalTarget);
 
       transferStore.updateJob(job.jobId, {
         status: "done",
         transferredBytes: received,
-        totalBytes: totalBytes || received,
+        totalBytes: hasKnownTotal ? totalBytes : received,
         speedBps: 0,
         sha256: finalSha,
       });
@@ -960,9 +1242,18 @@ export function createFileTransferCoordinator({
       transferStore.updateJob(job.jobId, { status: "error", error: "Peer not found." });
       return;
     }
-    const ctrl = { abort: () => {}, mode: "" };
-    activeJobControllers.set(job.jobId, ctrl);
     let aborted = false;
+    let activeStream = null;
+    let activeReadStream = null;
+    const ctrl = {
+      abort: () => {
+        aborted = true;
+        try { activeReadStream?.destroy?.(); } catch {}
+        try { activeStream?.destroy?.(); } catch {}
+      },
+      mode: "",
+    };
+    activeJobControllers.set(job.jobId, ctrl);
 
     try {
       const checked = await transferStore.assertSafeLocalReadableFile(localPath);
@@ -978,13 +1269,37 @@ export function createFileTransferCoordinator({
       if (isPhonePeerRecord(peer)) {
         const raw = String(destDir || "inbox:");
         const location = raw.startsWith("storage:") ? "storage" : "inbox";
-        const rel = raw.replace(/^(?:storage|inbox):\/?/, "");
-        const destRel = rel ? `${rel}/${fileName}` : fileName;
-        const rs = createReadStream(checked.realPath, { highWaterMark: CROSS_DEVICE_CHUNK_BYTES });
+        const relRaw = raw.replace(/^(?:storage|inbox):\/?/, "");
+        const rel = relRaw ? validatePhoneRelativePath(relRaw) : "";
+        const destRel = validatePhoneRelativePath(rel ? `${rel}/${fileName}` : fileName);
+        if (checked.stat.size === 0) {
+          if (!aborted) {
+            await callPhoneFiles(peer.deviceId, {
+              action: "write",
+              location,
+              path: destRel,
+              encoding: "base64",
+              content: "",
+              append: false,
+              overwrite: true,
+            });
+          }
+          if (aborted) {
+            transferStore.updateJob(job.jobId, { status: ctrl.mode === "cancel" ? "canceled" : "paused", speedBps: 0 });
+            return;
+          }
+          transferStore.updateJob(job.jobId, {
+            status: "done",
+            transferredBytes: 0,
+            speedBps: 0,
+            targetPath: `${location}:${destRel}`,
+          });
+          return;
+        }
+        activeReadStream = createReadStream(checked.realPath, { highWaterMark: CROSS_DEVICE_CHUNK_BYTES });
         let sent = 0;
         const startTime = Date.now();
-        ctrl.abort = () => { aborted = true; rs.destroy(); };
-        for await (const chunk of rs) {
+        for await (const chunk of activeReadStream) {
           if (aborted) break;
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           await callPhoneFiles(peer.deviceId, {
@@ -1010,63 +1325,70 @@ export function createFileTransferCoordinator({
         return;
       }
 
-      const stream = await peerTransport.openStream(peer.deviceId, {
+      if (aborted) {
+        transferStore.updateJob(job.jobId, { status: ctrl.mode === "cancel" ? "canceled" : "paused", speedBps: 0 });
+        return;
+      }
+      activeStream = await peerTransport.openStream(peer.deviceId, {
         kind: STREAM_PUSH_KIND,
         fileName,
         destDir: destDir || "",
         totalBytes: checked.stat.size,
       });
-      ctrl.abort = () => {
-        aborted = true;
-        try { stream.destroy?.(); } catch {}
-      };
-      const clientSideWait = null;
-      const pushAckPromise = readStreamControlLine(stream, 30_000);
-      const rs = createReadStream(checked.realPath, { highWaterMark: TRANSFER_CHUNK_BYTES });
-      let sent = 0;
-      let lastAt = Date.now();
-      let lastBytes = 0;
-      for await (const chunk of rs) {
-        if (aborted) break;
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        sent += buf.length;
-        if (!stream.write(buf)) {
-          await new Promise((resolve) => {
-            let done = false;
-            const ok = () => { if (!done) { done = true; resolve(); } };
-            stream.once?.("drain", ok);
-            setTimeout(ok, 15).unref?.();
-          });
-        }
-        const nowMs = Date.now();
-        if (nowMs - lastAt >= 180) {
-          transferStore.updateJob(job.jobId, {
-            transferredBytes: sent,
-            speedBps: computeSpeed(lastBytes, sent, nowMs - lastAt),
-          });
-          lastAt = nowMs;
-          lastBytes = sent;
-        }
-      }
       if (aborted) {
-        rs.destroy();
+        try { activeStream.destroy?.(); } catch {}
         transferStore.updateJob(job.jobId, { status: ctrl.mode === "cancel" ? "canceled" : "paused", speedBps: 0 });
         return;
       }
-      stream.end();
-      const { line } = await pushAckPromise;
-      if (line.startsWith(ERR_PREFIX)) {
-        const info = JSON.parse(line.slice(ERR_PREFIX.length));
-        throw makeErr(info.code || "PUSH_FAILED", info.message || "Peer rejected pushed file.", 502);
+      const ackReader = createLineAndBinaryReader(activeStream);
+      let sent = 0;
+      try {
+        activeReadStream = checked.stat.size === 0
+          ? null
+          : createReadStream(checked.realPath, { highWaterMark: TRANSFER_CHUNK_BYTES });
+        let lastAt = Date.now();
+        let lastBytes = 0;
+        if (activeReadStream) {
+          for await (const chunk of activeReadStream) {
+            if (aborted || activeStream.destroyed || activeStream.closed) break;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            sent += buf.length;
+            if (!activeStream.write(buf)) {
+              await waitWritable(activeStream);
+            }
+            const nowMs = Date.now();
+            if (nowMs - lastAt >= 180) {
+              transferStore.updateJob(job.jobId, {
+                transferredBytes: sent,
+                speedBps: computeSpeed(lastBytes, sent, nowMs - lastAt),
+              });
+              lastAt = nowMs;
+              lastBytes = sent;
+            }
+          }
+        }
+        if (aborted) {
+          activeReadStream?.destroy?.();
+          transferStore.updateJob(job.jobId, { status: ctrl.mode === "cancel" ? "canceled" : "paused", speedBps: 0 });
+          return;
+        }
+        activeStream.end();
+        const line = await readLineFromReader(ackReader, 30_000);
+        if (line.startsWith(ERR_PREFIX)) {
+          const info = JSON.parse(line.slice(ERR_PREFIX.length));
+          throw makeErr(info.code || "PUSH_FAILED", info.message || "Peer rejected pushed file.", 502);
+        }
+        const doneMeta = line.startsWith(SHA_PREFIX) ? JSON.parse(line.slice(SHA_PREFIX.length)) : {};
+        transferStore.updateJob(job.jobId, {
+          status: "done",
+          transferredBytes: sent,
+          speedBps: 0,
+          targetPath: doneMeta.targetPath || "",
+          sha256: doneMeta.sha256 || "",
+        });
+      } finally {
+        ackReader.dispose();
       }
-      const doneMeta = line.startsWith(SHA_PREFIX) ? JSON.parse(line.slice(SHA_PREFIX.length)) : {};
-      transferStore.updateJob(job.jobId, {
-        status: "done",
-        transferredBytes: sent,
-        speedBps: 0,
-        targetPath: doneMeta.targetPath || "",
-        sha256: doneMeta.sha256 || "",
-      });
     } catch (err) {
       if (aborted) {
         transferStore.updateJob(job.jobId, { status: ctrl.mode === "cancel" ? "canceled" : "paused", speedBps: 0 });
@@ -1078,32 +1400,47 @@ export function createFileTransferCoordinator({
     }
   }
 
-  async function receiveRoomItem(itemId, { destPath = "" } = {}) {
+  async function receiveRoomItem(itemId, { roomId = "", destPath = "", saveApproved = false } = {}) {
     const item = transferStore.getItem(itemId);
-    if (!item || item.kind === "text") {
+    if (!item || item.kind === "text" || (roomId && item.roomId !== roomId)) {
       throw makeErr("ITEM_NOT_FOUND", "Transfer item not found.", 404);
     }
     if (item.sourceMode !== "peer_ref") {
-      // Local/staged file: optionally copy to custom destPath if requested
       if (destPath && (item.savedPath || item.sourcePath)) {
-        const src = item.savedPath || item.sourcePath;
-        await mkdir(path.dirname(path.resolve(destPath)), { recursive: true });
-        await new Promise((resolve, reject) => {
-          const rs = createReadStream(src);
-          const ws = createWriteStream(path.resolve(destPath));
-          rs.on("error", reject);
-          ws.on("error", reject);
-          ws.on("finish", resolve);
-          rs.pipe(ws);
+        const storedSrc = item.savedPath || item.sourcePath;
+        const { realPath: srcReal, stat: srcSt } = await transferStore.assertSafeLocalReadableFile(storedSrc);
+        if (!sameFsPath(srcReal, storedSrc)) {
+          throw makeErr("SYMLINK_DRIFT", "Source file symlink target changed.", 403);
+        }
+        const finalDest = await assertSafeReceiveDestPath(destPath, {
+          srcRealPath: srcReal,
+          srcStat: srcSt,
+          saveApproved,
         });
-        transferStore.markItemSaved(item.itemId, { savedPath: path.resolve(destPath), receiveStatus: "received" });
+        await mkdir(path.dirname(finalDest), { recursive: true });
+        const tmpPart = `${finalDest}.${Date.now().toString(36)}.lmcp.part`;
+        try {
+          await new Promise((resolve, reject) => {
+            const rs = createReadStream(srcReal);
+            const ws = createWriteStream(tmpPart, { flags: "w" });
+            rs.on("error", reject);
+            ws.on("error", reject);
+            ws.on("finish", resolve);
+            rs.pipe(ws);
+          });
+          await rename(tmpPart, finalDest);
+        } catch (err) {
+          await rm(tmpPart, { force: true }).catch(() => {});
+          throw err;
+        }
+        transferStore.markItemSaved(item.itemId, { savedPath: finalDest, receiveStatus: "received" });
         return { ok: true, item: transferStore.serializeItemForOwner(transferStore.getItem(item.itemId)) };
       }
       return { ok: true, item: transferStore.serializeItemForOwner(item) };
     }
-    const baseDir = destPath ? path.dirname(path.resolve(destPath)) : transferStore.getReceiveDir();
+    const baseDir = transferStore.getReceiveDir();
     const finalTarget = destPath
-      ? path.resolve(destPath)
+      ? await assertSafeReceiveDestPath(destPath, { saveApproved })
       : (await resolveUniqueTargetPath(baseDir, item.fileName)).targetPath;
     const job = transferStore.createJob({
       direction: "room_receive",
@@ -1136,13 +1473,20 @@ export function createFileTransferCoordinator({
     const peer = resolveOwnPeer(peerDeviceId);
     if (!peer) throw makeErr("PEER_NOT_FOUND", "Peer device not found or forbidden.", 404);
     const derivedName = sanitizeDropFilename(fileName || path.basename(String(sourcePath || "file")));
+    let safePullDestDir = "";
+    if (cleanDir === "pull") {
+      safePullDestDir = destDir
+        ? await assertSafeLocalFsDir(String(destDir), { forWrite: true, allowMissing: true })
+        : transferStore.getReceiveDir();
+    }
     const job = transferStore.createJob({
       direction: cleanDir,
       peerDeviceId: peer.deviceId,
       fileName: derivedName,
       sourcePath: String(sourcePath || ""),
+      destDir: String(destDir || ""),
       targetPath: cleanDir === "pull"
-        ? (await resolveUniqueTargetPath(destDir || transferStore.getReceiveDir(), derivedName)).targetPath
+        ? (await resolveUniqueTargetPath(safePullDestDir, derivedName)).targetPath
         : "",
       totalBytes: Math.max(0, Number(totalBytes) || 0),
       status: "queued",
@@ -1173,8 +1517,9 @@ export function createFileTransferCoordinator({
   function resumeJob(jobId) {
     const job = transferStore.getJob(String(jobId || ""));
     if (!job || !["paused", "error"].includes(job.status)) return false;
+    if (activeJobControllers.has(job.jobId)) return false;
     if (job.direction === "push") {
-      void runPushJob(job, { localPath: job.sourcePath });
+      void runPushJob(job, { localPath: job.sourcePath, destDir: job.destDir || "" });
     } else if (job.direction === "room_receive") {
       const item = transferStore.getItem(job.itemId);
       void runPullJob(job, {
@@ -1207,6 +1552,7 @@ export function createFileTransferCoordinator({
     const job = transferStore.getJob(jobId);
     if (!job) return false;
     if (job.targetPath && job.direction !== "push") {
+      void rm(`${job.targetPath}.${job.jobId}.lmcp.part`, { force: true }).catch(() => {});
       void rm(`${job.targetPath}.lmcp.part`, { force: true }).catch(() => {});
     }
     transferStore.updateJob(job.jobId, { status: "canceled", speedBps: 0 });

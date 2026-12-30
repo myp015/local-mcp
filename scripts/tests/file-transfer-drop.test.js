@@ -8,14 +8,17 @@ import test from "node:test";
 
 import {
   createFileTransferStore,
+  isUnsafeWindowsPathSyntax,
   isValidDropToken,
   resolveUniqueTargetPath,
   sanitizeDropFilename,
+  sanitizeTransferMime,
 } from "../../src/core/file-transfer-store.js";
 import { createScopedDropP2pHandler } from "../../src/core/file-transfer-p2p.js";
+import { createFileTransferCoordinator } from "../../src/core/file-transfer-peer.js";
 import { decodeFileChunkFrame, encodeFileChunkFrame } from "../../src/core/file-share-p2p.js";
 import { createFileTransferRoutes } from "../../src/ui/file-transfer-routes.js";
-import { uploadDropFile } from "../../src/ui/public/file-drop-transport.js";
+import { probeDropLanBase, uploadDropFile } from "../../src/ui/public/file-drop-transport.js";
 
 function sha256(buf) {
   return createHash("sha256").update(buf).digest("hex");
@@ -192,6 +195,7 @@ test("drop HTTP endpoints enforce sandbox headers, Range resume, chunk upload, a
   } finally {
     routes.dispose();
     store.dispose();
+    server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
     rmSync(root, { recursive: true, force: true });
   }
@@ -255,6 +259,272 @@ test("bidirectional WebRTC DataChannel handler supports pull and push 64KB frame
     assert.equal(sha256(readFileSync(store.getItem(okMsg.item.itemId).savedPath)), sha256(pushData));
   } finally {
     store.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("security regressions: P0-1 destPath/roomId, P0-2 readonly token redaction, P1-2 origin, P1-3 uploads, P1-4 paths, P1-5 FD/URI, P1-6 P2P revoke", async () => {
+  const root = makeTempDir("lmcp-ft-sec-");
+  const recvDir = path.join(root, "recv");
+  const allowedExtra = path.join(root, "allowed");
+  const outsideDir = path.join(root, "outside");
+  const gitHooksDir = path.join(root, "repo", ".git", "hooks");
+  mkdirSync(recvDir, { recursive: true });
+  mkdirSync(allowedExtra, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  mkdirSync(gitHooksDir, { recursive: true });
+
+  const goodFile = path.join(allowedExtra, "report.txt");
+  const goodData = Buffer.from("important-source-bytes");
+  writeFileSync(goodFile, goodData);
+
+  const fakePng = path.join(allowedExtra, "evil.png");
+  writeFileSync(fakePng, Buffer.from("<script>alert(1)</script>"));
+
+  const emptyFile = path.join(allowedExtra, "empty.txt");
+  writeFileSync(emptyFile, Buffer.alloc(0));
+
+  const envFile = path.join(root, ".env.local");
+  writeFileSync(envFile, "API_KEY=secret");
+
+  let syncCalled = 0;
+  let fakePeerClosed = "";
+  const activePeers = new Map();
+  const config = {
+    state: {
+      port: 8787,
+      publicMcpUrl: "https://tunnel.example.com",
+      serverName: "SecHost",
+      allowPublicShare: true,
+      readOnly: false,
+      allowedRoots: [allowedExtra],
+    },
+  };
+  let routesRef = null;
+  const store = createFileTransferStore({
+    config,
+    receiveDir: recvDir,
+    maxDropRoomBytes: 2 * 1024 * 1024,
+    onEvent: (ev) => routesRef?.handleStoreEvent?.(ev),
+  });
+  const coord = createFileTransferCoordinator({ config, transferStore: store });
+  coord.syncPersonalFromPeer = async () => {
+    syncCalled += 1;
+    return 0;
+  };
+  routesRef = createFileTransferRoutes({
+    config,
+    transferStore: store,
+    transferCoordinator: coord,
+    webrtcMgr: {
+      createPeer: (opts) => {
+        const peer = {
+          clientId: opts.clientId,
+          acceptOffer: async () => ({ peerId: "peer-drop-1", sdp: "v=0", candidates: [] }),
+          addRemoteCandidate: () => {},
+          close: (reason) => {
+            fakePeerClosed = reason;
+            activePeers.delete("peer-drop-1");
+            opts.onClose?.();
+          },
+        };
+        activePeers.set("peer-drop-1", peer);
+        return peer;
+      },
+      getPeer: (id) => activePeers.get(id) || null,
+    },
+    getBrowserIceServers: () => [],
+    sendSsrHtml: (_req, res, html, headers, status = 200) => {
+      res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", ...headers });
+      res.end(html);
+    },
+    getAssetVersion: () => "test",
+    resolveUiAuth: () => ({ authenticated: true, isOwner: true }),
+    resolveStrictLivePermission: ({ isOwner, peerAuth }) =>
+      isOwner && !peerAuth ? { permission: "owner", canWrite: true } : { permission: "readonly", canWrite: false },
+    securityHeaders: { "X-Frame-Options": "DENY" },
+  });
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname.startsWith("/api/drop/")) return void routesRef.handlePublicDropApi(req, res, url);
+    if (url.pathname === "/api/ui/transfer" || url.pathname.startsWith("/api/ui/transfer/")) {
+      const isReadonly = req.headers["x-test-role"] === "readonly";
+      return void routesRef.handleAuthenticatedApi(
+        req,
+        res,
+        url,
+        isReadonly
+          ? { authenticated: true, isOwner: false, peerAuth: { permission: "readonly" } }
+          : { authenticated: true, isOwner: true }
+      );
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  const origin = `http://127.0.0.1:${port}`;
+
+  try {
+    // P2 filename/MIME/path/LAN probe helpers
+    assert.equal(sanitizeDropFilename("a\u202Egpj.exe"), "agpj.exe");
+    assert.equal(sanitizeDropFilename("COM0.txt"), "_COM0.txt");
+    assert.equal(sanitizeDropFilename("lpt0"), "_lpt0");
+    const longCjk = sanitizeDropFilename(`${"文".repeat(120)}.txt`);
+    assert.ok(Buffer.byteLength(longCjk, "utf8") <= 200);
+    assert.equal(sanitizeTransferMime("text/plain\r\nX-Injected: 1", "a.txt"), "text/plain; charset=utf-8");
+    if (process.platform === "win32") {
+      assert.equal(isUnsafeWindowsPathSyntax("\\\\server\\share\\file.txt"), true);
+      assert.equal(isUnsafeWindowsPathSyntax("\\\\.\\PhysicalDrive0"), true);
+      assert.equal(isUnsafeWindowsPathSyntax("C:\\temp\\a.txt:$DATA"), true);
+    }
+    assert.equal(
+      await probeDropLanBase(["http://example.com/api/drop/abc"], { pageProtocol: "http:" }),
+      null
+    );
+
+    // P1-4 setReceiveDir rejects sensitive path & symlink to sensitive dir
+    await assert.rejects(() => store.setReceiveDir(path.join(root, ".ssh")), /Sensitive/);
+    await assert.rejects(() => store.setReceiveDir(gitHooksDir), /Sensitive/);
+    try {
+      const symToHooks = path.join(root, "hooks-link");
+      symlinkSync(gitHooksDir, symToHooks);
+      await assert.rejects(() => store.setReceiveDir(symToHooks), /Sensitive/);
+    } catch (err) {
+      if (err?.code !== "EPERM") throw err;
+    }
+
+    // Create personal item + drop room
+    const [personalItem] = await store.registerLocalFiles("personal", [goodFile]);
+    const [fakeImgItem] = await store.registerLocalFiles("personal", [fakePng]);
+    const [emptyItem] = await store.registerLocalFiles("personal", [emptyFile]);
+    const dropRoom = store.createDropRoom({ ttlKey: "15m", title: "TempQR" });
+    await store.registerLocalFiles("personal", [goodFile]); // extra item
+
+    // P0-1 receive destPath guards & roomId isolation
+    await assert.rejects(
+      () => coord.receiveRoomItem(personalItem.itemId, { roomId: "personal", destPath: goodFile }),
+      /same as source/i
+    );
+    assert.deepEqual(readFileSync(goodFile), goodData);
+    await assert.rejects(
+      () => coord.receiveRoomItem(personalItem.itemId, { roomId: "personal", destPath: path.join(outsideDir, "x.txt") }),
+      /allowed root|receive directory/i
+    );
+    await assert.rejects(
+      () => coord.receiveRoomItem(personalItem.itemId, { roomId: "personal", destPath: path.join(gitHooksDir, "pre-commit") }),
+      /Sensitive/i
+    );
+    await assert.rejects(
+      () => coord.receiveRoomItem(personalItem.itemId, { roomId: dropRoom.roomId, destPath: path.join(recvDir, "ok.txt") }),
+      /not found/i
+    );
+    assert.equal(store.deleteItem(personalItem.itemId, { roomId: dropRoom.roomId }), false);
+    assert.ok(store.getItem(personalItem.itemId));
+
+    // P0-2 readonly peer cannot see tokens, drop rooms, savedPath, or trigger ?sync=1
+    const roSum = await (await fetch(`${origin}/api/ui/transfer/summary`, { headers: { "x-test-role": "readonly" } })).json();
+    assert.equal("token" in roSum.personal, false);
+    assert.equal(roSum.receiveDir, "");
+    const roRooms = await (await fetch(`${origin}/api/ui/transfer/rooms`, { headers: { "x-test-role": "readonly" } })).json();
+    assert.equal(roRooms.rooms.length, 1);
+    assert.equal(roRooms.rooms[0].roomId, "personal");
+    assert.equal("token" in roRooms.rooms[0], false);
+    const roQr = await fetch(`${origin}/api/ui/transfer/rooms/personal/qr`, { headers: { "x-test-role": "readonly" } });
+    assert.equal(roQr.status, 403);
+    const roDropItems = await fetch(`${origin}/api/ui/transfer/rooms/${dropRoom.roomId}/items`, { headers: { "x-test-role": "readonly" } });
+    assert.equal(roDropItems.status, 403);
+    const roPersonalItems = await (await fetch(`${origin}/api/ui/transfer/rooms/personal/items?sync=1`, { headers: { "x-test-role": "readonly" } })).json();
+    assert.equal(syncCalled, 0);
+    assert.ok(roPersonalItems.items.every((it) => it.savedPath === ""));
+
+    // P1-2 extractRequestOrigin behind reverse proxy uses configured public origin
+    const ownerQr = await (
+      await fetch(`${origin}/api/ui/transfer/rooms/${dropRoom.roomId}/qr`, {
+        headers: { "X-Forwarded-For": "203.0.113.10" },
+      })
+    ).json();
+    assert.ok(ownerQr.dropUrl.startsWith("https://tunnel.example.com/drop/"), `unexpected dropUrl: ${ownerQr.dropUrl}`);
+
+    // P1-4 .env blocked on openItemReadStream even if tampered directly
+    const origSource = personalItem.sourcePath;
+    store.getItem(personalItem.itemId).sourcePath = envFile;
+    await assert.rejects(() => store.openItemReadStream(personalItem.itemId), /symlink|Sensitive/i);
+    store.getItem(personalItem.itemId).sourcePath = origSource;
+
+    // P1-5 & P2: malformed URI -> 400; disguised PNG thumb -> 415; HEAD works; 0-byte startOffset>0 -> 416; proxy transport tag
+    const badUri = await fetch(`${origin}/api/drop/%E0%A4%A/state`);
+    assert.equal(badUri.status, 400);
+    const badThumb = await fetch(`${origin}/api/ui/transfer/rooms/personal/items/${fakeImgItem.itemId}/thumb`);
+    assert.equal(badThumb.status, 415);
+    const headDl = await fetch(`${origin}/api/ui/transfer/rooms/personal/items/${personalItem.itemId}/download`, { method: "HEAD" });
+    assert.equal(headDl.status, 200);
+    const emptyCheck = await store.openItemReadStream(emptyItem.itemId, { roomId: "personal", startOffset: 1 });
+    assert.equal(emptyCheck.range.kind, "unsatisfiable");
+    const [dropGood] = await store.registerLocalFiles(dropRoom.roomId, [goodFile]);
+    const proxyDl = await fetch(`${origin}/api/drop/${dropRoom.token}/items/${dropGood.itemId}/download?via=lan`, {
+      headers: { "X-Forwarded-For": "198.51.100.2" },
+    });
+    assert.equal(proxyDl.headers.get("x-drop-transport"), "tunnel");
+    await proxyDl.arrayBuffer();
+
+    // P1-3 upload quotas, per-IP slot cap, queue recovery after 409, complete size check & lock, abort & revoke
+    const up = await store.initUpload(dropRoom.roomId, { fileName: "q.bin", size: 10, clientIp: "10.0.0.1", isPublicDrop: true });
+    await assert.rejects(() => store.writeUploadChunk(up.uploadId, Buffer.alloc(12), 0, { roomId: dropRoom.roomId }), /declared/i);
+    await assert.rejects(() => store.writeUploadChunk(up.uploadId, Buffer.from("abc"), 5, { roomId: dropRoom.roomId }), /mismatch/i);
+    // Queue must NOT be poisoned after 409!
+    const okChunk = await store.writeUploadChunk(up.uploadId, Buffer.from("0123456789"), 0, { roomId: dropRoom.roomId });
+    assert.equal(okChunk.receivedBytes, 10);
+    const doneUp = await store.completeUpload(up.uploadId, { roomId: dropRoom.roomId });
+    assert.equal(doneUp.fileSize, 10);
+
+    const incomplete = await store.initUpload(dropRoom.roomId, { fileName: "inc.bin", size: 20, clientIp: "10.0.0.1", isPublicDrop: true });
+    await store.writeUploadChunk(incomplete.uploadId, Buffer.from("12345"), 0, { roomId: dropRoom.roomId });
+    await assert.rejects(() => store.completeUpload(incomplete.uploadId, { roomId: dropRoom.roomId }), /size mismatch/i);
+
+    // Per-IP cap (4 active uploads max)
+    const ipUps = [];
+    for (let i = 0; i < 4; i += 1) {
+      ipUps.push(await store.initUpload(dropRoom.roomId, { fileName: `f${i}.bin`, size: 100, clientIp: "10.0.0.9", isPublicDrop: true }));
+    }
+    await assert.rejects(
+      () => store.initUpload(dropRoom.roomId, { fileName: "f5.bin", size: 100, clientIp: "10.0.0.9", isPublicDrop: true }),
+      /Too many concurrent uploads/i
+    );
+    // In-flight room quota check (maxDropRoomBytes = 2 MiB)
+    await assert.rejects(
+      () => store.initUpload(dropRoom.roomId, { fileName: "huge.bin", size: 3 * 1024 * 1024, clientIp: "10.0.0.2", isPublicDrop: true }),
+      /storage limit/i
+    );
+
+    // P1-6 WebRTC P2P offer tracked and forcibly closed on room revoke
+    const offerRes = await fetch(`${origin}/api/drop/${dropRoom.token}/webrtc/signal`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "offer", sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n" }),
+    });
+    assert.equal(offerRes.status, 200);
+    assert.equal(activePeers.size, 1);
+
+    // Revoking room closes WebRTC peer & aborts active uploads
+    store.revokeDropRoom(dropRoom.roomId);
+    assert.equal(activePeers.size, 0);
+    assert.equal(fakePeerClosed, "revoked");
+    await assert.rejects(() => store.writeUploadChunk(ipUps[0].uploadId, Buffer.from("a"), 0), /not found|aborted/i);
+
+    // allowPublicShare=false aborts public drop uploads and closes connections via closeAllPublicDropConnections
+    const dropRoom2 = store.createDropRoom({ ttlKey: "15m", title: "TempQR2" });
+    const pubUp = await store.initUpload(dropRoom2.roomId, { fileName: "pub.bin", size: 10, clientIp: "10.0.0.5", isPublicDrop: true });
+    config.state.allowPublicShare = false;
+    routesRef.closeAllPublicDropConnections("public_share_disabled");
+    store.abortDropUploads();
+    await assert.rejects(() => store.writeUploadChunk(pubUp.uploadId, Buffer.from("a"), 0), /not found|aborted/i);
+  } finally {
+    routesRef.dispose();
+    store.dispose();
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
     rmSync(root, { recursive: true, force: true });
   }
 });

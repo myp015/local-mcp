@@ -101,6 +101,7 @@
   "scripts/tests/external-bot-server.test.js",
   "scripts/tests/external-bot-webhook-wake.test.js",
   "scripts/tests/external-contact-agents.test.js",
+  "scripts/tests/file-transfer-desktop-bridge.test.js",
   "scripts/tests/file-transfer-drop.test.js",
   "scripts/tests/file-transfer-peer-e2e.test.js",
   "scripts/tests/file-transfer-ui-playwright.test.js",

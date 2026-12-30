@@ -1,5 +1,4 @@
-import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { createHmac, randomUUID } from "node:crypto";
 import path from "node:path";
 
 import { detectAuthPageLanguage } from "../core/auth-page.js";
@@ -11,8 +10,61 @@ import {
 } from "../core/file-transfer-store.js";
 import { readJsonBody } from "../core/protocol.js";
 import { extractRequestOrigin } from "../core/remote-links.js";
+import { safeEqualStr } from "../core/safe-equal.js";
+import { detectMagicBytes, readFileHead } from "./file-sniff.js";
 import { DROP_PAGE_CSP, renderDropRoomPageHtml, renderDropUnavailableHtml } from "./file-transfer-drop-page.js";
 import { renderQrSvg } from "./qr.js";
+
+const RASTER_MAGIC_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/bmp",
+  "image/avif",
+]);
+const AVIF_BRANDS = new Set(["avif", "avis", "mif1", "msf1"]);
+
+function safeDecodeUriSegment(raw) {
+  try {
+    return { ok: true, value: decodeURIComponent(String(raw ?? "")) };
+  } catch {
+    return { ok: false, value: "" };
+  }
+}
+
+function hasForwardedHeaders(req) {
+  const h = req?.headers || {};
+  return Boolean(
+    h["x-forwarded-for"] ||
+      h["x-forwarded-host"] ||
+      h["x-forwarded-proto"] ||
+      h["x-real-ip"] ||
+      h["cf-connecting-ip"] ||
+      h["forwarded"]
+  );
+}
+
+async function verifyRasterThumb(item, filePath) {
+  if (!isPreviewableRasterImageMime(item?.mime, item?.fileName)) return "";
+  const ext = path.extname(String(item?.fileName || "")).toLowerCase();
+  let head;
+  try {
+    head = await readFileHead(filePath, 1024);
+  } catch {
+    return "";
+  }
+  if (!Buffer.isBuffer(head) || head.length < 4) return "";
+  const detected = detectMagicBytes(head, ext);
+  if (detected?.category === "image" && RASTER_MAGIC_MIMES.has(detected.mime)) {
+    return detected.mime;
+  }
+  if (ext === ".avif" && head.length >= 12 && head.toString("ascii", 4, 8) === "ftyp") {
+    const brand = head.toString("ascii", 8, 12).toLowerCase();
+    if (AVIF_BRANDS.has(brand)) return "image/avif";
+  }
+  return "";
+}
 
 const DROP_API_HEADERS = Object.freeze({
   "Cache-Control": "no-store",
@@ -30,19 +82,56 @@ function readRawBody(req, maxBytes = 4 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
-    req.on("data", (chunk) => {
+    let settled = false;
+    const cleanup = () => {
+      req.off?.("data", onData);
+      req.off?.("end", onEnd);
+      req.off?.("error", onErr);
+      req.off?.("aborted", onAbort);
+      req.off?.("close", onClose);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onData = (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
         const err = new Error("Request body too large.");
         err.statusCode = 413;
-        reject(err);
+        fail(err);
         req.destroy();
         return;
       }
       chunks.push(chunk);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks));
+    };
+    const onErr = (err) => fail(err);
+    const onAbort = () => {
+      const err = new Error("Request aborted.");
+      err.statusCode = 499;
+      fail(err);
+    };
+    const onClose = () => {
+      if (!settled) {
+        const err = new Error("Connection closed before body finished.");
+        err.statusCode = 499;
+        fail(err);
+      }
+    };
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onErr);
+    req.on("aborted", onAbort);
+    req.on("close", onClose);
   });
 }
 
@@ -59,7 +148,7 @@ function clientIpKey(req) {
 }
 
 function buildPublicDropUrl(req, config, token, transferStore) {
-  const origin = extractRequestOrigin(req, config) || `http://127.0.0.1:${config?.state?.port || 0}`;
+  const origin = extractRequestOrigin(req, config?.state?.port, config) || `http://127.0.0.1:${config?.state?.port || 0}`;
   const isLoopback = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(origin);
   if (isLoopback) {
     const lanUrls = transferStore.buildDropLanUrls(token);
@@ -81,6 +170,37 @@ export function createFileTransferRoutes({
   securityHeaders = {},
 } = {}) {
   const dropSseClients = new Map(); // roomId -> Set<res>
+  const dropP2pPeers = new Map(); // roomId -> Set<{ peer, handler }>
+
+  function closeDropRoomConnections(roomId, reason = "room_closed") {
+    const sseSet = dropSseClients.get(roomId);
+    if (sseSet) {
+      for (const res of Array.from(sseSet)) {
+        try {
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(`data: ${JSON.stringify({ type: "room_closed", reason })}\n\n`);
+            res.end();
+          }
+        } catch {}
+      }
+      dropSseClients.delete(roomId);
+    }
+    const p2pSet = dropP2pPeers.get(roomId);
+    if (p2pSet) {
+      for (const entry of Array.from(p2pSet)) {
+        try { entry.handler?.abortActive?.(); } catch {}
+        try { entry.peer?.close?.(reason); } catch {}
+      }
+      dropP2pPeers.delete(roomId);
+    }
+  }
+
+  function closeAllPublicDropConnections(reason = "public_share_disabled") {
+    const roomIds = new Set([...dropSseClients.keys(), ...dropP2pPeers.keys()]);
+    for (const roomId of roomIds) {
+      closeDropRoomConnections(roomId, reason);
+    }
+  }
 
   function broadcastDropRoomEvent(roomId, payload) {
     const set = dropSseClients.get(roomId);
@@ -113,27 +233,22 @@ export function createFileTransferRoutes({
       broadcastDropRoomEvent(ev.roomId, { type: "item_deleted", itemId: ev.itemId });
     } else if (ev.type === "transfer_rooms_updated") {
       const room = transferStore.getRoom(ev.roomId);
-      if (!room) {
-        const set = dropSseClients.get(ev.roomId);
-        if (set) {
-          for (const res of set) {
-            try {
-              res.write(`data: ${JSON.stringify({ type: "room_closed" })}\n\n`);
-              res.end();
-            } catch {}
-          }
-          dropSseClients.delete(ev.roomId);
-        }
+      if (!room || ev.reason === "token_rotated" || ev.reason === "expired" || ev.reason === "revoked") {
+        closeDropRoomConnections(ev.roomId, ev.reason || "room_closed");
       }
     }
   }
 
-  function requireFullWrite(authState, res) {
-    const perm = resolveStrictLivePermission({
+  function getLivePerm(authState) {
+    return resolveStrictLivePermission({
       isOwner: Boolean(authState?.isOwner),
       peerAuth: authState?.peerAuth || null,
       peerRecord: authState?.peerRecord || null,
     });
+  }
+
+  function requireFullWrite(authState, res) {
+    const perm = getLivePerm(authState);
     if (!perm.canWrite) {
       sendRawJson(
         res,
@@ -144,6 +259,23 @@ export function createFileTransferRoutes({
       return false;
     }
     return true;
+  }
+
+  function verifySaveProof(req, authState, destPath) {
+    if (!authState?.isOwner || !destPath) return false;
+    const secret = String(config?.state?.secretKey || "").trim();
+    const rawProof = String(req?.headers?.["x-localmcp-save-proof"] || "").trim();
+    if (!secret || !rawProof) return false;
+    const dot = rawProof.indexOf(".");
+    if (dot <= 0) return false;
+    const expStr = rawProof.slice(0, dot);
+    const sig = rawProof.slice(dot + 1);
+    const exp = Number(expStr);
+    if (!Number.isFinite(exp) || Date.now() > exp || !/^[a-f0-9]{64}$/i.test(sig)) return false;
+    const expected = createHmac("sha256", secret)
+      .update(`${expStr}\n${path.resolve(String(destPath))}`)
+      .digest("hex");
+    return safeEqualStr(sig.toLowerCase(), expected.toLowerCase());
   }
 
   async function handlePublicDropPage(req, res, url) {
@@ -190,12 +322,12 @@ export function createFileTransferRoutes({
     }
     const rest = url.pathname.slice("/api/drop/".length);
     const parts = rest.split("/").filter(Boolean);
-    let token = "";
-    try {
-      token = parts.length >= 1 ? decodeURIComponent(parts[0]).trim() : "";
-    } catch {
-      token = "";
+    const decodedToken = parts.length >= 1 ? safeDecodeUriSegment(parts[0]) : { ok: true, value: "" };
+    if (!decodedToken.ok) {
+      sendRawJson(res, 400, { ok: false, error: "Invalid URL encoding." }, headers);
+      return true;
     }
+    const token = decodedToken.value.trim();
     const room = transferStore.resolveRoomByToken(token);
     if (!room) {
       sendRawJson(res, 404, { ok: false, code: "DROP_NOT_FOUND", error: "Drop room not found or expired." }, headers);
@@ -296,6 +428,8 @@ export function createFileTransferRoutes({
           mime: body.mime || "",
           senderName: String(body.senderName || "Guest").slice(0, 40),
           sha256: body.sha256 || "",
+          clientIp: ip,
+          isPublicDrop: true,
         });
         sendRawJson(res, 200, { ok: true, ...init }, headers);
       } catch (err) {
@@ -355,17 +489,24 @@ export function createFileTransferRoutes({
 
     // GET/HEAD /api/drop/<token>/items/<itemId>/download | thumb
     if ((req.method === "GET" || req.method === "HEAD") && parts.length === 4 && parts[1] === "items") {
-      const itemId = decodeURIComponent(parts[2] || "").trim();
+      const decItem = safeDecodeUriSegment(parts[2] || "");
+      if (!decItem.ok) {
+        sendRawJson(res, 400, { ok: false, error: "Invalid URL encoding." }, headers);
+        return true;
+      }
+      const itemId = decItem.value.trim();
       const action = parts[3];
       if (action !== "download" && action !== "thumb") {
         sendRawJson(res, 404, { ok: false, error: "Not found" }, headers);
         return true;
       }
+      const isThumb = action === "thumb";
       let opened;
       try {
         opened = await transferStore.openItemReadStream(itemId, {
           roomId: room.roomId,
-          rangeHeader: action === "download" ? req.headers.range : "",
+          rangeHeader: isThumb ? "" : req.headers.range,
+          skipStream: req.method === "HEAD" || isThumb,
         });
       } catch (err) {
         sendRawJson(res, err?.statusCode || 404, { ok: false, error: err?.message || "File unavailable." }, headers);
@@ -376,24 +517,42 @@ export function createFileTransferRoutes({
         res.end();
         return true;
       }
-      const isThumb = action === "thumb";
-      if (isThumb && !isPreviewableRasterImageMime(opened.item.mime, opened.item.fileName)) {
-        sendRawJson(res, 415, { ok: false, error: "Not a raster image." }, headers);
-        return true;
+      let thumbMime = "";
+      if (isThumb) {
+        thumbMime = await verifyRasterThumb(opened.item, opened.filePath);
+        if (!thumbMime) {
+          sendRawJson(res, 415, { ok: false, error: "Not a valid raster image." }, headers);
+          return true;
+        }
+        if (req.method !== "HEAD") {
+          try {
+            opened = await transferStore.openItemReadStream(itemId, { roomId: room.roomId, skipStream: false });
+          } catch (err) {
+            sendRawJson(res, err?.statusCode || 404, { ok: false, error: err?.message || "File unavailable." }, headers);
+            return true;
+          }
+        }
       }
-      const isPartial = opened.range?.kind === "range";
+      const isPartial = !isThumb && opened.range?.kind === "range";
       const remoteAddr = clientIpKey(req);
+      const forwarded = hasForwardedHeaders(req);
+      const isLoopbackRemote = /^(?:127\.|::1$)/.test(remoteAddr);
+      const isLanRemote = !forwarded && /^(?:127\.|::1$|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(remoteAddr);
       const via = String(url.searchParams.get("via") || "").toLowerCase();
       const transportTag =
-        via === "lan" || via === "tunnel"
-          ? via
-          : /^(?:127\.|::1|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(remoteAddr)
-            ? "lan"
-            : "tunnel";
+        forwarded && isLoopbackRemote
+          ? "tunnel"
+          : via === "tunnel"
+            ? "tunnel"
+            : via === "lan" && !forwarded
+              ? "lan"
+              : isLanRemote
+                ? "lan"
+                : "tunnel";
 
       const respHeaders = {
         ...headers,
-        "Content-Type": isThumb ? opened.item.mime : "application/octet-stream",
+        "Content-Type": isThumb ? thumbMime : "application/octet-stream",
         "Content-Disposition": isThumb ? "inline" : opened.contentDisposition,
         "Accept-Ranges": "bytes",
         "Content-Length": String(opened.contentLength),
@@ -434,10 +593,14 @@ export function createFileTransferRoutes({
           return true;
         }
         let peer = null;
+        let peerEntry = null;
         try {
           const p2pHandler = createScopedDropP2pHandler({
             roomId: room.roomId,
             transferStore,
+            clientIp: ip,
+            isAccessAllowed: () =>
+              config?.state?.allowPublicShare !== false && Boolean(transferStore.getRoom(room.roomId)),
           });
           peer = webrtcMgr.createPeer({
             clientId: `${scopePrefix}${randomUUID()}`,
@@ -447,8 +610,20 @@ export function createFileTransferRoutes({
             },
             onClose: () => {
               p2pHandler.abortActive();
+              const set = dropP2pPeers.get(room.roomId);
+              if (set && peerEntry) {
+                set.delete(peerEntry);
+                if (set.size === 0) dropP2pPeers.delete(room.roomId);
+              }
             },
           });
+          peerEntry = { peer, handler: p2pHandler };
+          let set = dropP2pPeers.get(room.roomId);
+          if (!set) {
+            set = new Set();
+            dropP2pPeers.set(room.roomId, set);
+          }
+          set.add(peerEntry);
           const ans = await peer.acceptOffer(sdp);
           sendRawJson(res, 200, {
             ok: true,
@@ -458,6 +633,13 @@ export function createFileTransferRoutes({
             iceServers: getBrowserIceServers(),
           }, headers);
         } catch (err) {
+          if (peerEntry) {
+            const set = dropP2pPeers.get(room.roomId);
+            if (set) {
+              set.delete(peerEntry);
+              if (set.size === 0) dropP2pPeers.delete(room.roomId);
+            }
+          }
           if (peer) { try { peer.close("drop_offer_failed"); } catch {} }
           sendRawJson(res, Number(err?.statusCode) === 429 ? 429 : 400, { ok: false, error: err?.message || "WebRTC offer failed." }, headers);
         }
@@ -491,12 +673,13 @@ export function createFileTransferRoutes({
 
   async function handleAuthenticatedApi(req, res, url, authState) {
     const pathname = url.pathname;
-    if (!pathname.startsWith("/api/ui/transfer")) return false;
+    if (pathname !== "/api/ui/transfer" && !pathname.startsWith("/api/ui/transfer/")) return false;
     const headers = { ...securityHeaders, "Cache-Control": "no-store" };
+    const perm = getLivePerm(authState);
 
     // GET /api/ui/transfer/summary
     if (req.method === "GET" && pathname === "/api/ui/transfer/summary") {
-      sendRawJson(res, 200, { ok: true, ...transferStore.getSummary() }, headers);
+      sendRawJson(res, 200, { ok: true, ...transferStore.getSummary({ includeSecrets: perm.canWrite }) }, headers);
       return true;
     }
 
@@ -517,8 +700,8 @@ export function createFileTransferRoutes({
     if (req.method === "GET" && pathname === "/api/ui/transfer/rooms") {
       sendRawJson(res, 200, {
         ok: true,
-        rooms: transferStore.listRooms(),
-        receiveDir: transferStore.getReceiveDir(),
+        rooms: transferStore.listRooms({ includeSecrets: perm.canWrite, personalOnly: !perm.canWrite }),
+        receiveDir: perm.canWrite ? transferStore.getReceiveDir() : "",
         peers: transferCoordinator.listOwnPeerDevices(),
       }, headers);
       return true;
@@ -552,17 +735,24 @@ export function createFileTransferRoutes({
     // Room subroutes: /api/ui/transfer/rooms/<roomId>/...
     const roomMatch = pathname.match(/^\/api\/ui\/transfer\/rooms\/([^/]+)(?:\/(.*))?$/);
     if (roomMatch) {
-      const roomId = decodeURIComponent(roomMatch[1]);
+      const decRoom = safeDecodeUriSegment(roomMatch[1]);
+      if (!decRoom.ok) {
+        sendRawJson(res, 400, { ok: false, error: "Invalid URL encoding." }, headers);
+        return true;
+      }
+      const roomId = decRoom.value;
       const sub = roomMatch[2] || "";
 
       if (req.method === "DELETE" && !sub) {
         if (!requireFullWrite(authState, res)) return true;
         const ok = transferStore.revokeDropRoom(roomId);
+        if (ok) closeDropRoomConnections(roomId, "revoked");
         sendRawJson(res, ok ? 200 : 404, { ok }, headers);
         return true;
       }
 
       if (req.method === "GET" && sub === "qr") {
+        if (!requireFullWrite(authState, res)) return true;
         const room = transferStore.getRoom(roomId);
         if (!room) {
           sendRawJson(res, 404, { ok: false, error: "Room not found." }, headers);
@@ -605,11 +795,18 @@ export function createFileTransferRoutes({
       }
 
       if (req.method === "GET" && sub === "items") {
-        if (url.searchParams.get("sync") === "1" && roomId === PERSONAL_TRANSFER_ROOM_ID) {
+        if (!perm.canWrite && roomId !== PERSONAL_TRANSFER_ROOM_ID) {
+          sendRawJson(res, 403, { ok: false, code: "PERMISSION_DENIED", permission: perm.permission, error: "Full permission required." }, headers);
+          return true;
+        }
+        if (perm.canWrite && url.searchParams.get("sync") === "1" && roomId === PERSONAL_TRANSFER_ROOM_ID) {
           const peers = transferCoordinator.listOwnPeerDevices();
           await Promise.allSettled(peers.map((p) => transferCoordinator.syncPersonalFromPeer(p.deviceId)));
         }
-        const items = transferStore.listItems(roomId, { limit: Number(url.searchParams.get("limit")) || 200 });
+        const items = transferStore.listItems(roomId, {
+          redactPaths: !perm.canWrite,
+          limit: Number(url.searchParams.get("limit")) || 200,
+        });
         sendRawJson(res, 200, { ok: true, roomId, items }, headers);
         return true;
       }
@@ -666,6 +863,7 @@ export function createFileTransferRoutes({
             senderDeviceId: "self",
             senderName: String(body.senderName || config?.state?.serverName || "Web").slice(0, 60),
             sha256: body.sha256 || "",
+            clientIp: clientIpKey(req),
           });
           sendRawJson(res, 200, { ok: true, ...init, chunkBytes: TRANSFER_CHUNK_BYTES }, headers);
         } catch (err) {
@@ -684,7 +882,11 @@ export function createFileTransferRoutes({
           const result = await transferStore.writeUploadChunk(uploadId, buf, offset, { roomId });
           sendRawJson(res, 200, { ok: true, ...result }, headers);
         } catch (err) {
-          sendRawJson(res, err?.statusCode || 400, { ok: false, error: err?.message || "Chunk failed." }, headers);
+          sendRawJson(res, err?.statusCode || 400, {
+            ok: false,
+            error: err?.message || "Chunk failed.",
+            ...(err?.expectedOffset !== undefined ? { expectedOffset: err.expectedOffset } : {}),
+          }, headers);
         }
         return true;
       }
@@ -709,20 +911,29 @@ export function createFileTransferRoutes({
 
       const itemMatch = sub.match(/^items\/([^/]+)(?:\/(receive|download|thumb))?$/);
       if (itemMatch) {
-        const itemId = decodeURIComponent(itemMatch[1]);
+        const decItem = safeDecodeUriSegment(itemMatch[1]);
+        if (!decItem.ok) {
+          sendRawJson(res, 400, { ok: false, error: "Invalid URL encoding." }, headers);
+          return true;
+        }
+        const itemId = decItem.value;
         const itemAct = itemMatch[2] || "";
         if (req.method === "DELETE" && !itemAct) {
           if (!requireFullWrite(authState, res)) return true;
-          const ok = transferStore.deleteItem(itemId);
+          const ok = transferStore.deleteItem(itemId, { roomId });
           sendRawJson(res, ok ? 200 : 404, { ok }, headers);
           return true;
         }
         if (req.method === "POST" && itemAct === "receive") {
           if (!requireFullWrite(authState, res)) return true;
           const body = await readJsonBody(req, 16 * 1024).catch(() => ({}));
+          const destPath = String(body?.destPath || "");
+          const saveApproved = verifySaveProof(req, authState, destPath);
           try {
             const result = await transferCoordinator.receiveRoomItem(itemId, {
-              destPath: String(body?.destPath || ""),
+              roomId,
+              destPath,
+              saveApproved,
             });
             sendRawJson(res, 200, result, headers);
           } catch (err) {
@@ -731,28 +942,46 @@ export function createFileTransferRoutes({
           return true;
         }
         if ((req.method === "GET" || req.method === "HEAD") && (itemAct === "download" || itemAct === "thumb")) {
+          if (!perm.canWrite && roomId !== PERSONAL_TRANSFER_ROOM_ID) {
+            sendRawJson(res, 403, { ok: false, code: "PERMISSION_DENIED", permission: perm.permission, error: "Full permission required." }, headers);
+            return true;
+          }
+          const isThumb = itemAct === "thumb";
           try {
-            const opened = await transferStore.openItemReadStream(itemId, {
+            let opened = await transferStore.openItemReadStream(itemId, {
               roomId,
-              rangeHeader: itemAct === "download" ? req.headers.range : "",
+              rangeHeader: isThumb ? "" : req.headers.range,
+              skipStream: req.method === "HEAD" || isThumb,
             });
             if (opened.range?.kind === "unsatisfiable") {
               res.writeHead(416, { ...headers, "Accept-Ranges": "bytes", "Content-Range": `bytes */${opened.totalSize}` });
               res.end();
               return true;
             }
-            const isThumb = itemAct === "thumb";
+            let thumbMime = "";
+            if (isThumb) {
+              thumbMime = await verifyRasterThumb(opened.item, opened.filePath);
+              if (!thumbMime) {
+                sendRawJson(res, 415, { ok: false, error: "Not a valid raster image." }, headers);
+                return true;
+              }
+              if (req.method !== "HEAD") {
+                opened = await transferStore.openItemReadStream(itemId, { roomId, skipStream: false });
+              }
+            }
             const respHeaders = {
               ...headers,
               "X-Content-Type-Options": "nosniff",
               "Content-Security-Policy": "sandbox",
-              "Content-Type": isThumb ? opened.item.mime : "application/octet-stream",
+              "Content-Type": isThumb ? thumbMime : "application/octet-stream",
               "Content-Disposition": isThumb ? "inline" : opened.contentDisposition,
               "Accept-Ranges": "bytes",
               "Content-Length": String(opened.contentLength),
-              ...(opened.range?.kind === "range" ? { "Content-Range": `bytes ${opened.start}-${opened.end}/${opened.totalSize}` } : {}),
+              ...(!isThumb && opened.range?.kind === "range"
+                ? { "Content-Range": `bytes ${opened.start}-${opened.end}/${opened.totalSize}` }
+                : {}),
             };
-            res.writeHead(opened.range?.kind === "range" ? 206 : 200, respHeaders);
+            res.writeHead(!isThumb && opened.range?.kind === "range" ? 206 : 200, respHeaders);
             if (req.method === "HEAD" || !opened.stream) {
               res.end();
               return true;
@@ -808,7 +1037,7 @@ export function createFileTransferRoutes({
 
     // Transfer queue job routes
     if (req.method === "GET" && pathname === "/api/ui/transfer/jobs") {
-      sendRawJson(res, 200, { ok: true, jobs: transferStore.listJobs() }, headers);
+      sendRawJson(res, 200, { ok: true, jobs: transferStore.listJobs({ redactPaths: !perm.canWrite }) }, headers);
       return true;
     }
 
@@ -848,7 +1077,12 @@ export function createFileTransferRoutes({
     const jobMatch = pathname.match(/^\/api\/ui\/transfer\/jobs\/([^/]+)\/(pause|resume|cancel)$/);
     if (req.method === "POST" && jobMatch) {
       if (!requireFullWrite(authState, res)) return true;
-      const jobId = decodeURIComponent(jobMatch[1]);
+      const decJob = safeDecodeUriSegment(jobMatch[1]);
+      if (!decJob.ok) {
+        sendRawJson(res, 400, { ok: false, error: "Invalid URL encoding." }, headers);
+        return true;
+      }
+      const jobId = decJob.value;
       const act = jobMatch[2];
       const ok =
         act === "pause"
@@ -869,13 +1103,10 @@ export function createFileTransferRoutes({
     handlePublicDropPage,
     handlePublicDropApi,
     handleAuthenticatedApi,
+    closeDropRoomConnections,
+    closeAllPublicDropConnections,
     dispose() {
-      for (const set of dropSseClients.values()) {
-        for (const res of set) {
-          try { res.end(); } catch {}
-        }
-      }
-      dropSseClients.clear();
+      closeAllPublicDropConnections("server_dispose");
     },
   };
 }

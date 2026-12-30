@@ -2361,10 +2361,10 @@ export default function App() {
     const pull = async () => {
       try {
         const res = await api.invoke("workbenchApi", { method: "GET", pathname: "/api/ui/transfer/summary" });
-        if (alive && res?.ok && res.data) {
+        if (alive && res?.ok) {
           setTransferSummary({
-            unreadCount: Number(res.data.unreadCount || 0),
-            lastPreview: String(res.data.personal?.lastPreview || ""),
+            unreadCount: Number(res.unreadCount || 0),
+            lastPreview: String(res.personal?.lastPreview || ""),
           });
         }
       } catch {}
@@ -7085,8 +7085,12 @@ export default function App() {
                                 if (res?.ok) {
                                   pushToast(UI_COPY.transfer?.statusSent || "Sent");
                                   setView("file-transfer");
+                                } else {
+                                  pushToast(res?.error || UI_COPY.transfer?.sendFailed || "Failed to send files");
                                 }
-                              } catch {}
+                              } catch (err) {
+                                pushToast(err?.message || UI_COPY.transfer?.sendFailed || "Failed to send files");
+                              }
                             }}
                           />
                           {deviceGroups.map((grp) => (

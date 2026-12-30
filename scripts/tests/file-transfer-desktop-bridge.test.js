@@ -1,0 +1,203 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { RuntimeManager } from "../../desktop/runtime-manager.cjs";
+import { createFileTransferStore } from "../../src/core/file-transfer-store.js";
+import { createFileTransferCoordinator } from "../../src/core/file-transfer-peer.js";
+import { createFileTransferRoutes } from "../../src/ui/file-transfer-routes.js";
+
+function sha256(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+test("desktop workbenchApiRequest whitelists transfer routes, binary chunk uploads, DELETE, and HMAC save proof", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "lmcp-ft-wb-"));
+  const recvDir = path.join(root, "recv");
+  const outsideDir = path.join(root, "outside");
+  const secretDir = path.join(root, ".ssh");
+  const envFile = path.join(root, ".env");
+  const outsideTarget = path.join(outsideDir, "saved.bin");
+  const approvedSecretTarget = path.join(secretDir, "id_rsa");
+  writeFileSync(envFile, "TOP_SECRET=1");
+
+  const secretKey = "test-desktop-secret-key-for-hmac-proof";
+  const uiToken = "test-desktop-ui-token";
+  const config = {
+    state: {
+      port: 0,
+      serverName: "DesktopTest",
+      allowPublicShare: true,
+      readOnly: false,
+      secretKey,
+      allowedRoots: [],
+    },
+  };
+  const store = createFileTransferStore({ config, receiveDir: recvDir });
+  const coord = createFileTransferCoordinator({ config, transferStore: store });
+  const routes = createFileTransferRoutes({
+    config,
+    transferStore: store,
+    transferCoordinator: coord,
+    webrtcMgr: { createPeer: () => { throw new Error("unused"); }, getPeer: () => null },
+    getBrowserIceServers: () => [],
+    sendSsrHtml: (_req, res, html, headers, status = 200) => {
+      res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", ...headers });
+      res.end(html);
+    },
+    getAssetVersion: () => "test",
+    resolveUiAuth: () => ({ authenticated: true, isOwner: true }),
+    resolveStrictLivePermission: () => ({ permission: "owner", canWrite: true }),
+    securityHeaders: { "X-Frame-Options": "DENY" },
+  });
+
+  const server = http.createServer((req, res) => {
+    const auth = String(req.headers.authorization || "");
+    if (auth !== `Bearer ${uiToken}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "Unauthorized" }));
+      return;
+    }
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/api/ui/transfer" || url.pathname.startsWith("/api/ui/transfer/")) {
+      return void routes.handleAuthenticatedApi(req, res, url, { authenticated: true, isOwner: true });
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  config.state.port = port;
+
+  const harness = Object.create(RuntimeManager.prototype);
+  harness.sessionSecret = secretKey;
+  harness.ensureDesktopWorkbench = async () => ({ ready: true, port, uiToken });
+  harness._getLivePeerBackendEndpoint = () => ({ port, secret: secretKey });
+
+  try {
+    // 1. Disallowed paths / methods rejected before HTTP call
+    const badPath = await harness.workbenchApiRequest({ method: "GET", pathname: "/api/ui/transfer/../../etc/passwd" });
+    assert.equal(badPath.ok, false);
+    const badOther = await harness.workbenchApiRequest({ method: "GET", pathname: "/api/ui/transfer2/rooms" });
+    assert.equal(badOther.ok, false);
+    const badMethod = await harness.workbenchApiRequest({ method: "PATCH", pathname: "/api/ui/transfer/rooms" });
+    assert.equal(badMethod.ok, false);
+
+    // 2. Top-level response shape matches desktop renderer expectations (no res.data wrapper)
+    const sumRes = await harness.workbenchApiRequest({ method: "GET", pathname: "/api/ui/transfer/summary" });
+    assert.equal(sumRes.ok, true);
+    assert.equal("data" in sumRes, false);
+    assert.equal(sumRes.personal.roomId, "personal");
+
+    // 3. Create room, fetch QR, revoke with DELETE
+    const createRes = await harness.workbenchApiRequest({
+      method: "POST",
+      pathname: "/api/ui/transfer/rooms",
+      body: { ttlKey: "1h", title: "DesktopQR" },
+    });
+    assert.equal(createRes.ok, true);
+    assert.equal(createRes.room.title, "DesktopQR");
+    assert.ok(createRes.qrSvg.includes("<svg"));
+
+    const qrRes = await harness.workbenchApiRequest({
+      method: "GET",
+      pathname: `/api/ui/transfer/rooms/${encodeURIComponent(createRes.room.roomId)}/qr`,
+    });
+    assert.equal(qrRes.ok, true);
+    assert.ok(qrRes.dropUrl.includes("/drop/"));
+
+    const delRes = await harness.workbenchApiRequest({
+      method: "DELETE",
+      pathname: `/api/ui/transfer/rooms/${encodeURIComponent(createRes.room.roomId)}`,
+    });
+    assert.equal(delRes.ok, true);
+
+    // 4. Chunked base64 binary upload of 300 KB (>256 KB) succeeds cleanly
+    const payload = Buffer.alloc(300 * 1024);
+    for (let i = 0; i < payload.length; i += 1) payload[i] = i % 253;
+    const initRes = await harness.workbenchApiRequest({
+      method: "POST",
+      pathname: "/api/ui/transfer/rooms/personal/items/upload/init",
+      body: { name: "clipboard-shot.bin", size: payload.length, mime: "application/octet-stream" },
+    });
+    assert.equal(initRes.ok, true);
+    assert.ok(initRes.uploadId);
+
+    const chunk1 = payload.subarray(0, 200 * 1024);
+    const chunk2 = payload.subarray(200 * 1024);
+    const c1Res = await harness.workbenchApiRequest({
+      method: "POST",
+      pathname: `/api/ui/transfer/rooms/personal/items/upload/chunk?uploadId=${encodeURIComponent(initRes.uploadId)}&offset=0`,
+      bodyBase64: chunk1.toString("base64"),
+      headers: { "Content-Type": "application/octet-stream", "X-Drop-Offset": "0" },
+    });
+    assert.equal(c1Res.ok, true);
+    assert.equal(c1Res.receivedBytes, chunk1.length);
+
+    // Oversized base64 chunk rejected
+    const tooBig = await harness.workbenchApiRequest({
+      method: "POST",
+      pathname: `/api/ui/transfer/rooms/personal/items/upload/chunk?uploadId=${encodeURIComponent(initRes.uploadId)}&offset=${chunk1.length}`,
+      bodyBase64: "A".repeat(6 * 1024 * 1024 + 4),
+    });
+    assert.equal(tooBig.ok, false);
+    assert.equal(tooBig.status, 413);
+
+    const c2Res = await harness.workbenchApiRequest({
+      method: "POST",
+      pathname: `/api/ui/transfer/rooms/personal/items/upload/chunk?uploadId=${encodeURIComponent(initRes.uploadId)}&offset=${chunk1.length}`,
+      bodyBase64: chunk2.toString("base64"),
+      headers: { "Content-Type": "application/octet-stream", "X-Drop-Offset": String(chunk1.length) },
+    });
+    assert.equal(c2Res.ok, true);
+
+    const doneRes = await harness.workbenchApiRequest({
+      method: "POST",
+      pathname: "/api/ui/transfer/rooms/personal/items/upload/complete",
+      body: { uploadId: initRes.uploadId, sha256: sha256(payload) },
+    });
+    assert.equal(doneRes.ok, true);
+    const itemId = doneRes.item.itemId;
+    assert.equal(sha256(readFileSync(doneRes.item.savedPath)), sha256(payload));
+
+    // 5. Save As outside receiveDir: denied without dialog approval, allowed with HMAC proof, still denied for sensitive paths
+    const deniedOutside = await harness.workbenchApiRequest({
+      method: "POST",
+      pathname: `/api/ui/transfer/rooms/personal/items/${encodeURIComponent(itemId)}/receive`,
+      body: { destPath: outsideTarget },
+    });
+    assert.equal(deniedOutside.ok, false);
+    assert.equal(deniedOutside.status, 403);
+
+    harness.registerApprovedTransferSavePath(outsideTarget);
+    const okOutside = await harness.workbenchApiRequest({
+      method: "POST",
+      pathname: `/api/ui/transfer/rooms/personal/items/${encodeURIComponent(itemId)}/receive`,
+      body: { destPath: outsideTarget },
+    });
+    assert.equal(okOutside.ok, true);
+    assert.equal(sha256(readFileSync(outsideTarget)), sha256(payload));
+
+    harness.registerApprovedTransferSavePath(approvedSecretTarget);
+    const deniedSensitive = await harness.workbenchApiRequest({
+      method: "POST",
+      pathname: `/api/ui/transfer/rooms/personal/items/${encodeURIComponent(itemId)}/receive`,
+      body: { destPath: approvedSecretTarget },
+    });
+    assert.equal(deniedSensitive.ok, false);
+    assert.equal(deniedSensitive.status, 403);
+
+    // Confirm receiveDir inside root stays untouched & valid
+    assert.equal(realpathSync.native(store.getReceiveDir()).toLowerCase().includes("recv"), true);
+  } finally {
+    routes.dispose();
+    store.dispose();
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+    rmSync(root, { recursive: true, force: true });
+  }
+});

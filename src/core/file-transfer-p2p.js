@@ -54,6 +54,8 @@ export function createScopedDropP2pHandler({
   chunkBytes = TRANSFER_CHUNK_BYTES,
   highWaterBytes = DEFAULT_BUFFERED_HIGH_WATER,
   lowWaterBytes = DEFAULT_BUFFERED_LOW_THRESHOLD,
+  isAccessAllowed = () => true,
+  clientIp = "",
 } = {}) {
   let activePullAbort = null;
   let activeUploadId = "";
@@ -71,7 +73,19 @@ export function createScopedDropP2pHandler({
     }
   }
 
+  function checkAllowed(channel, errType) {
+    if (isAccessAllowed()) return true;
+    abortActive();
+    sendJson(channel, {
+      type: errType,
+      code: "ROOM_UNAVAILABLE",
+      message: "Room closed or public sharing disabled.",
+    });
+    return false;
+  }
+
   async function handlePullRequest(channel, msg) {
+    if (!checkAllowed(channel, "file_pull_err")) return;
     if (activePullAbort) {
       activePullAbort.abort();
       activePullAbort = null;
@@ -124,10 +138,12 @@ export function createScopedDropP2pHandler({
     try {
       for await (const rawChunk of opened.stream) {
         if (ac.signal.aborted || !isOpen(channel)) return;
+        if (!checkAllowed(channel, "file_pull_err")) return;
         const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
         let pos = 0;
         while (pos < buf.length) {
           if (ac.signal.aborted || !isOpen(channel)) return;
+          if (!checkAllowed(channel, "file_pull_err")) return;
           if (bufferedBytes(channel) >= highWaterBytes) {
             const drained = await waitForChannelDrain(channel, lowWaterBytes);
             if (!drained || ac.signal.aborted || !isOpen(channel)) return;
@@ -140,6 +156,7 @@ export function createScopedDropP2pHandler({
           pos += slice.length;
         }
       }
+      if (!checkAllowed(channel, "file_pull_err")) return;
       sendJson(channel, { type: "file_pull_done", itemId: opened.item.itemId, totalSent: cursor - startOffset });
     } catch (err) {
       if (!ac.signal.aborted) {
@@ -157,6 +174,7 @@ export function createScopedDropP2pHandler({
 
     if (isBinary) {
       if (!activeUploadId) return;
+      if (!checkAllowed(channel, "file_push_err")) return;
       try {
         const frame = decodeFileChunkFrame(data);
         const res = await transferStore.writeUploadChunk(activeUploadId, frame.payload, frame.offset, { roomId });
@@ -202,6 +220,7 @@ export function createScopedDropP2pHandler({
       return;
     }
     if (msg.type === "file_push_init") {
+      if (!checkAllowed(channel, "file_push_err")) return;
       if (activeUploadId) {
         void transferStore.abortUpload(activeUploadId);
         activeUploadId = "";
@@ -213,6 +232,8 @@ export function createScopedDropP2pHandler({
           mime: msg.mime || "",
           senderName: msg.senderName || "Guest",
           sha256: msg.sha256 || "",
+          clientIp,
+          isPublicDrop: true,
         });
         activeUploadId = init.uploadId;
         activeUploadOffset = 0;
@@ -232,6 +253,7 @@ export function createScopedDropP2pHandler({
       return;
     }
     if (msg.type === "file_push_done") {
+      if (!checkAllowed(channel, "file_push_err")) return;
       if (!activeUploadId) return;
       const doneId = activeUploadId;
       activeUploadId = "";
