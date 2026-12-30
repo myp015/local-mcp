@@ -5,7 +5,16 @@ import { mkdir, writeFile, utimes } from "node:fs/promises";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { createAgentHub, markTaskResultUnverified } from "../../src/agents/hub.js";
-import { createDesktopDispatch, readDesktopLatestTurn, wakeVSCodeCodexThread } from "../../src/agents/providers/codex-desktop.js";
+import {
+  createDesktopDispatch,
+  extractPromptNeedles,
+  findQueuedSteerButton,
+  readDesktopFollowUpMode,
+  readDesktopLatestTurn,
+  readDesktopQueuePosition,
+  steerQueuedCodexDesktopMessage,
+  wakeVSCodeCodexThread,
+} from "../../src/agents/providers/codex-desktop.js";
 import { resolveSessionControlCapabilities } from "../../src/agents/session-control.js";
 import { createRuntimeConfig } from "../../src/core/config.js";
 import { createSessionController } from "../../src/ui/sessions/controller.js";
@@ -622,4 +631,266 @@ test("Completion racing queue cleanup is kept as completed, never mislabeled uns
     assert.equal(result.status, "completed");
     assert.equal(result.result.summary, "real reply");
   }
+});
+
+test("readDesktopFollowUpMode reads config.toml (ignoring comments) and falls back to global state", async t => {
+  const home = await temporary(t);
+  assert.equal(readDesktopFollowUpMode(home), "");
+
+  await writeFile(path.join(home, ".codex-global-state.json"), JSON.stringify({
+    "electron-initial-follow-up-queue-mode": "steer",
+  }));
+  assert.equal(readDesktopFollowUpMode(home), "steer");
+
+  await writeFile(path.join(home, "config.toml"), [
+    "# followUpQueueMode = \"steer\"",
+    "model = \"gpt-5\"",
+    "followUpQueueMode = \"queue\"",
+  ].join("\n"));
+  assert.equal(readDesktopFollowUpMode(home), "queue");
+
+  await writeFile(path.join(home, "config.toml"), "followUpQueueMode = \"steer\"\n");
+  assert.equal(readDesktopFollowUpMode(home), "steer");
+});
+
+test("readDesktopQueuePosition returns exact 1-based position by queueId or clientId", async t => {
+  const home = await temporary(t);
+  const dbPath = path.join(home, "queue_1.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE queued_items (
+      id TEXT PRIMARY KEY NOT NULL,
+      thread_id TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      queue_order INTEGER NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
+  `);
+  const insert = db.prepare(
+    "INSERT INTO queued_items (id, thread_id, payload_json, queue_order, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)"
+  );
+  insert.run("q-1", threadId, JSON.stringify({ UserInput: { client_id: "c-1" } }), 0, 100, 100);
+  insert.run("q-2", threadId, JSON.stringify({ UserInput: { client_id: "c-2" } }), 1, 200, 200);
+  insert.run("q-other", "22222222-2222-2222-2222-222222222222", JSON.stringify({ UserInput: { client_id: "c-other" } }), 0, 150, 150);
+  db.close();
+
+  assert.deepEqual(readDesktopQueuePosition(home, threadId, "q-2", ""), { present: true, position: 2, total: 2 });
+  assert.deepEqual(readDesktopQueuePosition(home, threadId, "", "c-1"), { present: true, position: 1, total: 2 });
+  assert.deepEqual(readDesktopQueuePosition(home, threadId, "q-missing", "c-missing"), { present: false, position: 0, total: 2 });
+});
+
+test("findQueuedSteerButton matches localized rows safely and never clicks standalone composer buttons", () => {
+  const standaloneComposer = [
+    { role: "Button", name: "引导", element_token: "tok-composer", frame: { x: 900, y: 1200, w: 60, h: 32 } },
+  ];
+  assert.equal(findQueuedSteerButton(standaloneComposer, { promptNeedles: ["hello"], requirePromptMatch: false }), null);
+
+  const zhElements = [
+    { role: "Text", name: "[Task tsk_abc12345] first queued", frame: { x: 600, y: 900, w: 300, h: 24 } },
+    { role: "Button", name: "引导", element_token: "tok-zh-1", frame: { x: 920, y: 900, w: 50, h: 28 } },
+    { role: "Button", name: "删除队列中第 1 条消息", element_token: "tok-del-1", frame: { x: 980, y: 900, w: 28, h: 28 } },
+    { role: "Text", name: "[Task tsk_xyz98765] second queued", frame: { x: 600, y: 960, w: 300, h: 24 } },
+    { role: "Button", name: "引导", element_token: "tok-zh-2", frame: { x: 920, y: 960, w: 50, h: 28 } },
+    { role: "Button", name: "删除队列中第 2 条消息", element_token: "tok-del-2", frame: { x: 980, y: 960, w: 28, h: 28 } },
+  ];
+  const needles = extractPromptNeedles("[Task tsk_xyz98765 | from: user]\nsecond queued");
+  assert.equal(needles[0], "tsk_xyz98765");
+  const matchedZh = findQueuedSteerButton(zhElements, { promptNeedles: needles, queuePosition: 2, queueCount: 2, requirePromptMatch: true });
+  assert.equal(matchedZh?.button?.element_token, "tok-zh-2");
+  assert.equal(matchedZh?.matchedBy, "prompt_and_position");
+  assert.equal(findQueuedSteerButton(zhElements, { promptNeedles: ["unmatched_thread_token"], requirePromptMatch: true }), null);
+
+  const enElements = [
+    { role: "Text", name: "alpha follow-up", frame: { x: 500, y: 800, w: 220, h: 24 } },
+    { role: "Button", name: "Steer", element_token: "tok-en-1", frame: { x: 760, y: 800, w: 54, h: 28 } },
+    { role: "Button", name: "Delete queued message 1", element_token: "tok-en-del-1", frame: { x: 824, y: 800, w: 28, h: 28 } },
+  ];
+  assert.equal(findQueuedSteerButton(enElements, { promptNeedles: ["alpha follow-up"], queuePosition: 1, requirePromptMatch: true })?.button?.element_token, "tok-en-1");
+
+  const jaElements = [
+    { role: "Text", name: "beta request", frame: { x: 500, y: 800, w: 220, h: 24 } },
+    { role: "Button", name: "今すぐ反映", element_token: "tok-ja-1", frame: { x: 760, y: 800, w: 60, h: 28 } },
+    { role: "Button", name: "送信待ちの1番目のメッセージを削除", element_token: "tok-ja-del-1", frame: { x: 830, y: 800, w: 28, h: 28 } },
+  ];
+  assert.equal(findQueuedSteerButton(jaElements, { promptNeedles: ["beta request"], queuePosition: 1, requirePromptMatch: true })?.button?.element_token, "tok-ja-1");
+});
+
+test("steerQueuedCodexDesktopMessage promotes in background without navigating when row matches", async () => {
+  const calls = [];
+  let opened = 0;
+  let removed = false;
+  const mockCua = {
+    async callTool(name, args) {
+      calls.push({ name, args });
+      if (name === "list_windows") {
+        return { structuredContent: { windows: [
+          { pid: 100, window_id: 1, app_name: "ChatGPT.exe", title: "ChatGPT", minimized: false, z_index: 4, is_on_screen: true, bounds: { x: 0, y: 0, width: 1200, height: 900 } },
+          { pid: 200, window_id: 2, app_name: "Code.exe", title: "VS Code", minimized: false, z_index: 10, is_on_screen: true, bounds: { x: 0, y: 0, width: 1200, height: 900 } },
+        ] } };
+      }
+      if (name === "get_window_state") {
+        return { structuredContent: { elements: [
+          { role: "Text", name: "tsk_bg123456 steer me", frame: { x: 400, y: 700, w: 300, h: 24 } },
+          { role: "Button", name: "引导", element_token: "tok-bg", frame: { x: 760, y: 700, w: 50, h: 28 } },
+          { role: "Button", name: "删除队列中第 1 条消息", element_token: "tok-del", frame: { x: 820, y: 700, w: 28, h: 28 } },
+        ] } };
+      }
+      if (name === "click") {
+        assert.equal(args.delivery_mode, "background");
+        removed = true;
+        return { isError: false };
+      }
+      return { isError: false };
+    },
+  };
+  const res = await steerQueuedCodexDesktopMessage({
+    threadId, clientId: "c-1", queueId: "q-1", prompt: "[Task tsk_bg123456] steer me",
+    home: os.homedir(), platform: "win32", config: {}, cuaClient: mockCua,
+    openThread: async () => { opened++; },
+    readTurn: () => null,
+    readQueuePos: () => removed ? { present: false, position: 0, total: 0 } : { present: true, position: 1, total: 1 },
+    waitFn: async () => {},
+    autoRestoreFocus: true,
+  });
+  assert.equal(res.steered, true);
+  assert.equal(res.steerStrategy, "codex_desktop_ui_steer");
+  assert.equal(opened, 0);
+  assert.equal(calls.some(c => c.name === "bring_to_front"), false);
+});
+
+test("steerQueuedCodexDesktopMessage navigates, retries foreground once, and restores focus", async () => {
+  const calls = [];
+  let opened = 0;
+  let removed = false;
+  let clicks = 0;
+  const mockCua = {
+    async callTool(name, args) {
+      calls.push({ name, args });
+      if (name === "list_windows") {
+        return { structuredContent: { windows: [
+          { pid: 100, window_id: 1, app_name: "ChatGPT.exe", title: "ChatGPT", minimized: false, z_index: 4, is_on_screen: true, bounds: { x: 0, y: 0, width: 1200, height: 900 } },
+          { pid: 200, window_id: 2, app_name: "Code.exe", title: "VS Code", minimized: false, z_index: 10, is_on_screen: true, bounds: { x: 0, y: 0, width: 1200, height: 900 } },
+        ] } };
+      }
+      if (name === "get_window_state") {
+        if (opened === 0) return { structuredContent: { elements: [] } };
+        return { structuredContent: { elements: [
+          { role: "Button", name: "Steer", element_token: "tok-nav", frame: { x: 760, y: 700, w: 50, h: 28 } },
+          { role: "Button", name: "Delete queued message 2", element_token: "tok-del-2", frame: { x: 820, y: 700, w: 28, h: 28 } },
+        ] } };
+      }
+      if (name === "click") {
+        clicks++;
+        if (args.delivery_mode === "foreground") removed = true;
+        return { isError: false };
+      }
+      return { isError: false };
+    },
+  };
+  const res = await steerQueuedCodexDesktopMessage({
+    threadId, clientId: "c-2", queueId: "q-2", prompt: "nav steer",
+    home: os.homedir(), platform: "win32", config: {}, cuaClient: mockCua,
+    openThread: async (id) => { assert.equal(id, threadId); opened++; },
+    readTurn: () => null,
+    readQueuePos: () => removed ? { present: false, position: 0, total: 1 } : { present: true, position: 2, total: 2 },
+    waitFn: async () => {},
+    autoRestoreFocus: true,
+  });
+  assert.equal(res.steered, true);
+  assert.equal(opened, 1);
+  assert.equal(clicks, 2);
+  const restoreCall = calls.find(c => c.name === "bring_to_front");
+  assert.deepEqual(restoreCall?.args, { pid: 200, window_id: 2 });
+
+  const missingWin = await steerQueuedCodexDesktopMessage({
+    threadId, clientId: "c-3", prompt: "no window", home: os.homedir(), platform: "win32", config: {},
+    cuaClient: { callTool: async () => ({ structuredContent: { windows: [] } }) },
+    readTurn: () => null, readQueuePos: () => ({ present: true, position: 1, total: 1 }), waitFn: async () => {},
+  });
+  assert.equal(missingWin.steered, false);
+  assert.equal(missingWin.reason, "window_not_found");
+});
+
+test("createDesktopDispatch promotes steer per followUpQueueMode and deliveryMode while keeping reply tracking", async t => {
+  const dir = await temporary(t);
+  let followUpMode = "steer";
+  let latest = { id: "active-turn", status: "inProgress" };
+  let turn = null;
+  let steerCalls = 0;
+  let queueSeq = 0;
+  const desktop = createDesktopDispatch({
+    platform: "win32", homeDir: os.homedir(), env: {}, findBin: () => "unused",
+    online: async () => true, wake: async () => {},
+    read: () => turn,
+    readLatest: () => latest,
+    readFollowUpMode: () => followUpMode,
+    readQueuePosition: () => ({ present: true, position: 1, total: 1 }),
+    settleDelayMs: 0,
+    steerQueued: async () => { steerCalls++; return { steered: true, steerStrategy: "codex_desktop_ui_steer" }; },
+    server: async (_options, fn) => fn({
+      request: async (method, params) => {
+        if (method === "thread/queue/add") {
+          if (!params.threadId) throw Object.assign(new Error("missing field `threadId`"), { code: -32602 });
+          return { queuedSubmission: { id: `q-${++queueSeq}`, clientUserMessageId: params.clientUserMessageId } };
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    }),
+  });
+  const provider = {
+    probe: () => ({ engine: "codex", available: true, supportsPush: true, transport: "codex_app_server" }),
+    prefersDesktopSteer: () => desktop.prefersSteer(),
+    getSessionStatus: async () => ({ busy: false }),
+    pushMessage: async ({ targetId, message, ...rest }) => desktop.pushExisting({ threadId: targetId, prompt: message, ...rest }),
+    inspect: desktop.inspect,
+    cancel: desktop.cancel,
+  };
+  const hub = createAgentHub({ baseDir: path.join(dir, "hub"), homeDir: dir, defaultCwd: dir, providers: new Map([["codex", provider]]) });
+  t.after(() => hub.close());
+
+  // 1. auto + followUpQueueMode="steer" + inProgress -> promotes and still tracks final reply
+  const first = await hub.notifyOrInbox({ action: "send", to_agent: `codex:${threadId}`, message: "auto steer", delivery_mode: "auto" });
+  assert.equal(first.steered, true);
+  assert.equal(first.steerStrategy, "codex_desktop_ui_steer");
+  assert.equal(first.task.status, "working");
+  assert.equal(steerCalls, 1);
+
+  // 2. Consecutive 2nd auto notify passes through to desktop steer instead of waiting in hub queue
+  const second = await hub.notifyOrInbox({ action: "send", to_agent: `codex:${threadId}`, message: "second auto steer", delivery_mode: "auto" });
+  assert.equal(second.delivery, "push");
+  assert.equal(second.steered, true);
+  assert.equal(steerCalls, 2);
+
+  // 3. Explicit delivery_mode="queue" stays queued even when followUpQueueMode="steer"
+  const queuedExplicit = await desktop.pushExisting({ threadId, cwd: dir, prompt: "stay queued", deliveryMode: "queue" });
+  assert.equal(queuedExplicit.queued, true);
+  assert.equal(queuedExplicit.steered, undefined);
+  assert.equal(steerCalls, 2);
+
+  // 4. auto + followUpQueueMode="queue" stays queued
+  followUpMode = "queue";
+  const autoQueue = await desktop.pushExisting({ threadId, cwd: dir, prompt: "auto queue", deliveryMode: "auto" });
+  assert.equal(autoQueue.queued, true);
+  assert.equal(autoQueue.steered, undefined);
+  assert.equal(steerCalls, 2);
+
+  // 5. Explicit delivery_mode="steer" overrides followUpQueueMode="queue"
+  const steerExplicit = await desktop.pushExisting({ threadId, cwd: dir, prompt: "force steer", deliveryMode: "steer" });
+  assert.equal(steerExplicit.steered, true);
+  assert.equal(steerExplicit.queued, false);
+  assert.equal(steerCalls, 3);
+
+  // 6. Idle thread skips UI steer promotion
+  latest = { id: "done-turn", status: "completed" };
+  const idleRes = await desktop.pushExisting({ threadId, cwd: dir, prompt: "idle send", deliveryMode: "steer" });
+  assert.equal(idleRes.queued, true);
+  assert.equal(idleRes.steered, undefined);
+  assert.equal(steerCalls, 3);
+
+  // 7. Final reply tracking still completes via readDesktopTurn
+  turn = { id: "active-turn", status: "completed", text: "STEERED_REPLY_OK" };
+  const finalResult = await hub.getOrUpdateResult({ task_id: first.task.taskId });
+  assert.equal(finalResult.task.status, "completed");
+  assert.equal(finalResult.task.result.summary, "STEERED_REPLY_OK");
 });

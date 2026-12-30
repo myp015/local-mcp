@@ -1612,9 +1612,25 @@ export class AgentHub {
     return matched;
   }
 
-  _isNativeQueueEligible({ engine = "", sessionId = "", probe = null, headless = false, activeTasks = [], deliveryMode = "auto" } = {}) {
-    if (headless || activeTasks.some((t) => t.transport === "codex_desktop_wake")) return false;
+  _isNativeQueueEligible({ engine = "", sessionId = "", probe = null, headless = false, activeTasks = [], deliveryMode = "auto", provider = null } = {}) {
     const mode = String(deliveryMode || "auto").trim().toLowerCase();
+    const hasDesktopWake = activeTasks.some((t) => t.transport === "codex_desktop_wake");
+    if (headless) return false;
+    if (hasDesktopWake) {
+      return Boolean(
+        engine === "codex" &&
+          mode === "auto" &&
+          provider?.prefersDesktopSteer?.() &&
+          !activeTasks.some(
+            (t) =>
+              Boolean(t.pid) ||
+              t.status === "input_required" ||
+              t.status === "queued" ||
+              t.transport === "codex_exec" ||
+              t.transport === "codex_exec_resume"
+          )
+      );
+    }
     const isPersistentRpcTransport =
       (engine === "codex" && probe?.transport === "codex_app_server") ||
       (engine === "pi" && probe?.transport === "pi_rpc") ||
@@ -3292,6 +3308,7 @@ export class AgentHub {
         headless: Boolean(headless),
         activeTasks: blockingTasks,
         deliveryMode: effectiveDeliveryMode,
+        provider,
       });
 
       const isBusy = liveState.isBusy;
@@ -5170,6 +5187,7 @@ export class AgentHub {
           headless: false,
           activeTasks: blockingTasks,
           deliveryMode: "queue",
+          provider,
         });
         if (!nativeQ) {
           handledBySteerOrQueue = enqueueNotifyFallback({
@@ -5188,6 +5206,7 @@ export class AgentHub {
             headless: false,
             activeTasks: blockingTasks,
             deliveryMode: "auto",
+            provider,
           });
         if (liveState.acpBusy || hasCollidingCli) {
           handledBySteerOrQueue = enqueueNotifyFallback({

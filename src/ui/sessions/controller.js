@@ -2600,7 +2600,10 @@ export function createSessionController({
       if (!config.state.allowAgents) {
         throw new Error("电脑端已关闭「智能体调度」权限");
       }
-      if (!wantInterrupt && !isAcpSession && !sessionSteerSupported) {
+      const allowDesktopSteerAttempt = Boolean(
+        effectiveSession.engine === "codex" && effectiveSession.transport === "codex_desktop_wake"
+      );
+      if (!wantInterrupt && !isAcpSession && !sessionSteerSupported && !allowDesktopSteerAttempt) {
         if (!noQueueFallback && !cleanDeliveryMode && !steer && supportsLiveConcurrentPush) {
           const dispatchedRes = await dispatchFollowUpNow(effectiveSession, cleanPrompt, { model, effort, mode: resolvedMode, botContext });
           return {

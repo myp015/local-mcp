@@ -1,7 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import {
+  getCuaClient,
+  isCuaDriverAvailable,
+  pickTopmostUserWindow,
+  shouldAutoRestoreCuaFocus,
+} from "../../tools/desktop-cua.js";
+import { listAllDesktopWindows, matchDesktopWindow } from "../cua-push.js";
 import { isResultVerificationOnlyTask, sanitizeSensitiveText } from "../store.js";
 import { isUuid } from "./bin-resolve.js";
 import { execCliCommand } from "./cli-runner.js";
@@ -47,6 +55,16 @@ async function vscodeCodexRunning(platform) {
 export async function wakeDesktopThread(threadId, platform, config) {
   if (!isUuid(threadId)) throw new Error("Invalid Codex thread id");
   const target = "codex://threads/wake/" + threadId;
+  if (platform === "darwin") return execCliCommand("/usr/bin/open", ["-g", target]);
+  if (platform !== "win32") throw new Error("Unsupported desktop platform");
+  const { openWin32TargetBackground } = await import("../../tools/window-capture.js");
+  const { runPowerShell } = await import("../../tools/system.js");
+  return openWin32TargetBackground({ target, isUrl: true, config, runPowerShellFn: runPowerShell });
+}
+
+export async function openDesktopThread(threadId, platform, config) {
+  if (!isUuid(threadId)) throw new Error("Invalid Codex thread id");
+  const target = "codex://threads/" + threadId;
   if (platform === "darwin") return execCliCommand("/usr/bin/open", ["-g", target]);
   if (platform !== "win32") throw new Error("Unsupported desktop platform");
   const { openWin32TargetBackground } = await import("../../tools/window-capture.js");
@@ -140,17 +158,497 @@ function failure(message) {
   return { status: "failed", statusMessage, error: { code: -32000, message: statusMessage } };
 }
 
+const CODEX_STEER_BUTTON_RE = /^(?:steer|引导|引導|今すぐ反映|현재 작업 조정|steuern|redirigir|r[eé]orienter|orienter|redirecionar|orientar)$/i;
+const CODEX_DELETE_QUEUED_POS_RES = [
+  /delete\s+queued\s+message\s+(\d+)/i,
+  /删除队列中第\s*(\d+)\s*条消息/,
+  /刪除佇列中的第\s*(\d+)\s*則訊息/,
+  /送信待ちの\s*(\d+)\s*番目のメッセージを削除/,
+  /대기열의\s*(\d+)\s*번째\s*메시지\s*삭제/,
+  /nachricht\s+(\d+)\s+in\s+der\s+warteschlange\s+l[öo]schen/i,
+  /eliminar\s+el\s+mensaje\s+(\d+)\s+de\s+la\s+cola/i,
+  /supprimer\s+le\s+message\s+(?:n[°o]\s*)?(\d+)\s+en\s+file/i,
+  /excluir\s+mensagem\s+(\d+)\s+da\s+fila/i,
+  /eliminar\s+a\s+mensagem\s+(\d+)\s+da\s+fila/i,
+];
+const CODEX_UIA_STEER_BASE_QUERY = [
+  "steer",
+  "引导",
+  "引導",
+  "今すぐ反映",
+  "현재 작업 조정",
+  "steuern",
+  "redirigir",
+  "réorienter",
+  "orienter",
+  "redirecionar",
+  "orientar",
+  "delete queued message",
+  "删除队列中第",
+  "刪除佇列中的第",
+  "送信待ちの",
+  "대기열의",
+  "warteschlange",
+  "de la cola",
+  "en file",
+  "da fila",
+].join("|");
+
+function escapeRegExp(text) {
+  return String(text || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function getElementLabel(el) {
+  return String(el?.name || el?.title || el?.label || "").trim();
+}
+
+function getElementText(el) {
+  return String(el?.name || el?.title || el?.label || el?.value || "").trim();
+}
+
+function getElementCenter(el) {
+  const f = el?.frame || el?.bounds || null;
+  if (!f) return null;
+  const x = Number(f.x);
+  const y = Number(f.y);
+  const w = Number(f.w ?? f.width ?? 0);
+  const h = Number(f.h ?? f.height ?? 0);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const nw = Number.isFinite(w) ? w : 0;
+  const nh = Number.isFinite(h) ? h : 0;
+  return { x, y, w: nw, h: nh, cx: x + nw / 2, cy: y + nh / 2 };
+}
+
+function extractDeleteQueuePosition(label) {
+  const text = String(label || "").trim();
+  if (!text) return 0;
+  for (const re of CODEX_DELETE_QUEUED_POS_RES) {
+    const m = re.exec(text);
+    if (m && m[1]) {
+      const pos = Number.parseInt(m[1], 10);
+      if (Number.isInteger(pos) && pos > 0) return pos;
+    }
+  }
+  return 0;
+}
+
+function matchesPromptNeedle(text, needle) {
+  if (!text || !needle) return false;
+  if (/^[\x20-\x7e]+$/.test(needle)) {
+    return text.toLowerCase().includes(needle.toLowerCase());
+  }
+  return text.includes(needle);
+}
+
+export function readDesktopFollowUpMode(home) {
+  if (!home) return "";
+  try {
+    const configPath = path.join(home, "config.toml");
+    if (existsSync(configPath)) {
+      const raw = readFileSync(configPath, "utf8");
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        const m = /^\s*followUpQueueMode\s*=\s*["'](steer|queue)["']/i.exec(trimmed);
+        if (m && m[1]) {
+          return m[1].toLowerCase();
+        }
+      }
+    }
+  } catch {
+    // Ignore config read errors and try global state fallback.
+  }
+  try {
+    const statePath = path.join(home, ".codex-global-state.json");
+    if (existsSync(statePath)) {
+      const parsed = JSON.parse(readFileSync(statePath, "utf8"));
+      const mode = String(parsed?.["electron-initial-follow-up-queue-mode"] || "").trim().toLowerCase();
+      if (mode === "steer" || mode === "queue") return mode;
+    }
+  } catch {
+    // Ignore global state read errors.
+  }
+  return "";
+}
+
+export function readDesktopQueuePosition(home, threadId, queueId = "", clientId = "") {
+  if (!home || !threadId) return { present: false, position: 0, total: 0 };
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+  const dbPath = path.join(home, "queue_1.sqlite");
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const rows = db.prepare(
+      "SELECT id, payload_json FROM queued_items WHERE thread_id=? ORDER BY queue_order ASC, created_at_ms ASC"
+    ).all(threadId);
+    let idx = -1;
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (queueId && row.id === queueId) {
+        idx = i;
+        break;
+      }
+      if (clientId && row.payload_json) {
+        try {
+          const payload = JSON.parse(row.payload_json);
+          if (payload?.UserInput?.client_id === clientId) {
+            idx = i;
+            break;
+          }
+        } catch {
+          // Skip malformed payload row.
+        }
+      }
+    }
+    return {
+      present: idx >= 0,
+      position: idx >= 0 ? idx + 1 : 0,
+      total: rows.length,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export function extractPromptNeedles(prompt) {
+  const raw = String(prompt || "").trim();
+  if (!raw) return [];
+  const needles = [];
+  const add = (value) => {
+    const clean = String(value || "").trim().slice(0, 24).trim();
+    if (clean.length < 4) return;
+    if (!needles.includes(clean)) needles.push(clean);
+  };
+  const taskToken = /\btsk_[a-z0-9]{6,}\b/i.exec(raw);
+  if (taskToken) add(taskToken[0]);
+  const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length > 0) {
+    add(lines[0]);
+    if (lines[0].startsWith("[Task ")) {
+      const bodyLine = lines.find((line) => !line.startsWith("[Task ") && !line.startsWith("[/Task]"));
+      if (bodyLine) add(bodyLine);
+    }
+  }
+  return needles.slice(0, 3);
+}
+
+export function findQueuedSteerButton(
+  elements = [],
+  { promptNeedles = [], queuePosition = 0, queueCount = 0, windowBounds = null, requirePromptMatch = true } = {}
+) {
+  void windowBounds;
+  const list = Array.isArray(elements) ? elements : [];
+  const steerButtons = [];
+  const deleteButtons = [];
+
+  for (const el of list) {
+    const role = String(el?.role || el?.control_type || "").toLowerCase();
+    if (!/button|axbutton/.test(role)) continue;
+    const label = getElementLabel(el);
+    if (!label) continue;
+    const pos = getElementCenter(el);
+    if (!pos) continue;
+    if (el?.disabled !== true && el?.enabled !== false && el?.element_token && CODEX_STEER_BUTTON_RE.test(label)) {
+      steerButtons.push({ el, pos, label });
+      continue;
+    }
+    const delPos = extractDeleteQueuePosition(label);
+    if (delPos > 0) {
+      deleteButtons.push({ el, pos, position: delPos });
+    }
+  }
+
+  const paired = [];
+  for (const sb of steerButtons) {
+    let best = null;
+    let bestDy = Infinity;
+    let bestDx = Infinity;
+    for (const db of deleteButtons) {
+      const dy = Math.abs(sb.pos.cy - db.pos.cy);
+      if (dy > 28) continue;
+      if (sb.pos.cx > db.pos.cx + 12) continue;
+      const dx = Math.max(0, db.pos.cx - sb.pos.cx);
+      if (dy < bestDy || (dy === bestDy && dx < bestDx)) {
+        best = db;
+        bestDy = dy;
+        bestDx = dx;
+      }
+    }
+    if (best) {
+      paired.push({ steerBtn: sb.el, steerPos: sb.pos, deleteBtn: best.el, position: best.position });
+    }
+  }
+
+  if (paired.length === 0) return null;
+
+  const needles = Array.isArray(promptNeedles) ? promptNeedles.filter(Boolean) : [];
+  const promptMatchedEls = needles.length > 0
+    ? list.filter((el) => {
+        const text = getElementText(el);
+        return text && needles.some((needle) => matchesPromptNeedle(text, needle));
+      })
+    : [];
+
+  const annotated = paired.map((item) => {
+    const rowHasPrompt = promptMatchedEls.some((el) => {
+      const p = getElementCenter(el);
+      return p && Math.abs(p.cy - item.steerPos.cy) <= 40;
+    });
+    return { ...item, rowHasPrompt };
+  });
+
+  if (queuePosition > 0) {
+    const exact = annotated.find((item) => item.rowHasPrompt && item.position === queuePosition);
+    if (exact) return { button: exact.steerBtn, position: exact.position, matchedBy: "prompt_and_position" };
+  }
+  const byPrompt = annotated.find((item) => item.rowHasPrompt);
+  if (byPrompt) return { button: byPrompt.steerBtn, position: byPrompt.position, matchedBy: "prompt_row" };
+
+  if (requirePromptMatch) return null;
+
+  if (queuePosition > 0) {
+    const byPos = annotated.find((item) => item.position === queuePosition);
+    if (byPos) return { button: byPos.steerBtn, position: byPos.position, matchedBy: "position" };
+  }
+  if (queueCount === 1 && annotated.length === 1) {
+    return { button: annotated[0].steerBtn, position: annotated[0].position, matchedBy: "single_queued_item" };
+  }
+  return null;
+}
+
+function extractElementsFromCuaResult(raw) {
+  if (Array.isArray(raw?.structuredContent?.elements)) {
+    return raw.structuredContent.elements;
+  }
+  const textPart = Array.isArray(raw?.content)
+    ? raw.content.find((item) => item?.type === "text" && typeof item.text === "string")
+    : null;
+  if (textPart?.text) {
+    try {
+      const parsed = JSON.parse(textPart.text);
+      if (Array.isArray(parsed?.elements)) return parsed.elements;
+    } catch {
+      // Non-JSON text payload.
+    }
+  }
+  return [];
+}
+
+export async function steerQueuedCodexDesktopMessage({
+  threadId,
+  clientId,
+  queueId = "",
+  prompt = "",
+  home,
+  platform = process.platform,
+  config,
+  cuaClient,
+  openThread = openDesktopThread,
+  readTurn = readDesktopTurn,
+  readQueuePos = readDesktopQueuePosition,
+  waitFn,
+  autoRestoreFocus,
+} = {}) {
+  const sleep = typeof waitFn === "function" ? waitFn : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  if (!cuaClient && !isCuaDriverAvailable()) {
+    return { steered: false, reason: "cua_unavailable" };
+  }
+  const client = cuaClient || getCuaClient();
+  const windows = await listAllDesktopWindows({ cuaClient: client, force: true });
+  let win = matchDesktopWindow("codex", windows, {});
+  if (!win) {
+    return { steered: false, reason: "window_not_found" };
+  }
+  const topWin = pickTopmostUserWindow(windows);
+  const priorTopWin =
+    topWin && Number(topWin.window_id) !== Number(win.window_id) ? topWin : null;
+  const shouldRestore = autoRestoreFocus ?? shouldAutoRestoreCuaFocus();
+  const promptNeedles = extractPromptNeedles(prompt);
+  const queryParts = [CODEX_UIA_STEER_BASE_QUERY, ...promptNeedles.map((n) => escapeRegExp(n))];
+  const query = queryParts.join("|");
+
+  const isClaimedOrConsumed = () => {
+    try {
+      if (readTurn(home, threadId, clientId)) {
+        return { done: true, claimed: true, position: 0, total: 0 };
+      }
+    } catch {
+      // Ignore transient history read errors.
+    }
+    try {
+      const q = readQueuePos(home, threadId, queueId, clientId);
+      if (q && q.present === false) {
+        return { done: true, claimed: false, position: 0, total: 0 };
+      }
+      return { done: false, claimed: false, position: Number(q?.position || 0), total: Number(q?.total || 0) };
+    } catch {
+      return { done: false, claimed: false, position: 0, total: 0 };
+    }
+  };
+
+  const queryWindowElements = async (targetWin) => {
+    const raw = await client.callTool(
+      "get_window_state",
+      {
+        pid: targetWin.pid,
+        window_id: targetWin.window_id,
+        tree_format: "elements",
+        include_screenshot: false,
+        max_elements: 400,
+        timeout_ms: 3500,
+        query,
+      },
+      8000
+    );
+    if (raw?.isError) return [];
+    return extractElementsFromCuaResult(raw);
+  };
+
+  let matched = null;
+  let didNavigate = false;
+  let usedForeground = false;
+
+  try {
+    // Phase 1: Zero-disruption background scan requiring prompt row match.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt > 0) await sleep(300);
+      const status = isClaimedOrConsumed();
+      if (status.done) {
+        return { steered: true, steerStrategy: "codex_desktop_ui_steer", alreadyClaimed: status.claimed };
+      }
+      if (!win.minimized) {
+        const elements = await queryWindowElements(win).catch(() => []);
+        matched = findQueuedSteerButton(elements, {
+          promptNeedles,
+          queuePosition: status.position,
+          queueCount: status.total,
+          windowBounds: win.bounds,
+          requirePromptMatch: true,
+        });
+        if (matched) break;
+      }
+    }
+
+    // Phase 2: Navigate directly to the target thread if not visible in Phase 1.
+    if (!matched) {
+      const statusBeforeNav = isClaimedOrConsumed();
+      if (statusBeforeNav.done) {
+        return { steered: true, steerStrategy: "codex_desktop_ui_steer", alreadyClaimed: statusBeforeNav.claimed };
+      }
+      try {
+        await openThread(threadId, platform, config);
+        didNavigate = true;
+      } catch {
+        return { steered: false, reason: "open_thread_failed" };
+      }
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        await sleep(300);
+        const status = isClaimedOrConsumed();
+        if (status.done) {
+          return { steered: true, steerStrategy: "codex_desktop_ui_steer", alreadyClaimed: status.claimed };
+        }
+        if (win.minimized) {
+          const refreshedWindows = await listAllDesktopWindows({ cuaClient: client, force: true }).catch(() => []);
+          const refreshedWin = matchDesktopWindow("codex", refreshedWindows, {});
+          if (refreshedWin) win = refreshedWin;
+        }
+        const elements = await queryWindowElements(win).catch(() => []);
+        matched = findQueuedSteerButton(elements, {
+          promptNeedles,
+          queuePosition: status.position,
+          queueCount: status.total,
+          windowBounds: win.bounds,
+          requirePromptMatch: false,
+        });
+        if (matched) break;
+      }
+    }
+
+    // Phase 3: Click matched queued-item Steer button and deterministically verify.
+    if (!matched) {
+      return { steered: false, reason: "steer_button_not_found" };
+    }
+
+    await client.callTool(
+      "click",
+      {
+        element_token: matched.button.element_token,
+        delivery_mode: "background",
+      },
+      8000
+    ).catch(() => ({ isError: true }));
+
+    for (let i = 0; i < 3; i += 1) {
+      await sleep(150);
+      if (isClaimedOrConsumed().done) {
+        return { steered: true, steerStrategy: "codex_desktop_ui_steer" };
+      }
+    }
+
+    usedForeground = true;
+    await client.callTool(
+      "click",
+      {
+        element_token: matched.button.element_token,
+        delivery_mode: "foreground",
+      },
+      8000
+    ).catch(() => ({ isError: true }));
+
+    for (let i = 0; i < 5; i += 1) {
+      await sleep(200);
+      if (isClaimedOrConsumed().done) {
+        return { steered: true, steerStrategy: "codex_desktop_ui_steer" };
+      }
+    }
+    return { steered: false, reason: "steer_not_confirmed" };
+  } finally {
+    if (
+      (didNavigate || usedForeground) &&
+      priorTopWin &&
+      Number(priorTopWin.window_id) !== Number(win.window_id) &&
+      shouldRestore
+    ) {
+      await client.callTool(
+        "bring_to_front",
+        {
+          pid: Number(priorTopWin.pid),
+          window_id: Number(priorTopWin.window_id),
+        },
+        4000
+      ).catch(() => {});
+    }
+  }
+}
+
 export function createDesktopDispatch({
   config, env, homeDir, findBin, platform = process.platform, online = desktopRunning,
   wake = wakeDesktopThread, wakeVSCode = wakeVSCodeCodexThread, vscodeOnline = vscodeCodexRunning,
   server = withServer, read = readDesktopTurn,
   readLatest = readDesktopLatestTurn, now = Date.now,
+  cuaClient,
+  readFollowUpMode = readDesktopFollowUpMode,
+  readQueuePosition = readDesktopQueuePosition,
+  steerQueued,
+  openThread = openDesktopThread,
+  settleDelayMs = 180,
 }) {
   const home = path.resolve(homeDir, ".codex");
   const options = () => ({ bin: findBin(), cwd: homeDir, env });
   const active = new Map();
   let lastLiveStatusReadAt = -Infinity;
   const vscodeWakeAttempted = new Set();
+  const canUseDefaultUiSteer = Boolean(
+    typeof steerQueued === "function" ||
+      cuaClient ||
+      (wake === wakeDesktopThread && server === withServer && online === desktopRunning)
+  );
+  function prefersSteer() {
+    try {
+      return readFollowUpMode(home) === "steer";
+    } catch {
+      return false;
+    }
+  }
   function queuePaused(threadId) {
     try {
       return readLatest(home, threadId)?.status === "interrupted";
@@ -298,7 +796,7 @@ export function createDesktopDispatch({
     return enqueueAndWake({ threadId, opts, prompt, taskId, store, checkQueueSupport: false });
   }
 
-  async function pushExisting({ threadId, cwd, prompt, taskId, store }) {
+  async function pushExisting({ threadId, cwd, prompt, taskId, store, deliveryMode = "auto" }) {
     if (!isUuid(threadId)) return { fallbackReason: "invalid_thread_id" };
     const notReady = await checkDesktopReady();
     let vscodeOnly = false;
@@ -327,7 +825,62 @@ export function createDesktopDispatch({
       });
     }
     const opts = { ...options(), cwd: cwd || homeDir };
-    return enqueueAndWake({ threadId, opts, prompt, taskId, store, checkQueueSupport: true, vscodeOnly });
+    const res = await enqueueAndWake({ threadId, opts, prompt, taskId, store, checkQueueSupport: true, vscodeOnly });
+    const cleanMode = String(deliveryMode || "auto").trim().toLowerCase();
+    const wantSteer = Boolean(
+      !vscodeOnly &&
+        canUseDefaultUiSteer &&
+        (cleanMode === "steer" || (cleanMode !== "queue" && prefersSteer()))
+    );
+    if (wantSteer && res?.delivered && res?.desktopQueueId) {
+      const safeRead = () => {
+        try { return read(home, threadId, res.desktopMessageId); } catch { return null; }
+      };
+      const safeReadLatest = () => {
+        try { return readLatest(home, threadId); } catch { return null; }
+      };
+      if (settleDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, settleDelayMs));
+      }
+      let ownTurn = safeRead();
+      let latest = safeReadLatest();
+      if (!ownTurn && latest?.status !== "inProgress") {
+        const extraDelay = settleDelayMs > 0 ? Math.min(220, settleDelayMs + 40) : 0;
+        if (extraDelay > 0) {
+          await new Promise((resolve) => setTimeout(resolve, extraDelay));
+        }
+        ownTurn = safeRead();
+        latest = safeReadLatest();
+      }
+      if (!ownTurn && latest?.status === "inProgress") {
+        const steerFn = typeof steerQueued === "function" ? steerQueued : steerQueuedCodexDesktopMessage;
+        const promoted = await steerFn({
+          threadId,
+          clientId: res.desktopMessageId,
+          queueId: res.desktopQueueId,
+          prompt,
+          home,
+          platform,
+          config,
+          ...(cuaClient ? { cuaClient } : {}),
+          openThread,
+          readTurn: read,
+          readQueuePos: readQueuePosition,
+        }).catch(() => ({ steered: false, reason: "steer_error" }));
+        if (promoted?.steered) {
+          const steerStatusMessage = "Steered active turn in Codex Desktop";
+          store?.updateTask(taskId, { status: "working", statusMessage: steerStatusMessage });
+          return {
+            ...res,
+            steered: true,
+            queued: false,
+            steerStrategy: promoted.steerStrategy || "codex_desktop_ui_steer",
+            statusMessage: steerStatusMessage,
+          };
+        }
+      }
+    }
+    return res;
   }
 
   async function inspect(task) {
@@ -461,5 +1014,5 @@ export function createDesktopDispatch({
     return { ok: stopped, processKilled: false, remoteStopSupported: false, ...(!stopped ? { warning: STOP_HINT } : {}) };
   }
 
-  return { dispatch, pushExisting, inspect, cancel, sessions };
+  return { dispatch, pushExisting, inspect, cancel, sessions, prefersSteer };
 }

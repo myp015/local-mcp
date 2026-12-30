@@ -178,13 +178,14 @@ export function createCodexAdapter({
 
   const desktop =
     desktopDispatchOverride ||
-    createDesktopDispatch({ config, env: effectiveEnv, homeDir: effectiveHome, findBin });
+    createDesktopDispatch({ config, env: effectiveEnv, homeDir: effectiveHome, findBin, cuaClient });
   const baseInspector = createCliProcessInspector("Codex process");
   const baseCanceller = createCliProcessCanceller({ remoteStopFromPid: true });
 
   return {
     name: "codex",
     supportsPush: true,
+    prefersDesktopSteer: () => Boolean(desktop.prefersSteer?.()),
     setApprovalHandler(fn) {
       codexRpc.setApprovalHandler(fn);
     },
@@ -484,23 +485,31 @@ export function createCodexAdapter({
       const bin = findBin();
       const cliAuthed = Boolean(bin && inspectCodexAuth({ home: effectiveHome, env: effectiveEnv }).loggedIn);
       if (bin && cliAuthed && isUuid(cleanSid)) {
-        const queued = await desktop.pushExisting({
+        const pushed = await desktop.pushExisting({
           threadId: cleanSid,
           cwd: resolvedSteerCwd || cwd,
           prompt: message,
           taskId,
           store,
+          deliveryMode: "steer",
         });
-        if (!queued?.fallbackReason && queued?.delivered) {
+        if (!pushed?.fallbackReason && pushed?.delivered) {
+          if (pushed.steered) {
+            return {
+              ...pushed,
+              steered: true,
+              steerStrategy: pushed.steerStrategy || "codex_desktop_ui_steer",
+            };
+          }
           return {
-            ...queued,
+            ...pushed,
             steered: false,
             steerStrategy: "codex_desktop_queue",
           };
         }
         return {
           supported: false,
-          reason: queued?.fallbackReason || "no_active_codex_rpc_turn",
+          reason: pushed?.fallbackReason || "no_active_codex_rpc_turn",
         };
       }
       if (!bin || !cliAuthed || !cleanSid) {
@@ -578,6 +587,7 @@ export function createCodexAdapter({
               prompt: message,
               taskId,
               store,
+              deliveryMode,
             });
             if (!queued?.fallbackReason) return queued;
             throw err;
