@@ -79,10 +79,14 @@ export function createSnapshotStore({
   events,
   scheduleTaskInspectReconcile,
   applyLiveStatusOverlay = null,
+  isSessionDeleted = null,
+  getProjectOverrides = null,
   isClosed,
   now = () => Date.now(),
   bgWorkerIdleMs = BG_WORKER_IDLE_TTL_MS,
 }) {
+  const isDeleted = (id) => Boolean(id && typeof isSessionDeleted === "function" && isSessionDeleted(id));
+  const currentProjectOverrides = () => (typeof getProjectOverrides === "function" ? getProjectOverrides() : null);
   let snapshotCache = null;
   let projectsCache = null;
   let ecoCache = null;
@@ -627,7 +631,7 @@ export function createSnapshotStore({
 
     const byKey = new Map();
     for (const s of rawList) {
-      if (s?.id && !byKey.has(s.id)) byKey.set(s.id, s);
+      if (s?.id && !isDeleted(s.id) && !byKey.has(s.id)) byKey.set(s.id, s);
     }
     const doubaoAliasMap = buildDoubaoAcpAliasMap(byKey, knownAcpRaw);
     for (const ks of knownAcpRaw) {
@@ -648,6 +652,9 @@ export function createSnapshotStore({
       try {
         applyLiveStatusOverlay(byKey);
       } catch {}
+    }
+    for (const id of Array.from(byKey.keys())) {
+      if (isDeleted(id)) byKey.delete(id);
     }
     pruneEmptyVirtualShells(byKey, activePlaceholderKeys);
 
@@ -756,7 +763,9 @@ export function createSnapshotStore({
           }
         }
       }
-      const annotated = annotateSessionsWithProjects(sortedList, projectsRaw);
+      const annotated = annotateSessionsWithProjects(sortedList, projectsRaw, {
+        projectOverrides: currentProjectOverrides(),
+      });
       const changedItems = [];
       const seenIds = new Set();
       for (const s of annotated) {
@@ -809,9 +818,13 @@ export function createSnapshotStore({
         if (annotated[i]) {
           sortedList[i].projectKey = annotated[i].projectKey;
           sortedList[i].projectPath = annotated[i].projectPath;
-          if (annotated[i].projectName) sortedList[i].projectName = annotated[i].projectName;
+          sortedList[i].projectName = annotated[i].projectName || "";
+          if (annotated[i].hasProjectOverride) sortedList[i].hasProjectOverride = true;
+          else delete sortedList[i].hasProjectOverride;
           if (annotated[i].isWorktree) sortedList[i].isWorktree = true;
+          else delete sortedList[i].isWorktree;
           if (annotated[i].worktreeName) sortedList[i].worktreeName = annotated[i].worktreeName;
+          else delete sortedList[i].worktreeName;
         }
       }
       lastCommittedBucketSig = rawBucketSig || "";
@@ -1124,7 +1137,10 @@ export function createSnapshotStore({
             : [];
         const touchedMap = new Map();
         for (const item of [...acpTouched, ...taskTouched, ...liveTouched]) {
-          if (item?.id) touchedMap.set(item.id, item);
+          if (item?.id && !isDeleted(item.id)) touchedMap.set(item.id, item);
+        }
+        for (const id of Array.from(snapshotCache.byKey.keys())) {
+          if (isDeleted(id)) snapshotCache.byKey.delete(id);
         }
         const touched = Array.from(touchedMap.values());
         const pruned = pruneEmptyVirtualShells(snapshotCache.byKey, activePlaceholderKeys);
@@ -1138,7 +1154,10 @@ export function createSnapshotStore({
           snapshotCache.sortedList = sortedList;
           if (touched.length > 0) {
             const projs = projectsCache?.projects || [];
-            uiDb.upsertSessions(annotateSessionsWithProjects(touched, projs), { pruneIds: false });
+            uiDb.upsertSessions(
+              annotateSessionsWithProjects(touched, projs, { projectOverrides: currentProjectOverrides() }),
+              { pruneIds: false }
+            );
           }
           if (pruned.length > 0) {
             uiDb.deleteSessions?.(pruned);
@@ -1157,7 +1176,10 @@ export function createSnapshotStore({
   function applyLiveOverlayNow() {
     if (!snapshotCache || !snapshotCache.byKey || typeof applyLiveStatusOverlay !== "function") return false;
     try {
-      const touched = applyLiveStatusOverlay(snapshotCache.byKey) || [];
+      const touched = (applyLiveStatusOverlay(snapshotCache.byKey) || []).filter((item) => item?.id && !isDeleted(item.id));
+      for (const id of Array.from(snapshotCache.byKey.keys())) {
+        if (isDeleted(id)) snapshotCache.byKey.delete(id);
+      }
       if (touched.length === 0) return false;
       lastCommittedBucketSig = "";
       snapshotCache.sortedList = Array.from(snapshotCache.byKey.values()).sort((a, b) => {
@@ -1168,7 +1190,10 @@ export function createSnapshotStore({
       });
       if (uiDb) {
         const projs = projectsCache?.projects || [];
-        uiDb.upsertSessions(annotateSessionsWithProjects(touched, projs), { pruneIds: false });
+        uiDb.upsertSessions(
+          annotateSessionsWithProjects(touched, projs, { projectOverrides: currentProjectOverrides() }),
+          { pruneIds: false }
+        );
       }
       return true;
     } catch {
@@ -1217,7 +1242,10 @@ export function createSnapshotStore({
               return (b.mtimeMs || 0) - (a.mtimeMs || 0);
             });
             const projs = projectsCache?.projects || [];
-            uiDb.upsertSessions(annotateSessionsWithProjects(liveTouched, projs), { pruneIds: false });
+            uiDb.upsertSessions(
+              annotateSessionsWithProjects(liveTouched, projs, { projectOverrides: currentProjectOverrides() }),
+              { pruneIds: false }
+            );
           }
         } catch {}
         scheduleBackgroundSync({ forceProjects: false });
@@ -1235,14 +1263,14 @@ export function createSnapshotStore({
       const staleCachedIds = [];
       for (const s of cachedRows) {
         if (!s?.id || byKey.has(s.id)) continue;
-        if (!hasSessionDiskBacking(s) && !isActiveTaskStatus(s.status)) {
+        if (isDeleted(s.id) || (!hasSessionDiskBacking(s) && !isActiveTaskStatus(s.status))) {
           staleCachedIds.push(s.id);
           continue;
         }
         byKey.set(s.id, s);
       }
       const knownAcpList = (agentHub.acpManager?.listKnownSessions?.() || []).filter(
-        (s) => !disabledSet.has(String(s.engine || "").toLowerCase())
+        (s) => !disabledSet.has(String(s.engine || "").toLowerCase()) && !isDeleted(s?.id)
       );
       if (knownAcpList.length > 0) {
         attachReplyCapabilities(knownAcpList, probeMap, registered);
@@ -1262,7 +1290,7 @@ export function createSnapshotStore({
           }
         }
       }
-      const doubaoCliList = getDoubaoProviderSessions(disabledSet);
+      const doubaoCliList = getDoubaoProviderSessions(disabledSet).filter((ds) => !isDeleted(ds?.id));
       if (doubaoCliList.length > 0) {
         attachReplyCapabilities(doubaoCliList, probeMap, registered);
         for (const ds of doubaoCliList) {
@@ -1290,7 +1318,10 @@ export function createSnapshotStore({
       }
       const touchedMap = new Map();
       for (const item of [...touchedTasks, ...touchedLive]) {
-        if (item?.id) touchedMap.set(item.id, item);
+        if (item?.id && !isDeleted(item.id)) touchedMap.set(item.id, item);
+      }
+      for (const id of Array.from(byKey.keys())) {
+        if (isDeleted(id)) byKey.delete(id);
       }
       const touchedForDb = Array.from(touchedMap.values());
       const prunedOverlayIds = pruneEmptyVirtualShells(byKey, activePlaceholderKeys);
@@ -1306,7 +1337,10 @@ export function createSnapshotStore({
       }
       if (touchedForDb.length > 0) {
         const projectsForTouched = getCachedProjects(cachedRows);
-        uiDb.upsertSessions(annotateSessionsWithProjects(touchedForDb, projectsForTouched), { pruneIds: false });
+        uiDb.upsertSessions(
+          annotateSessionsWithProjects(touchedForDb, projectsForTouched, { projectOverrides: currentProjectOverrides() }),
+          { pruneIds: false }
+        );
       }
       snapshotCache = {
         at: Date.now(),
@@ -1367,12 +1401,48 @@ export function createSnapshotStore({
     return snapshotCache;
   }
 
+  function removeSessionsFromCache(ids) {
+    if (!snapshotCache) return;
+    const idSet = new Set((Array.isArray(ids) ? ids : [ids]).map((x) => String(x || "").trim()).filter(Boolean));
+    if (idSet.size === 0) return;
+    if (snapshotCache.byKey) {
+      for (const id of idSet) snapshotCache.byKey.delete(id);
+    }
+    if (Array.isArray(snapshotCache.sortedList)) {
+      snapshotCache.sortedList = snapshotCache.sortedList.filter((s) => s?.id && !idSet.has(s.id));
+    }
+  }
+
+  function updateSessionProjectInCache(id, meta = {}) {
+    if (!snapshotCache || !id) return;
+    const apply = (target) => {
+      if (!target) return;
+      target.projectKey = String(meta.projectKey || "");
+      target.projectPath = String(meta.projectPath || "");
+      target.projectName = String(meta.projectName || "");
+      if (meta.hasProjectOverride) target.hasProjectOverride = true;
+      else delete target.hasProjectOverride;
+      if (meta.isWorktree) target.isWorktree = true;
+      else delete target.isWorktree;
+      if (meta.worktreeName) target.worktreeName = String(meta.worktreeName);
+      else delete target.worktreeName;
+    };
+    apply(snapshotCache.byKey?.get?.(id));
+    if (Array.isArray(snapshotCache.sortedList)) {
+      for (const s of snapshotCache.sortedList) {
+        if (s?.id === id) apply(s);
+      }
+    }
+  }
+
   return {
     invalidateSnapshot,
     applyLiveOverlayNow,
     getCachedProjects,
     getSnapshot,
     getCachedSnapshot,
+    removeSessionsFromCache,
+    updateSessionProjectInCache,
     scheduleBackgroundSync,
     hasSnapshotCache,
     hasActiveSessions,

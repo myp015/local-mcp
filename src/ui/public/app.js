@@ -844,6 +844,7 @@ const ICONS = {
   bellOff: `<svg width="13" height="13" ${ICON_ATTR}><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"></path><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"></path><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path><line x1="2" x2="22" y1="2" y2="22"></line></svg>`,
   archive: `<svg width="13" height="13" ${ICON_ATTR}><rect width="20" height="5" x="2" y="3" rx="1"></rect><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"></path><path d="M10 12h4"></path></svg>`,
   archiveRestore: `<svg width="13" height="13" ${ICON_ATTR}><rect width="20" height="5" x="2" y="3" rx="1"></rect><path d="M4 8v11a2 2 0 0 0 2 2h2"></path><path d="M20 8v11a2 2 0 0 1-2 2h-2"></path><path d="m9 15 3-3 3 3"></path><path d="M12 12v9"></path></svg>`,
+  folderInput: `<svg width="13" height="13" ${ICON_ATTR}><path d="M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1"></path><path d="M2 13h10"></path><path d="m9 16 3-3-3-3"></path></svg>`,
   link: `<svg width="13" height="13" ${ICON_ATTR}><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>`,
   hash: `<svg width="13" height="13" ${ICON_ATTR}><line x1="4" x2="20" y1="9" y2="9"></line><line x1="4" x2="20" y1="15" y2="15"></line><line x1="10" x2="8" y1="3" y2="21"></line><line x1="16" x2="14" y1="3" y2="21"></line></svg>`,
   scissors: `<svg width="13" height="13" ${ICON_ATTR}><circle cx="6" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><line x1="20" x2="8.12" y1="4" y2="15.88"></line><line x1="14.47" x2="20" y1="14.48" y2="20"></line><line x1="8.12" x2="12" y1="8.12" y2="12"></line></svg>`,
@@ -1200,19 +1201,19 @@ function loadHiddenSessionSet() {
 const TOGGLED_GROUPS_STORAGE_KEY = "lmcp_ui_toggled_groups";
 
 function normalizeRightTab(raw) {
-  return raw === "files" || raw === "diff" || raw === "shell" || raw === "subagents" || raw === "replies" || raw === "browser" || raw === "launcher"
+  return raw === "files" || raw === "diff" || raw === "shell" || raw === "subagents" || raw === "sidechat" || raw === "replies" || raw === "browser" || raw === "launcher"
     ? raw
     : "launcher";
 }
 
 function normalizePersistedRightTab(raw) {
-  return raw === "files" || raw === "diff" || raw === "shell" || raw === "subagents" || raw === "browser" || raw === "launcher"
+  return raw === "files" || raw === "diff" || raw === "shell" || raw === "subagents" || raw === "sidechat" || raw === "browser" || raw === "launcher"
     ? raw
     : "launcher";
 }
 
 function normalizeRightPanelName(raw) {
-  return raw === "diff" || raw === "shell" || raw === "subagents" || raw === "replies" ? raw : "files";
+  return raw === "diff" || raw === "shell" || raw === "subagents" || raw === "sidechat" || raw === "replies" ? raw : "files";
 }
 
 function getSafeSessionStorage() {
@@ -1739,6 +1740,12 @@ const state = {
   subagentError: "",
   subagentDraft: "",
   subagentSending: false,
+  sideChatDetail: null,
+  sideChatLoading: false,
+  sideChatError: "",
+  sideChatSending: false,
+  sideChatDraftByParent: new Map(),
+  sideChatParentId: "",
   draftBySession: new DeviceScopedMap(),
   pendingClientMsgBySession: new DeviceScopedMap(),
   sending: false,
@@ -1770,6 +1777,8 @@ const state = {
   filesSelectedPaths: new Set(),
   filesLastSelectAnchor: "",
   filesDeleteModal: null,
+  sessionDeleteModal: null,
+  sessionMoveModal: null,
   openFile: null,
   fileLoadingTarget: null,
   fileViewMode: "preview",
@@ -3288,6 +3297,44 @@ function isQuotaOrRateLimitError(text) {
   return /\b429\b|rate.?limit|quota\s*(?:exceeded|exhausted|limit|reached)|insufficient_quota|too many requests|overloaded_error|(?:额度|配额)(?:不足|用完|耗尽|已满|超限)|触发限流|已达上限/i.test(s);
 }
 
+const BOT_INTERNAL_BLOCK_RE = /^\s*\[(?:Bot\s+(?:CONTEXT|SOUL|MEMORY|AGENTS|First Run|Memory Topics|Auto Start)|Auto First Greeting)\]/i;
+const BOT_OWNER_MSG_MARKER = "[Owner Message]";
+const BOT_AUTO_START_PREFIX = "[Bot Auto Start]";
+const BOT_AUTO_START_PROMPT = `${BOT_AUTO_START_PREFIX}\nGreet the owner briefly in their language, introduce what you can help with based on your role and workspace, and do one small useful first check if appropriate. Do not mention internal prompt tags.`;
+
+function isBotInternalPromptText(text) {
+  return BOT_INTERNAL_BLOCK_RE.test(String(text || ""));
+}
+
+function stripBotInternalContext(text) {
+  const raw = String(text || "");
+  if (!isBotInternalPromptText(raw)) return { hidden: false, text: raw };
+  const markerIdx = raw.indexOf(`\n${BOT_OWNER_MSG_MARKER}\n`);
+  if (markerIdx !== -1) {
+    const after = raw.slice(markerIdx + BOT_OWNER_MSG_MARKER.length + 2).trim();
+    return after ? { hidden: false, text: after } : { hidden: true, text: "" };
+  }
+  const crlfIdx = raw.indexOf(`\r\n${BOT_OWNER_MSG_MARKER}\r\n`);
+  if (crlfIdx !== -1) {
+    const after = raw.slice(crlfIdx + BOT_OWNER_MSG_MARKER.length + 4).trim();
+    return after ? { hidden: false, text: after } : { hidden: true, text: "" };
+  }
+  return { hidden: true, text: "" };
+}
+
+function resolveDisplayTitleForSession(sessionLike, linkedBot = null) {
+  const rawTitle = String(sessionLike?.title || "").trim();
+  const untitled = UI_COPY.session.untitled;
+  if (linkedBot?.name && (!rawTitle || rawTitle === untitled || isBotInternalPromptText(rawTitle))) {
+    return linkedBot.name;
+  }
+  if (isBotInternalPromptText(rawTitle)) {
+    const stripped = stripBotInternalContext(rawTitle);
+    return stripped.text || linkedBot?.name || roomCopy().botsTitle || untitled;
+  }
+  return rawTitle || untitled;
+}
+
 function stripLeadingHandoffShortcutUi(text) {
   const raw = String(text || "");
   const m = raw.match(/^\s*(?:↪\s*)?@handoff\/([a-zA-Z0-9_-]{6,32})\s*(?:\r?\n|$)/i);
@@ -4462,7 +4509,7 @@ function focusComposerInputSoon({ allowPhone = false } = {}) {
   });
 }
 
-async function openBotDirectChat(botId) {
+async function openBotDirectChat(botId, { autoStart = false } = {}) {
   const id = String(botId || "").trim();
   if (!id) return;
   let bot = findBotById(id);
@@ -4516,9 +4563,24 @@ async function openBotDirectChat(botId) {
   if (bot.runtimeKind === "external") {
     void refreshExternalBotChatTimeline(id);
   }
+  const canAutoStart = Boolean(
+    autoStart &&
+      bot.runtimeKind !== "external" &&
+      bot.defaultEngine &&
+      bot.permissions?.engineModes?.[bot.defaultEngine] &&
+      state.capabilities?.agents !== false
+  );
+  if (canAutoStart) {
+    state.activeDetail.isAutoKickoff = true;
+    state.activeDetail.status = "running";
+  }
   state.stickyBottom = true;
   state.hasUnreadBelow = false;
   render();
+  if (canAutoStart) {
+    void submitBotDraftChat(id, BOT_AUTO_START_PROMPT, { isAutoKickoff: true });
+    return;
+  }
   focusComposerInputSoon();
   void (async () => {
     try {
@@ -4806,7 +4868,7 @@ function scheduleExternalBotChatPoll(botId, deliveryId, draftSid, attempts = 0) 
   }, delayMs);
 }
 
-async function submitBotDraftChat(botId, promptText) {
+async function submitBotDraftChat(botId, promptText, { isAutoKickoff = false } = {}) {
   const draftSid = `${BOT_DRAFT_SESSION_PREFIX}${botId}`;
   const detail = state.activeDetail;
   if (!detail || detail.id !== draftSid || state.sending) return false;
@@ -4821,20 +4883,24 @@ async function submitBotDraftChat(botId, promptText) {
   const prevTimeline = Array.isArray(detail.timeline) ? [...detail.timeline] : [];
   state.sending = true;
   state.sendingSessionId = draftSid;
-  state.draftBySession.set(draftSid, "");
-  const inp = document.getElementById("composer-input");
-  if (inp) {
-    inp.value = "";
-    autoResizeComposer(inp);
+  if (!isAutoKickoff) {
+    state.draftBySession.set(draftSid, "");
+    const inp = document.getElementById("composer-input");
+    if (inp) {
+      inp.value = "";
+      autoResizeComposer(inp);
+    }
+    state.activeDetail = {
+      ...detail,
+      status: "running",
+      timeline: [
+        ...prevTimeline,
+        { kind: "user", seq: prevTimeline.length + 1, text: prompt, time: new Date().toISOString(), _optimistic: true },
+      ],
+    };
+  } else {
+    state.activeDetail = { ...detail, status: "running", isAutoKickoff: true };
   }
-  state.activeDetail = {
-    ...detail,
-    status: "running",
-    timeline: [
-      ...prevTimeline,
-      { kind: "user", seq: prevTimeline.length + 1, text: prompt, time: new Date().toISOString(), _optimistic: true },
-    ],
-  };
   state.stickyBottom = true;
   patchLiveRegions({ timelineChanged: true });
   patchComposerSendButton();
@@ -4889,8 +4955,9 @@ async function submitBotDraftChat(botId, promptText) {
     state.botList = state.botList.map((b) => (b.botId === botId ? { ...b, runtime: rt } : b));
     if (rt.engine && rt.sessionId) {
       const nextKey = `${rt.engine}:${rt.sessionId}`;
+      migrateRightPaneSessionKey(makeRightPaneSessionKey(draftSid, hostUiDeviceId()), makeRightPaneSessionKey(nextKey, hostUiDeviceId()));
       state.selectedId = nextKey;
-      state.activeDetail = { ...state.activeDetail, id: nextKey, isBotDraft: false, status: res.data?.status === "running" ? "running" : "ready" };
+      state.activeDetail = { ...state.activeDetail, id: nextKey, isBotDraft: false, isAutoKickoff: false, status: res.data?.status === "running" ? "running" : "ready" };
       syncSessionUrl({ id: nextKey, engine: rt.engine, sessionId: rt.sessionId }, { replace: true });
       const dRes = await fetchSessionDetail(nextKey, { silent: true, forceFresh: true });
       if (dRes && !dRes.aborted && state.selectedId === nextKey) {
@@ -4904,15 +4971,20 @@ async function submitBotDraftChat(botId, promptText) {
     scheduleBotDraftSessionBindPoll(botId, deliveryId, draftSid, 0);
     return true;
   } catch (err) {
-    state.draftBySession.set(draftSid, prompt);
-    if (state.activeDetail?.id === draftSid) {
-      state.activeDetail = { ...detail, status: "ready", timeline: prevTimeline };
+    if (!isAutoKickoff) {
+      state.draftBySession.set(draftSid, prompt);
+      if (state.activeDetail?.id === draftSid) {
+        state.activeDetail = { ...detail, status: "ready", timeline: prevTimeline };
+        patchLiveRegions({ timelineChanged: true });
+      }
+      const restoreInp = document.getElementById("composer-input");
+      if (restoreInp) {
+        restoreInp.value = prompt;
+        autoResizeComposer(restoreInp);
+      }
+    } else if (state.activeDetail?.id === draftSid) {
+      state.activeDetail = { ...detail, status: "ready", isAutoKickoff: false, timeline: prevTimeline };
       patchLiveRegions({ timelineChanged: true });
-    }
-    const restoreInp = document.getElementById("composer-input");
-    if (restoreInp) {
-      restoreInp.value = prompt;
-      autoResizeComposer(restoreInp);
     }
     pushToast(err?.message || roomCopy().botChatFailed || "Message did not complete; check the session", true);
     return false;
@@ -7955,6 +8027,8 @@ function hasAnyOpenModal() {
       state.showAppInstallModal ||
       state.roomModal ||
       state.filesDeleteModal ||
+      state.sessionDeleteModal ||
+      state.sessionMoveModal ||
       state.lightboxImage ||
       state.shareModal
   );
@@ -8074,7 +8148,7 @@ function closeAllTransientMenus({ patch = true } = {}) {
 }
 
 function closeActiveModal({ patch = true } = {}) {
-  if (state.filesDeleteModal?.deleting || state.shareModal?.busy || state.addingExternalContact || state.botSaving || state.botShareModal?.saving || state.sharedBotAddModal?.saving) return false;
+  if (state.filesDeleteModal?.deleting || state.sessionDeleteModal?.deleting || state.sessionMoveModal?.moving || state.shareModal?.busy || state.addingExternalContact || state.botSaving || state.botShareModal?.saving || state.sharedBotAddModal?.saving) return false;
   if (!hasAnyOpenModal()) return false;
   const wasPeersOpen = Boolean(state.showPeersModal);
   state.showCreateModal = false;
@@ -8114,6 +8188,8 @@ function closeActiveModal({ patch = true } = {}) {
   state.roomPickerCwds = new Map();
   state.roomPickerTitle = "";
   state.filesDeleteModal = null;
+  state.sessionDeleteModal = null;
+  state.sessionMoveModal = null;
   state.lightboxImage = null;
   state.shareModal = null;
   closeEnvSecretModalState();
@@ -16877,6 +16953,12 @@ function cancelRightPaneInflightRequests() {
     try { subagentAbort.abort(); } catch {}
     subagentAbort = null;
   }
+  clearSideChatPoll();
+  sideChatReqSeq += 1;
+  if (sideChatAbort) {
+    try { sideChatAbort.abort(); } catch {}
+    sideChatAbort = null;
+  }
 }
 
 function syncRightPaneDom({ forcePatch = false } = {}) {
@@ -16974,6 +17056,9 @@ function saveRightPaneSnapshotForSession(sessionKey = state.rightPaneSessionKey)
     subagentDetail: state.subagentDetail || null,
     subagentError: String(state.subagentError || ""),
     subagentDraft: String(state.subagentDraft || ""),
+    sideChatParentId: String(state.sideChatParentId || ""),
+    sideChatDetail: state.sideChatDetail || null,
+    sideChatError: String(state.sideChatError || ""),
     roomFilePreviewRoomId: String(state.roomFilePreviewRoomId || ""),
     roomFilePreviewPath: String(state.roomFilePreviewPath || ""),
     roomFilePreviewVisible: Boolean(state.roomFilePreviewVisible),
@@ -17050,6 +17135,11 @@ function resetLiveRightPaneToFresh({ keepRightTab = "", keepRightPanelOpen = fal
   state.subagentError = "";
   state.subagentDraft = "";
   state.subagentSending = false;
+  state.sideChatParentId = "";
+  state.sideChatDetail = null;
+  state.sideChatLoading = false;
+  state.sideChatError = "";
+  state.sideChatSending = false;
   state.roomFilePreviewRoomId = "";
   state.roomFilePreviewPath = "";
   state.roomFilePreviewVisible = false;
@@ -17134,6 +17224,11 @@ function applyRightPaneSnapshotForSession(nextKey, { forceFresh = false } = {}) 
     state.subagentError = String(snap.subagentError || "");
     state.subagentDraft = String(snap.subagentDraft || "");
     state.subagentSending = false;
+    state.sideChatParentId = String(snap.sideChatParentId || "");
+    state.sideChatDetail = snap.sideChatDetail || null;
+    state.sideChatLoading = false;
+    state.sideChatError = String(snap.sideChatError || "");
+    state.sideChatSending = false;
     state.roomFilePreviewRoomId = String(snap.roomFilePreviewRoomId || "");
     state.roomFilePreviewPath = String(snap.roomFilePreviewPath || "");
     state.roomFilePreviewVisible = Boolean(snap.roomFilePreviewVisible);
@@ -18752,6 +18847,8 @@ async function syncRightPanelForSession({ force = false, reloadFiles = false, fo
       state.subagentError = "";
       patchRightPane();
     }
+  } else if (state.rightTab === "sidechat") {
+    await syncSideChatForActiveSession();
   } else if (state.rightTab === "replies") {
     const k = getActiveRtKey();
     if (k) await loadReplyTickets(k, { force: true });
@@ -20819,6 +20916,32 @@ async function handleLiveServerMessage(msg) {
     }
     return;
   }
+  if (msg.kind === "session-moved" && msg.id) {
+    const sid = String(msg.id);
+    applyLocalSessionProjectMove(sid, {
+      projectKey: String(msg.projectKey || ""),
+      projectPath: String(msg.projectPath || ""),
+      projectName: String(msg.projectName || ""),
+      hasProjectOverride: Boolean(msg.hasProjectOverride),
+      pinned: typeof msg.pinned === "boolean" ? msg.pinned : undefined,
+      pinScope: typeof msg.pinScope === "string" ? msg.pinScope : undefined,
+    });
+    patchSessionListOnly({ force: true });
+    patchActiveDetailHeaderIfNeeded(sid);
+    void refreshSessionsSlice({ background: true });
+    return;
+  }
+  if (msg.kind === "session-deleted" && msg.id) {
+    const sid = String(msg.id);
+    const closedActive = removeSessionLocally(sid);
+    if (closedActive) {
+      render();
+    } else {
+      patchSessionListOnly({ force: true });
+    }
+    void refreshSessionsSlice({ background: true });
+    return;
+  }
   if (msg.type === "session_handoff_progress") {
     const fromKey = String(msg.fromSessionKey || "").trim();
     const shortId = String(msg.shortId || "").trim();
@@ -22849,13 +22972,15 @@ function renderSessionItemMarkup(s, { inProjectGroup = false } = {}) {
     ? s.projectName
     : shortPath(s.cwd);
   const rawPreview = state.searchQuery.trim() && s.matchSnippet ? s.matchSnippet : s.preview;
-  const cleanRawPreview = parseUserMessageSkillReferences(rawPreview).cleanText || rawPreview;
+  const botCleanPreview = isBotInternalPromptText(rawPreview) ? stripBotInternalContext(rawPreview).text : rawPreview;
+  const cleanRawPreview = parseUserMessageSkillReferences(botCleanPreview).cleanText || botCleanPreview;
   const previewText = localizeRuntimeStatusText(cleanRawPreview, {
     copy: UI_COPY,
     engine: s.engine,
     engineLabel: engineLabel(s.engine),
   });
-  const fullTitle = s.title || UI_COPY.session.untitled;
+  const linkedBot = (state.botList || []).find((b) => b?.runtime?.engine && b?.runtime?.sessionId && `${b.runtime.engine}:${b.runtime.sessionId}` === s.id) || null;
+  const fullTitle = resolveDisplayTitleForSession(s, linkedBot);
   const isEditing = state.editingSessionId === s.id && state.editingSessionScope === "sidebar";
   const engineShort = String(engineLabel(s.engine) || s.engine || "AI").slice(0, 2).toUpperCase();
   const collabTarget = Array.isArray(s.collabNodes) && s.collabNodes.length > 0 ? s.collabNodes[0]?.target || s.collabNodes[0]?.label || "" : "";
@@ -22869,7 +22994,6 @@ function renderSessionItemMarkup(s, { inProjectGroup = false } = {}) {
   const pinBadgeText = getSessionPinBadgeText(pinScope);
   const collabBadgeHtml = renderSessionCollabBadge(s, { UI_COPY });
   const hasMetaLeft = Boolean(metaLeft || collabBadgeHtml);
-  const linkedBot = (state.botList || []).find((b) => b?.runtime?.engine && b?.runtime?.sessionId && `${b.runtime.engine}:${b.runtime.sessionId}` === s.id) || null;
   const sessionAvatarHtml = linkedBot
     ? renderBotAvatarMarkup({
         avatar: linkedBot.avatar,
@@ -23829,8 +23953,14 @@ function renderSingleTimelineItemMarkup(detailId, item, idx = 0) {
       renderEngineIcon: renderEngineIconMarkup,
       renderPlatformBadge: renderCollabPlatformBadge,
     });
-    const stripped = stripLeadingHandoffShortcutUi(item.text);
-    const afterHandoffText = stripped.text || String(item.text || "");
+    const botStripped = stripBotInternalContext(item.text);
+    const attachments = Array.isArray(item.attachments) ? item.attachments : [];
+    const quotes = Array.isArray(item.quotes) ? item.quotes : [];
+    if (botStripped.hidden && attachments.length === 0 && quotes.length === 0) {
+      return "";
+    }
+    const stripped = stripLeadingHandoffShortcutUi(botStripped.text);
+    const afterHandoffText = stripped.text || (botStripped.hidden ? "" : String(botStripped.text || ""));
     const replyEnv = stripExternalReplyEnvelopeUi(afterHandoffText);
     const afterReplyText = replyEnv.matched ? replyEnv.text : afterHandoffText;
     const shareLinkedBotId = String(
@@ -23941,8 +24071,6 @@ function renderSingleTimelineItemMarkup(detailId, item, idx = 0) {
     const parsedSkills = parseUserMessageSkillReferences(rawText);
     const mergedSkills = mergeUserMessageSkills(parsedSkills.skills, item.skills);
     const userBodyText = parsedSkills.cleanText;
-    const attachments = Array.isArray(item.attachments) ? item.attachments : [];
-    const quotes = Array.isArray(item.quotes) ? item.quotes : [];
     const attachmentsHtml = renderUserTurnAttachmentsMarkup(attachments, state.activeDetail?.cwd || "");
     const quotesHtml = renderUserTurnQuotesMarkup(quotes);
     const skillsBlockHtml = renderUserMessageSkillsMarkup(mergedSkills, {
@@ -24256,7 +24384,9 @@ function renderTimelineMarkup(detail) {
             prompt: c.botFirstRunSuggestRisksPrompt || "Check failing tests or risky areas in this workspace.",
           },
         ];
-    const firstRunCard = detail.firstRun ? `<div class="bot-first-run-card" data-bot-first-run="1">
+    const firstRunCard = detail.isAutoKickoff
+      ? `<div class="bot-first-run-card is-starting" data-bot-first-run-starting="1" role="status"><span class="handoff-divider-tag is-spinning" aria-hidden="true">${ICONS.loader}</span><span>${esc(c.botStartingChat || "Starting conversation...")}</span></div>`
+      : detail.firstRun ? `<div class="bot-first-run-card" data-bot-first-run="1">
       <strong>${esc(c.botFirstRunTitle || "What should I work on first?")}</strong>
       <p>${esc(c.botFirstRunHint || "Give me one real task. I will do a small piece first, show you the result, then write down my role in SOUL.md.")}</p>
       <div class="bot-first-run-chips">
@@ -26334,9 +26464,7 @@ function renderDetailHeaderInnerMarkup(detail, { stableTelemetry = false } = {})
                 const detailPinScope = getSessionPinScope(detail);
                 const detailMenuOpen = state.sessionMenuId === detail.id;
                 const linkedBot = findBotBySessionKey(detail.id);
-                const displayTitle = detail.title && detail.title !== UI_COPY.session.untitled
-                  ? detail.title
-                  : linkedBot?.name || detail.title || UI_COPY.session.untitled;
+                const displayTitle = resolveDisplayTitleForSession(detail, linkedBot);
                 const detailMenuTip = detailPinScope
                   ? `${getSessionPinBadgeText(detailPinScope)} · ${UI_COPY.session.moreActions || "More actions"}`
                   : UI_COPY.session.moreActions || "More actions";
@@ -28489,6 +28617,301 @@ function renderRightSubagentsMarkup() {
   `;
 }
 
+const SIDE_CHAT_LINKS_STORAGE_KEY = "lmcp_ui_sidechat_links_v1";
+const SIDE_CHAT_CTX_START = "[SIDE_CHAT_CONTEXT]";
+const SIDE_CHAT_CTX_END = "[/SIDE_CHAT_CONTEXT]";
+let sideChatReqSeq = 0;
+let sideChatAbort = null;
+let sideChatPollTimer = 0;
+
+function readSideChatLinksMap() {
+  try {
+    const raw = getSafeSessionStorage()?.getItem(SIDE_CHAT_LINKS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSideChatLinksMap(mapObj) {
+  try {
+    getSafeSessionStorage()?.setItem(SIDE_CHAT_LINKS_STORAGE_KEY, JSON.stringify(mapObj || {}));
+  } catch {}
+}
+
+function getSideChatLink(parentId) {
+  const key = String(parentId || "").trim();
+  if (!key) return null;
+  const mapObj = readSideChatLinksMap();
+  const entry = mapObj[key];
+  if (!entry || typeof entry !== "object" || !entry.childSessionId) return null;
+  return entry;
+}
+
+function setSideChatLink(parentId, entry) {
+  const key = String(parentId || "").trim();
+  if (!key) return;
+  const mapObj = readSideChatLinksMap();
+  if (entry && entry.childSessionId) {
+    mapObj[key] = entry;
+  } else {
+    delete mapObj[key];
+  }
+  writeSideChatLinksMap(mapObj);
+}
+
+function clearSideChatPoll() {
+  if (sideChatPollTimer) {
+    clearTimeout(sideChatPollTimer);
+    sideChatPollTimer = 0;
+  }
+}
+
+function stripSideChatContextWrapper(text) {
+  const raw = String(text || "");
+  if (!raw.startsWith(SIDE_CHAT_CTX_START)) return raw;
+  const endIdx = raw.indexOf(SIDE_CHAT_CTX_END);
+  if (endIdx < 0) return raw;
+  return raw.slice(endIdx + SIDE_CHAT_CTX_END.length).trim();
+}
+
+function buildSideChatContextPrompt(parentDetail, userPrompt) {
+  const cleanUser = String(userPrompt || "").trim();
+  if (!parentDetail) return cleanUser;
+  const lines = [];
+  const title = resolveDisplayTitleForSession(parentDetail, findBotBySessionKey(parentDetail.id));
+  if (title) lines.push(`Session: ${title}`);
+  if (parentDetail.engine) lines.push(`Engine: ${parentDetail.engine}`);
+  if (parentDetail.cwd) lines.push(`Workspace: ${parentDetail.cwd}`);
+  const timeline = Array.isArray(parentDetail.timeline) ? parentDetail.timeline : [];
+  const recent = [];
+  for (let i = timeline.length - 1; i >= 0 && recent.length < 12; i -= 1) {
+    const item = timeline[i];
+    if (!item || (item.kind !== "user" && item.kind !== "assistant")) continue;
+    const rawText = item.kind === "user" ? stripBotInternalContext(item.text || "").text : String(item.text || "");
+    const text = rawText.trim();
+    if (!text) continue;
+    const role = item.kind === "user" ? "User" : "Assistant";
+    const clipped = text.length > 800 ? `${text.slice(0, 800)}...` : text;
+    recent.unshift(`${role}: ${clipped}`);
+  }
+  let contextBody = recent.join("\n\n");
+  if (contextBody.length > 5600) {
+    contextBody = contextBody.slice(contextBody.length - 5600);
+  }
+  const header = lines.length > 0 ? `${lines.join("\n")}\n\n` : "";
+  const note = "This is a side question referencing the ongoing conversation above. Answer directly and concisely based on that context without modifying the main task unless explicitly asked.";
+  return `${SIDE_CHAT_CTX_START}\n${note}\n\n${header}${contextBody}\n${SIDE_CHAT_CTX_END}\n\n${cleanUser}`;
+}
+
+function scheduleSideChatPoll(childId) {
+  clearSideChatPoll();
+  const cleanId = String(childId || "").trim();
+  if (!cleanId) return;
+  sideChatPollTimer = setTimeout(() => {
+    sideChatPollTimer = 0;
+    if (!state.rightPanelOpen || state.rightTab !== "sidechat") return;
+    const parentId = state.activeDetail?.id || state.selectedId || "";
+    const link = getSideChatLink(parentId);
+    if (!link || link.childSessionId !== cleanId) return;
+    void loadSideChatDetail(cleanId, { silent: true });
+  }, 2000);
+}
+
+async function loadSideChatDetail(childId, { silent = false } = {}) {
+  const cleanId = String(childId || "").trim();
+  if (!cleanId) return;
+  if (sideChatAbort) {
+    try { sideChatAbort.abort(); } catch {}
+  }
+  const seq = ++sideChatReqSeq;
+  const ctrl = new AbortController();
+  sideChatAbort = ctrl;
+  if (!silent) {
+    state.sideChatLoading = true;
+    state.sideChatError = "";
+    patchRightPane();
+  }
+  try {
+    const res = await apiFetch(`/api/ui/sessions?detail=${encodeURIComponent(cleanId)}&limit=30`, {
+      signal: ctrl.signal,
+    });
+    if (seq !== sideChatReqSeq || ctrl.signal.aborted) return;
+    if (res.ok && res.data?.session) {
+      state.sideChatDetail = res.data.session;
+      state.sideChatError = "";
+      const st = String(res.data.session.status || "").toLowerCase();
+      if (st === "running" || st === "busy" || st === "streaming" || st === "waiting") {
+        scheduleSideChatPoll(cleanId);
+      } else {
+        clearSideChatPoll();
+      }
+    } else if (!silent) {
+      state.sideChatError = res.error || "Failed to load side chat";
+      clearSideChatPoll();
+    }
+  } catch (err) {
+    if (ctrl.signal.aborted || err?.name === "AbortError") return;
+    if (!silent) state.sideChatError = err?.message || "Failed to load side chat";
+  } finally {
+    if (seq === sideChatReqSeq) {
+      state.sideChatLoading = false;
+      if (state.rightPanelOpen && state.rightTab === "sidechat") {
+        patchRightPane();
+      }
+    }
+  }
+}
+
+async function syncSideChatForActiveSession() {
+  const parentId = state.activeDetail?.id || state.selectedId || "";
+  if (state.sideChatParentId !== parentId) {
+    clearSideChatPoll();
+    sideChatReqSeq += 1;
+    if (sideChatAbort) {
+      try { sideChatAbort.abort(); } catch {}
+      sideChatAbort = null;
+    }
+    state.sideChatParentId = parentId;
+    state.sideChatDetail = null;
+    state.sideChatError = "";
+    state.sideChatLoading = false;
+  }
+  const link = getSideChatLink(parentId);
+  if (link?.childSessionId) {
+    await loadSideChatDetail(link.childSessionId, { silent: Boolean(state.sideChatDetail?.id === link.childSessionId) });
+  } else {
+    clearSideChatPoll();
+    state.sideChatDetail = null;
+    state.sideChatError = "";
+    state.sideChatLoading = false;
+    patchRightPane();
+  }
+}
+
+function renderRightSideChatMarkup() {
+  const wb = wbCopy();
+  const parent = state.activeDetail || null;
+  const parentId = parent?.id || state.selectedId || "";
+  if (!parentId || !parent) {
+    return `<div class="wb-empty">${esc(wb.sideChatNoSession || "Open a session first")}</div>`;
+  }
+  const link = getSideChatLink(parentId);
+  const childId = link?.childSessionId || "";
+  const childDetail = childId && state.sideChatDetail?.id === childId ? state.sideChatDetail : null;
+  const st = childDetail?.status || (state.sideChatSending ? "running" : "ready");
+  const isRunning = st === "running" || st === "busy" || st === "streaming" || st === "waiting";
+  const stClass = `status-${esc(st)}`;
+  const eng = childDetail?.engine || parent.engine || "";
+  const engText = engineLabel(eng);
+  const draft = state.sideChatDraftByParent instanceof Map ? String(state.sideChatDraftByParent.get(parentId) || "") : "";
+  const canSend = Boolean(state.capabilities?.agents);
+  const openMainLabel = wb.subagentOpenMain || "Open main";
+  const newLabel = wb.sideChatNewBtn || "New";
+  const stopLabel = wb.sideChatStopBtn || "Stop";
+  const contextTag = wb.sideChatContextTag || "With context above";
+  const parentTitle = resolveDisplayTitleForSession(parent, findBotBySessionKey(parentId));
+
+  const metaBarHtml = `
+    <div class="subagent-drawer-meta">
+      <div class="subagent-drawer-meta-left">
+        <div class="subagent-drawer-heading">
+          <div class="subagent-drawer-title">
+            <span>${esc(wb.tabSideChat || "Side Chat")}</span>
+            <span class="sidechat-context-pill">${esc(contextTag)}</span>
+          </div>
+          <div class="subagent-drawer-submeta">
+            ${engText ? `<span>${esc(engText)}</span>` : ""}
+            ${childId ? `<span class="status-pill ${stClass}"><span class="status-dot"></span><span>${esc(statusLabel(st))}</span></span>` : `<span class="sidechat-parent-title">${esc(parentTitle || parentId)}</span>`}
+          </div>
+        </div>
+      </div>
+      <div class="subagent-drawer-meta-actions">
+        ${childId ? `<button type="button" class="btn btn-icon btn-compact btn-ghost" data-action="refresh-sidechat-drawer" data-tip="${esc(wb.filesRefresh || "Refresh")}" aria-label="${esc(wb.filesRefresh || "Refresh")}">${ICONS.refresh}</button>` : ""}
+        ${childId ? `<button type="button" class="btn btn-icon btn-compact btn-ghost" data-action="promote-sidechat-main" data-session-id="${esc(childId)}" data-tip="${esc(openMainLabel)}" title="${esc(openMainLabel)}" aria-label="${esc(openMainLabel)}">${ICONS.externalLink}</button>` : ""}
+        ${childId ? `<button type="button" class="btn btn-compact btn-ghost" data-action="reset-sidechat" title="${esc(newLabel)}">${esc(newLabel)}</button>` : ""}
+      </div>
+    </div>
+  `;
+
+  let feedHtml = "";
+  if (!childId) {
+    feedHtml = `
+      <div class="sidechat-empty-state">
+        <div class="sidechat-empty-icon">${ICONS.messageSquare}</div>
+        <div class="sidechat-empty-hint">${esc(wb.sideChatEmptyHint || "Ask a side question with context from above without interrupting the main session.")}</div>
+      </div>
+    `;
+  } else if (state.sideChatLoading && !childDetail) {
+    feedHtml = `<div class="wb-empty">${esc(wb.sideChatSending || "Loading...")}</div>`;
+  } else if (state.sideChatError && !childDetail) {
+    feedHtml = `<div class="wb-empty">${esc(state.sideChatError)}</div>`;
+  } else {
+    const tl = Array.isArray(childDetail?.timeline) ? childDetail.timeline : [];
+    const items = [];
+    if (tl.length === 0 && link?.firstPrompt) {
+      items.push(`
+        <div class="subagent-drawer-turn is-user">
+          <div class="subagent-drawer-turn-head">
+            <span>${esc(UI_COPY.session?.roleUser || "User")}</span>
+            <span></span>
+          </div>
+          <div class="subagent-drawer-turn-body">${esc(link.firstPrompt)}</div>
+        </div>
+      `);
+    } else {
+      for (let idx = 0; idx < tl.length; idx += 1) {
+        const item = tl[idx];
+        if (!item) continue;
+        if (item.kind === "process_group" || item.kind === "tool_group") {
+          const normalizedItem = !isRunning && item.active ? { ...item, active: false } : item;
+          items.push(renderProcessGroupMarkup(`sidechat:${childId}`, normalizedItem, idx));
+          continue;
+        }
+        const isUser = item.kind === "user";
+        const roleLbl = isUser ? UI_COPY.session?.roleUser || "User" : UI_COPY.session?.roleAssistant || "Assistant";
+        const rawText = isUser ? stripSideChatContextWrapper(item.text || "") : (item.text || "");
+        const bodyHtml = isUser
+          ? `<div class="subagent-drawer-turn-body">${esc(rawText)}</div>`
+          : `<div class="subagent-drawer-turn-body md-body">${renderMarkdown(rawText, { copyCodeLabel: UI_COPY.session?.copyCode || "Copy" })}</div>`;
+        items.push(`
+          <div class="subagent-drawer-turn${isUser ? " is-user" : ""}">
+            <div class="subagent-drawer-turn-head">
+              <span>${esc(roleLbl)}</span>
+              <span>${esc(formatRelativeTime(item.time))}</span>
+            </div>
+            ${bodyHtml}
+          </div>
+        `);
+      }
+    }
+    feedHtml = items.filter(Boolean).join("") || `<div class="wb-empty">${esc(UI_COPY.session?.empty || "Empty")}</div>`;
+  }
+
+  const inputBarHtml = canSend
+    ? `
+      <div class="subagent-followup-bar">
+        <div class="subagent-followup-box">
+          <textarea id="sidechat-input" class="subagent-followup-input" rows="1" placeholder="${esc(wb.sideChatPlaceholder || "Ask with context from above...")}" ${state.sideChatSending ? "disabled" : ""}>${esc(draft)}</textarea>
+          ${isRunning && childId
+            ? `<button type="button" class="btn btn-icon subagent-followup-send" data-action="stop-sidechat-run" data-session-id="${esc(childId)}" title="${esc(stopLabel)}" aria-label="${esc(stopLabel)}">${ICONS.stop || ICONS.close}</button>`
+            : `<button type="button" class="btn btn-icon btn-gold subagent-followup-send" data-action="send-sidechat-message" data-session-id="${esc(childId)}" title="${esc(wb.subagentSendBtn || "Send")}" aria-label="${esc(wb.subagentSendBtn || "Send")}" ${state.sideChatSending ? "disabled" : ""}>${ICONS.arrowUp}</button>`}
+        </div>
+      </div>
+    `
+    : "";
+
+  return `
+    <div class="subagent-drawer-wrap">
+      ${metaBarHtml}
+      <div class="subagent-drawer-feed">${feedHtml}</div>
+      ${inputBarHtml}
+    </div>
+  `;
+}
+
 function renderLauncherListInnerMarkup() {
   const wb = wbCopy();
   const q = String(state.launcherQuery || "").trim().toLowerCase();
@@ -28527,6 +28950,17 @@ function renderLauncherListInnerMarkup() {
       meta: detailSubagents.length > 0 ? String(detailSubagents.length) : "",
       keywords: "subagents agents 子代理 助手",
     },
+    ...(state.capabilities?.agents && state.activeDetail?.id
+      ? [
+          {
+            tab: "sidechat",
+            icon: ICONS.messageSquare,
+            label: wb.launcherOpenSideChat || wb.tabSideChat || "Side Chat",
+            meta: "",
+            keywords: "side chat context ask branch fork 侧边 聊天 追问 上下文 分支",
+          },
+        ]
+      : []),
     ...(getActiveRtList().length > 0
       ? [{ tab: "replies", icon: ICONS.radio, label: wb.rtTab || "Replies", meta: String(getActiveRtList().filter((t) => t.status === "active").length || getActiveRtList().length), keywords: "replies ticket 外部回执" }]
       : []),
@@ -28769,6 +29203,8 @@ function renderRightPaneMarkup() {
       ? renderRightShellMarkup()
       : state.rightTab === "subagents"
       ? renderRightSubagentsMarkup()
+      : state.rightTab === "sidechat"
+      ? renderRightSideChatMarkup()
       : state.rightTab === "replies"
       ? renderRightRepliesMarkup()
       : renderRightFilesMarkup();
@@ -28781,6 +29217,7 @@ function renderRightPaneMarkup() {
       icon: ICONS.users,
       label: `${wb.tabSubagents || "Subagents"}${detailSubagents.length > 0 ? ` (${detailSubagents.length})` : ""}`,
     },
+    sidechat: { icon: ICONS.messageSquare, label: wb.tabSideChat || "Side Chat" },
     replies: {
       icon: ICONS.radio,
       label: `${wb.rtTab || "Replies"}${activeReplyTicketCount > 0 ? ` (${activeReplyTicketCount})` : ""}`,
@@ -30115,7 +30552,9 @@ function renderBatchBarMarkup() {
         <button type="button" class="btn btn-compact" data-action="batch-clear" ${cnt === 0 ? "disabled" : ""}>${esc(UI_COPY.session.batchClearSel || "Clear")}</button>
         <button type="button" class="btn btn-compact" data-action="batch-copy-links" ${cnt === 0 ? "disabled" : ""}>${esc(UI_COPY.session.batchCopyLinks || "Copy Links")}</button>
         <button type="button" class="btn btn-compact" data-action="batch-copy-summary" ${cnt === 0 ? "disabled" : ""}>${esc(UI_COPY.session.batchCopySummary || "Copy Summary")}</button>
-        <button type="button" class="btn btn-danger btn-compact" data-action="batch-hide" ${cnt === 0 ? "disabled" : ""}>${esc(UI_COPY.session.batchHide || "Hide")}</button>
+        <button type="button" class="btn btn-compact" data-action="batch-move-project" ${cnt === 0 ? "disabled" : ""}>${esc(UI_COPY.session.batchMoveProject || "Move to project")}</button>
+        <button type="button" class="btn btn-compact" data-action="batch-hide" ${cnt === 0 ? "disabled" : ""}>${esc(UI_COPY.session.batchHide || "Hide")}</button>
+        <button type="button" class="btn btn-danger btn-compact" data-action="batch-delete" ${cnt === 0 ? "disabled" : ""}>${esc(UI_COPY.session.batchDelete || "Delete")}</button>
       </div>
     </div>
   `;
@@ -34622,6 +35061,107 @@ function renderModalsMarkup() {
             <button type="button" class="btn" data-action="close-modals" ${modal.deleting ? "disabled" : ""}>${esc(wb.filesCancel || "Cancel")}</button>
             <button type="button" class="btn btn-danger" data-action="files-confirm-delete" ${modal.deleting ? "disabled" : ""}>${esc(
       modal.deleting ? wb.filesDeleting || "Deleting..." : wb.filesDelete || "Delete"
+    )}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (state.sessionMoveModal) {
+    const sCopy = UI_COPY.session || {};
+    const modal = state.sessionMoveModal;
+    const ids = Array.isArray(modal.ids) ? modal.ids : [];
+    const isBatch = ids.length > 1;
+    const singleTarget = !isBatch && ids[0] ? findSessionTitleTarget(ids[0]) : null;
+    const currentKey = !isBatch ? String(singleTarget?.projectKey || "") : "";
+    const hasOverride = ids.some((sid) => Boolean(findSessionTitleTarget(sid)?.hasProjectOverride));
+    const titleText = isBatch
+      ? (sCopy.moveProjectManyTitle || "Move {count} sessions to project").replace("{count}", String(ids.length))
+      : sCopy.moveProjectTitle || "Move to project";
+    const subtitleText = !isBatch ? String(singleTarget?.title || sCopy.untitled || "") : "";
+    return `
+      <div class="modal-backdrop" data-action="close-modals">
+        <div class="modal-card" id="session-move-modal" data-stop-prop="1" role="dialog" aria-modal="true" aria-label="${esc(titleText)}">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(sCopy.moveProjectTag || "SESSION // PROJECT")} ]</span>
+              <h3 class="modal-title">${esc(titleText)}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(sCopy.menuCancel || "Cancel")}" ${modal.moving ? "disabled" : ""}>${ICONS.close}</button>
+          </div>
+          <div class="modal-body">
+            ${subtitleText ? `<div class="field-hint">${esc(subtitleText)}</div>` : ""}
+            <input
+              type="search"
+              class="field-input"
+              id="session-move-search"
+              value="${esc(modal.query || "")}"
+              placeholder="${esc(sCopy.moveProjectSearchPlaceholder || "Search project name or path...")}"
+              autocomplete="off"
+              ${modal.moving ? "disabled" : ""}
+            />
+            <div class="session-move-picker-list" id="session-move-picker-list" role="listbox">
+              ${renderSessionMoveProjectListMarkup(modal, currentKey)}
+            </div>
+          </div>
+          <div class="modal-foot">
+            ${
+              hasOverride
+                ? `<button type="button" class="btn btn-ghost" data-action="session-move-reset" ${modal.moving ? "disabled" : ""}>${esc(sCopy.moveProjectReset || "Reset to default")}</button>`
+                : ""
+            }
+            <button type="button" class="btn" data-action="close-modals" ${modal.moving ? "disabled" : ""}>${esc(sCopy.menuCancel || "Cancel")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (state.sessionDeleteModal) {
+    const sCopy = UI_COPY.session || {};
+    const modal = state.sessionDeleteModal;
+    const items = Array.isArray(modal.items) ? modal.items : [];
+    const shown = items.slice(0, 8);
+    const remain = Math.max(0, items.length - shown.length);
+    const hintText =
+      items.length <= 1
+        ? sCopy.deleteOneHint || "Remove this session from LocalMCP (local engine files on disk will not be deleted):"
+        : (sCopy.deleteManyHint || "Remove {count} selected sessions from LocalMCP (local engine files on disk will not be deleted):").replace("{count}", String(items.length));
+    return `
+      <div class="modal-backdrop" data-action="close-modals">
+        <div class="modal-card" id="session-delete-modal" data-stop-prop="1" role="dialog" aria-modal="true" aria-label="${esc(sCopy.deleteModalTitle || "Delete session")}">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(sCopy.deleteModalTag || "SESSION // DELETE")} ]</span>
+              <h3 class="modal-title">${esc(sCopy.deleteModalTitle || "Delete session")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(sCopy.menuCancel || "Cancel")}" ${modal.deleting ? "disabled" : ""}>${ICONS.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="field-hint">${esc(hintText)}</div>
+            <div class="wb-delete-list">
+              ${shown
+                .map(
+                  (it) => `
+                    <div class="wb-delete-item" title="${esc(it.title || it.id)}">
+                      <span style="color:var(--muted);display:inline-flex;flex-shrink:0;">${ICONS.trash}</span>
+                      <span class="wb-delete-item-path">${esc(it.title || sCopy.untitled || it.id)}</span>
+                    </div>
+                  `
+                )
+                .join("")}
+              ${
+                remain > 0
+                  ? `<div class="wb-delete-item"><span class="field-hint">${esc((sCopy.deleteMoreCount || "+{count} more sessions...").replace("{count}", String(remain)))}</span></div>`
+                  : ""
+              }
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn" data-action="close-modals" ${modal.deleting ? "disabled" : ""}>${esc(sCopy.menuCancel || "Cancel")}</button>
+            <button type="button" class="btn btn-danger" data-action="session-confirm-delete" ${modal.deleting ? "disabled" : ""}>${esc(
+      modal.deleting ? sCopy.deleting || "Deleting..." : sCopy.deleteConfirmBtn || "Delete"
     )}</button>
           </div>
         </div>
@@ -41027,6 +41567,20 @@ document.addEventListener("click", async (e) => {
     return;
   }
 
+  if (action === "batch-move-project") {
+    const ids = Array.from(state.selectedBatchIds);
+    if (ids.length === 0) return;
+    openSessionMoveModal(ids);
+    return;
+  }
+
+  if (action === "batch-delete") {
+    const ids = Array.from(state.selectedBatchIds);
+    if (ids.length === 0) return;
+    openSessionDeleteModal(ids);
+    return;
+  }
+
   if (action === "batch-hide") {
     const count = state.selectedBatchIds.size;
     if (count === 0) return;
@@ -42608,6 +43162,42 @@ document.addEventListener("click", async (e) => {
     return;
   }
 
+  if (action === "session-menu-move-project") {
+    const id = actionEl.dataset.id || state.sessionMenuId || "";
+    closeSessionActionMenu({ skipPatch: true });
+    if (id) openSessionMoveModal([id]);
+    return;
+  }
+
+  if (action === "session-menu-delete") {
+    const id = actionEl.dataset.id || state.sessionMenuId || "";
+    closeSessionActionMenu({ skipPatch: true });
+    if (id) openSessionDeleteModal([id]);
+    return;
+  }
+
+  if (action === "session-move-pick") {
+    const targetPath = actionEl.dataset.projectPath || "";
+    const targetName = actionEl.dataset.projectName || "";
+    const isUngrouped = actionEl.dataset.ungrouped === "1";
+    await confirmMoveSessionsToProject({
+      projectPath: isUngrouped ? "" : targetPath,
+      projectName: isUngrouped ? "" : targetName,
+      ungrouped: isUngrouped,
+    });
+    return;
+  }
+
+  if (action === "session-move-reset") {
+    await confirmMoveSessionsToProject({ reset: true });
+    return;
+  }
+
+  if (action === "session-confirm-delete") {
+    await confirmDeleteSessions();
+    return;
+  }
+
   if (action === "toggle-archived-view") {
     closeSessionActionMenu({ skipPatch: true });
     state.showArchived = !state.showArchived;
@@ -42884,6 +43474,133 @@ document.addEventListener("click", async (e) => {
       state.pendingSubagentClientMsg = null;
       state.subagentDraft = "";
       await loadSubagentDrawerDetail(targetId, { silent: true });
+    } else {
+      pushToast(res.data?.error || res.error || UI_COPY.session.sendFailed || "Send failed", true);
+      patchRightPane();
+    }
+    return;
+  }
+
+  if (action === "refresh-sidechat-drawer") {
+    const parentId = state.activeDetail?.id || state.selectedId || "";
+    const link = getSideChatLink(parentId);
+    if (link?.childSessionId) {
+      await loadSideChatDetail(link.childSessionId);
+    }
+    return;
+  }
+
+  if (action === "reset-sidechat") {
+    const parentId = state.activeDetail?.id || state.selectedId || "";
+    clearSideChatPoll();
+    sideChatReqSeq += 1;
+    if (sideChatAbort) {
+      try { sideChatAbort.abort(); } catch {}
+      sideChatAbort = null;
+    }
+    if (parentId) {
+      setSideChatLink(parentId, null);
+      if (state.sideChatDraftByParent instanceof Map) state.sideChatDraftByParent.delete(parentId);
+    }
+    state.sideChatDetail = null;
+    state.sideChatError = "";
+    state.sideChatLoading = false;
+    state.sideChatSending = false;
+    patchRightPane();
+    requestAnimationFrame(() => document.getElementById("sidechat-input")?.focus());
+    return;
+  }
+
+  if (action === "promote-sidechat-main") {
+    const targetId = actionEl.dataset.sessionId || "";
+    if (targetId) {
+      clearSideChatPoll();
+      const currentSid = state.activeDetail?.id || state.selectedId || "";
+      if (currentSid && currentSid !== targetId) {
+        if (!Array.isArray(state.sessionReturnStack)) state.sessionReturnStack = [];
+        if (state.sessionReturnStack[state.sessionReturnStack.length - 1] !== currentSid) {
+          state.sessionReturnStack.push(currentSid);
+        }
+        state._preservingReturnStack = true;
+      }
+      if (state.rightPanelOpen && isDrawerRightViewport()) {
+        state.rightPanelOpen = false;
+        localStorage.setItem("lmcp_ui_right_open", "0");
+        patchDrawerClassesOnly();
+      }
+      await selectSessionById(targetId);
+    }
+    return;
+  }
+
+  if (action === "stop-sidechat-run") {
+    const targetId = actionEl.dataset.sessionId || "";
+    if (!targetId) return;
+    await apiFetch("/api/ui/sessions/stop", {
+      method: "POST",
+      timeoutMs: HTTP_WRITE_TIMEOUT_MS,
+      body: JSON.stringify({ id: targetId }),
+    }).catch(() => null);
+    await loadSideChatDetail(targetId, { silent: true });
+    return;
+  }
+
+  if (action === "send-sidechat-message") {
+    const parent = state.activeDetail || null;
+    const parentId = parent?.id || state.selectedId || "";
+    if (!parentId || !parent || state.sideChatSending) return;
+    const draft = state.sideChatDraftByParent instanceof Map ? String(state.sideChatDraftByParent.get(parentId) || "") : "";
+    const prompt = draft.trim();
+    if (!prompt) return;
+    const existingLink = getSideChatLink(parentId);
+    const clientMsgId = createClientMsgId();
+    state.sideChatSending = true;
+    state.sideChatError = "";
+    patchRightPane();
+    let res = { ok: false, error: "" };
+    try {
+      if (existingLink?.childSessionId) {
+        res = await apiFetch("/api/ui/sessions/send", {
+          method: "POST",
+          timeoutMs: HTTP_WRITE_TIMEOUT_MS,
+          headers: { "X-Idempotency-Key": clientMsgId },
+          body: JSON.stringify({ id: existingLink.childSessionId, prompt, clientMsgId }),
+        });
+      } else {
+        const contextualPrompt = buildSideChatContextPrompt(parent, prompt);
+        res = await apiFetch("/api/ui/sessions/create", {
+          method: "POST",
+          timeoutMs: HTTP_WRITE_TIMEOUT_MS,
+          headers: { "X-Idempotency-Key": clientMsgId },
+          body: JSON.stringify({
+            clientMsgId,
+            engine: parent.engine || "auto",
+            cwd: parent.cwd || getActiveWorkspaceCwd() || "",
+            model: parent.model || "",
+            effort: parent.effort || "",
+            newSession: true,
+            prompt: contextualPrompt,
+          }),
+        });
+      }
+    } catch (err) {
+      res = { ok: false, error: err?.message || UI_COPY.session.sendFailed || "Send failed" };
+    } finally {
+      state.sideChatSending = false;
+    }
+    if (res.ok) {
+      if (state.sideChatDraftByParent instanceof Map) state.sideChatDraftByParent.delete(parentId);
+      const nextChildId = existingLink?.childSessionId || res.data?.sessionKey || res.data?.session?.id || "";
+      if (nextChildId) {
+        if (!existingLink?.childSessionId) {
+          setSideChatLink(parentId, { childSessionId: nextChildId, firstPrompt: prompt, createdAt: Date.now() });
+        }
+        await loadSideChatDetail(nextChildId, { silent: Boolean(state.sideChatDetail?.id === nextChildId) });
+        scheduleSideChatPoll(nextChildId);
+        void refreshSessionsSlice({ background: true });
+      } else {
+        patchRightPane();
+      }
     } else {
       pushToast(res.data?.error || res.error || UI_COPY.session.sendFailed || "Send failed", true);
       patchRightPane();
@@ -43877,7 +44594,7 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "close-modals") {
-    if (state.filesDeleteModal?.deleting) return;
+    if (state.filesDeleteModal?.deleting || state.sessionDeleteModal?.deleting || state.sessionMoveModal?.moving) return;
     if (state.shareModal?.busy) return;
     closeActiveModal({ patch: false });
     render();
@@ -44208,6 +44925,17 @@ document.addEventListener("input", async (e) => {
     }
     return;
   }
+  if (e.target.id === "session-move-search" && state.sessionMoveModal) {
+    state.sessionMoveModal.query = e.target.value;
+    const listEl = document.getElementById("session-move-picker-list");
+    if (listEl) {
+      const ids = Array.isArray(state.sessionMoveModal.ids) ? state.sessionMoveModal.ids : [];
+      const singleTarget = ids.length === 1 ? findSessionTitleTarget(ids[0]) : null;
+      const currentKey = ids.length === 1 ? String(singleTarget?.projectKey || "") : "";
+      listEl.innerHTML = renderSessionMoveProjectListMarkup(state.sessionMoveModal, currentKey);
+    }
+    return;
+  }
   if (e.target.id === "bot-template-search") {
     state.botTemplateQuery = e.target.value;
     const caret = e.target.selectionStart ?? e.target.value.length;
@@ -44417,6 +45145,13 @@ document.addEventListener("input", async (e) => {
   }
   if (e.target.id === "subagent-followup-input") {
     state.subagentDraft = e.target.value;
+    return;
+  }
+  if (e.target.id === "sidechat-input") {
+    const parentId = state.activeDetail?.id || state.selectedId || "";
+    if (parentId && state.sideChatDraftByParent instanceof Map) {
+      state.sideChatDraftByParent.set(parentId, e.target.value);
+    }
     return;
   }
   if (e.target.id === "composer-input" && state.activeDetail) {
@@ -44737,6 +45472,16 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (
+    e.target.id === "sidechat-input" &&
+    e.key === "Enter" &&
+    !e.shiftKey
+  ) {
+    e.preventDefault();
+    const btn = document.querySelector('[data-action="send-sidechat-message"]');
+    btn?.click();
+    return;
+  }
+  if (
     e.target.id === "room-composer-input" &&
     (state.roomComposerPopover === "mention" || state.roomComposerPopover === "skills")
   ) {
@@ -44819,7 +45564,7 @@ document.addEventListener("keydown", (e) => {
       state.botProfile.menuOpen = false;
       render({ skipHistorySync: true });
     } else if (hasAnyOpenModal()) {
-      if (state.filesDeleteModal?.deleting) return;
+      if (state.filesDeleteModal?.deleting || state.sessionDeleteModal?.deleting || state.sessionMoveModal?.moving) return;
       closeActiveModal();
     } else if (state.filesPathEditing) {
       state.filesPathEditing = false;
@@ -46210,6 +46955,7 @@ document.addEventListener("submit", async (e) => {
       permissions: { engineModes },
     };
     Object.assign(d, { name, purpose, note, avatar: avatarValue, avatarUrl: rawAvatarUrl, defaultEngine: engine, defaultModel: model, defaultEffort: effort, defaultCwd, soul: String(fd.get("soul") || ""), memory: String(fd.get("memory") || ""), ...(d.agentsSupported ? { agents: String(fd.get("agents") || "") } : {}) });
+    let creating = !d.botId;
     state.botSaving = true;
     render({ skipHistorySync: true });
     try {
@@ -46223,7 +46969,7 @@ document.addEventListener("submit", async (e) => {
         else if (existing.status !== 404) throw new Error(existing.data?.error || roomCopy().botUnavailable || "Bot is not ready");
       }
       requireSameDevice();
-      const creating = !d.botId;
+      creating = !d.botId;
       if (creating) d.createAttempted = true;
       const patchBody = { ...body };
       if (!creating && JSON.stringify(d.permissions?.engineModes || {}) === JSON.stringify(body.permissions.engineModes)) delete patchBody.permissions;
@@ -46238,17 +46984,28 @@ document.addEventListener("submit", async (e) => {
         const saved = await apiFetch(`/api/ui/bots/${encodeURIComponent(d.botId)}/documents`, { method: "PUT", body: JSON.stringify({ name, content }) });
         if (!saved.ok) throw new Error(saved.data?.error || roomCopy().botUnavailable || "Bot is not ready");
       }
+      const savedBot = result.data.bot;
+      const savedBotId = savedBot.botId;
       requireSameDevice();
       const list = await apiFetch("/api/ui/bots");
       requireSameDevice();
       if (list.ok && Array.isArray(list.data?.bots)) state.botList = list.data.bots;
+      if (savedBotId && !state.botList.some((b) => b?.botId === savedBotId)) {
+        state.botList = [{ ...savedBot, runtime: result.data.runtime || {} }, ...state.botList];
+      }
       state.botEditor = null;
+      state.botSaving = false;
       pushToast(roomCopy().botSaved || "Bot saved");
+      if (creating && savedBotId) {
+        state.botManagerOpen = false;
+        await openBotDirectChat(savedBotId, { autoStart: true });
+        return;
+      }
     } catch (err) {
       pushToast(err?.message || roomCopy().botUnavailable || "Bot is not ready", true);
     } finally {
       state.botSaving = false;
-      render({ skipHistorySync: true });
+      if (state.botManagerOpen || !creating) render({ skipHistorySync: true });
     }
     return;
   }
@@ -47852,6 +48609,10 @@ function syncSessionActionMenuPortal() {
         <span class="session-action-menu-ico">${ICONS.fileEdit}</span>
         <span class="session-action-menu-label">${esc(UI_COPY.session.rename || "Rename")}</span>
       </button>
+      <button type="button" class="session-action-menu-item" role="menuitem" data-action="session-menu-move-project" data-id="${esc(id)}">
+        <span class="session-action-menu-ico">${ICONS.folderInput}</span>
+        <span class="session-action-menu-label">${esc(UI_COPY.session.moveToProject || "Move to project")}</span>
+      </button>
       ${
         isMobileSheet && state.capabilities?.publicShare !== false
           ? `<button type="button" class="session-action-menu-item" role="menuitem" data-action="open-share-modal" data-id="${esc(id)}">
@@ -47899,6 +48660,10 @@ function syncSessionActionMenuPortal() {
       <button type="button" class="session-action-menu-item" role="menuitem" data-action="session-menu-archive" data-id="${esc(id)}">
         <span class="session-action-menu-ico">${isArchived ? ICONS.archiveRestore : ICONS.archive}</span>
         <span class="session-action-menu-label">${esc(isArchived ? UI_COPY.session.unarchive || "Unarchive" : UI_COPY.session.archive || "Archive")}</span>
+      </button>
+      <button type="button" class="session-action-menu-item is-danger" role="menuitem" data-action="session-menu-delete" data-id="${esc(id)}">
+        <span class="session-action-menu-ico">${ICONS.trash}</span>
+        <span class="session-action-menu-label">${esc(UI_COPY.session.delete || "Delete session")}</span>
       </button>
     </div>
   `;
@@ -48013,6 +48778,336 @@ async function togglePinSession(id, requestedScope = "") {
     patchSessionListOnly({ force: true });
     patchActiveDetailHeaderIfNeeded(id);
     pushToast(`${UI_COPY.session.pinFailed || "Pin failed"}: ${err?.message || String(err)}`, true);
+  }
+}
+
+function getMoveSessionProjectOptions() {
+  const opts = [];
+  const seen = new Set();
+  for (const p of getCreateProjectOptions()) {
+    if (!p?.path) continue;
+    const key = normalizeWorkspacePathKey(p.path);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    opts.push({
+      key,
+      path: p.path,
+      name: p.name || shortPath(p.path),
+      sub: p.sub || shortPath(p.path),
+    });
+  }
+  for (const g of Array.isArray(state.stats?.projectGroups) ? state.stats.projectGroups : []) {
+    if (!g || g.isUngrouped || !g.path) continue;
+    const key = g.key || normalizeWorkspacePathKey(g.path);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    opts.push({
+      key,
+      path: g.path,
+      name: g.name || shortPath(g.path),
+      sub: shortPath(g.path),
+    });
+  }
+  return opts;
+}
+
+function renderSessionMoveProjectListMarkup(modal, currentKey = "") {
+  const sCopy = UI_COPY.session || {};
+  const q = String(modal?.query || "").trim().toLowerCase();
+  const isBatch = Array.isArray(modal?.ids) && modal.ids.length > 1;
+  const allProjects = getMoveSessionProjectOptions();
+  const filtered = q
+    ? allProjects.filter(
+        (p) =>
+          String(p.name || "").toLowerCase().includes(q) ||
+          String(p.path || "").toLowerCase().includes(q)
+      )
+    : allProjects;
+  const ungroupedLabel = sCopy.moveProjectUngrouped || "Ungrouped";
+  const showUngrouped = !q || ungroupedLabel.toLowerCase().includes(q) || "ungrouped".includes(q);
+  const currentNorm = normalizeWorkspacePathKey(currentKey);
+
+  const rows = [];
+  for (const p of filtered) {
+    const isCurrent = !isBatch && Boolean(currentKey) && (p.key === currentKey || normalizeWorkspacePathKey(p.path) === currentNorm);
+    rows.push(`
+      <button
+        type="button"
+        class="session-move-picker-item${isCurrent ? " is-current" : ""}"
+        role="option"
+        aria-selected="${isCurrent ? "true" : "false"}"
+        data-action="session-move-pick"
+        data-project-path="${esc(p.path)}"
+        data-project-name="${esc(p.name)}"
+        ${modal?.moving || isCurrent ? "disabled" : ""}
+      >
+        <span class="session-move-picker-ico">${ICONS.folder}</span>
+        <span class="session-move-picker-meta">
+          <span class="session-move-picker-name">${esc(p.name)}</span>
+          <span class="session-move-picker-sub">${esc(p.sub || p.path)}</span>
+        </span>
+        ${isCurrent ? `<span class="session-move-picker-badge">${esc(sCopy.moveProjectCurrent || "Current")}</span>` : ""}
+      </button>
+    `);
+  }
+  if (showUngrouped) {
+    const isCurrentUngrouped = !isBatch && !currentKey;
+    rows.push(`
+      <button
+        type="button"
+        class="session-move-picker-item${isCurrentUngrouped ? " is-current" : ""}"
+        role="option"
+        aria-selected="${isCurrentUngrouped ? "true" : "false"}"
+        data-action="session-move-pick"
+        data-ungrouped="1"
+        ${modal?.moving || isCurrentUngrouped ? "disabled" : ""}
+      >
+        <span class="session-move-picker-ico">${ICONS.folderInput}</span>
+        <span class="session-move-picker-meta">
+          <span class="session-move-picker-name">${esc(ungroupedLabel)}</span>
+        </span>
+        ${isCurrentUngrouped ? `<span class="session-move-picker-badge">${esc(sCopy.moveProjectCurrent || "Current")}</span>` : ""}
+      </button>
+    `);
+  }
+  if (rows.length === 0) {
+    return `<div class="session-move-picker-empty">${esc(sCopy.moveProjectEmpty || "No matching projects")}</div>`;
+  }
+  return rows.join("");
+}
+
+function applyLocalSessionProjectMove(id, { projectKey = "", projectPath = "", projectName = "", hasProjectOverride = false, pinned, pinScope } = {}) {
+  let prevGroupKey = null;
+  const applyObj = (obj) => {
+    if (!obj) return;
+    if (prevGroupKey === null) prevGroupKey = obj.projectKey || "__ungrouped__";
+    obj.projectKey = projectKey;
+    obj.projectPath = projectPath;
+    obj.projectName = projectName;
+    if (hasProjectOverride) obj.hasProjectOverride = true;
+    else delete obj.hasProjectOverride;
+    delete obj.isWorktree;
+    delete obj.worktreeName;
+    if (typeof pinned === "boolean") {
+      if (pinned) {
+        obj.pinned = true;
+        obj.pinScope = pinScope === "project" ? "project" : "global";
+      } else {
+        delete obj.pinned;
+        delete obj.pinScope;
+        delete obj.pinnedAt;
+      }
+    }
+  };
+  for (const s of state.sessions) {
+    if (s?.id === id) applyObj(s);
+  }
+  if (state.activeDetail?.id === id) applyObj(state.activeDetail);
+  const cached = getDetailCache(id)?.session;
+  if (cached) applyObj(cached);
+  const nextGroupKey = projectKey || "__ungrouped__";
+  if (Array.isArray(state.stats?.projectGroups) && prevGroupKey !== null && prevGroupKey !== nextGroupKey) {
+    const groups = state.stats.projectGroups;
+    const oldGrp = groups.find((g) => g?.key === prevGroupKey);
+    if (oldGrp) {
+      oldGrp.totalCount = Math.max(0, Number(oldGrp.totalCount || 0) - 1);
+      oldGrp.loadedCount = Math.max(0, Number(oldGrp.loadedCount || 0) - 1);
+    }
+    let newGrp = groups.find((g) => g?.key === nextGroupKey);
+    if (newGrp) {
+      newGrp.totalCount = Number(newGrp.totalCount || 0) + 1;
+      newGrp.loadedCount = Number(newGrp.loadedCount || 0) + 1;
+    } else {
+      newGrp = {
+        key: nextGroupKey,
+        name: nextGroupKey === "__ungrouped__" ? "" : projectName || shortPath(projectPath),
+        path: nextGroupKey === "__ungrouped__" ? "" : projectPath,
+        isUngrouped: nextGroupKey === "__ungrouped__",
+        inAllowedRoots: true,
+        branch: "",
+        totalCount: 1,
+        recentCount: 1,
+        loadedCount: 1,
+        runningCount: 0,
+        waitingCount: 0,
+        activeCount: 0,
+        readyCount: 1,
+        errorCount: 0,
+        hasMore: false,
+        lastActiveAt: new Date().toISOString(),
+      };
+      groups.unshift(newGrp);
+    }
+  }
+  state.expandedProjects.set(nextGroupKey, true);
+}
+
+function removeSessionLocally(id) {
+  if (!id) return false;
+  const existing = (state.sessions || []).find((s) => s?.id === id) || null;
+  if (existing && Array.isArray(state.stats?.projectGroups)) {
+    const gKey = existing.projectKey || "__ungrouped__";
+    const grp = state.stats.projectGroups.find((g) => g?.key === gKey);
+    if (grp) {
+      grp.totalCount = Math.max(0, Number(grp.totalCount || 0) - 1);
+      grp.loadedCount = Math.max(0, Number(grp.loadedCount || 0) - 1);
+    }
+  }
+  state.sessions = (state.sessions || []).filter((s) => s?.id !== id);
+  state.selectedBatchIds.delete(id);
+  if (state.hiddenSessionIds.has(id)) {
+    state.hiddenSessionIds.delete(id);
+    writeJsonStorage(HIDDEN_SESSIONS_KEY, Array.from(state.hiddenSessionIds));
+  }
+  detailCache.delete(id);
+  state.openedSessions.delete(id);
+  if (state.showArchived && getArchivedSessionsCount() === 0) {
+    state.showArchived = false;
+  }
+  if (state.selectedId === id || state.activeDetail?.id === id) {
+    state.selectedId = "";
+    state.activeDetail = null;
+    state.mobileDetailOpen = false;
+    return true;
+  }
+  return false;
+}
+
+function openSessionMoveModal(rawIds) {
+  const ids = Array.from(new Set((Array.isArray(rawIds) ? rawIds : [rawIds]).map((x) => String(x || "").trim()).filter(Boolean)));
+  if (ids.length === 0) return;
+  closeActiveModal({ patch: false });
+  state.sessionMoveModal = { ids, query: "", moving: false };
+  render();
+  setTimeout(() => {
+    const inp = document.getElementById("session-move-search");
+    if (inp && !isPhoneViewport()) inp.focus({ preventScroll: true });
+  }, 0);
+}
+
+function openSessionDeleteModal(rawIds) {
+  const ids = Array.from(new Set((Array.isArray(rawIds) ? rawIds : [rawIds]).map((x) => String(x || "").trim()).filter(Boolean)));
+  if (ids.length === 0) return;
+  const items = ids.map((id) => {
+    const target = findSessionTitleTarget(id);
+    return { id, title: target?.title || UI_COPY.session?.untitled || id };
+  });
+  closeActiveModal({ patch: false });
+  state.sessionDeleteModal = { ids, items, deleting: false };
+  render();
+}
+
+async function confirmMoveSessionsToProject({ projectPath = "", projectName = "", ungrouped = false, reset = false } = {}) {
+  const modal = state.sessionMoveModal;
+  if (!modal || modal.moving) return;
+  const ids = Array.isArray(modal.ids) ? [...modal.ids] : [];
+  if (ids.length === 0) return;
+  modal.moving = true;
+  render();
+
+  const sCopy = UI_COPY.session || {};
+  try {
+    const body =
+      ids.length === 1
+        ? { id: ids[0], projectPath, projectName, ungrouped, reset }
+        : { ids, projectPath, projectName, ungrouped, reset };
+    const res = await apiFetch("/api/ui/sessions/move-project", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw new Error(res.data?.error || sCopy.moveProjectFailed || "Failed to move project");
+    }
+    const payload = res.data || {};
+    const results = Array.isArray(payload.results) && payload.results.length > 0 ? payload.results : [payload];
+    for (const r of results) {
+      if (!r?.id) continue;
+      applyLocalSessionProjectMove(r.id, {
+        projectKey: String(r.projectKey || ""),
+        projectPath: String(r.projectPath || ""),
+        projectName: String(r.projectName || ""),
+        hasProjectOverride: Boolean(r.hasProjectOverride),
+        pinned: typeof r.pinned === "boolean" ? r.pinned : undefined,
+        pinScope: typeof r.pinScope === "string" ? r.pinScope : undefined,
+      });
+    }
+    if (ids.length > 1) {
+      state.selectedBatchIds.clear();
+      state.lastBatchAnchorId = "";
+      state.batchMode = false;
+    }
+    state.sessionMoveModal = null;
+    render();
+    void refreshSessionsSlice({ background: true });
+
+    const first = results[0] || {};
+    const label = String(first.projectName || projectName || (first.projectPath ? shortPath(first.projectPath) : "") || "");
+    if (reset) {
+      pushToast(sCopy.moveProjectResetToast || "Reset to default project");
+    } else if (!first.projectKey) {
+      pushToast(
+        ids.length > 1
+          ? (sCopy.movedManyToUngroupedToast || "Moved {count} sessions to Ungrouped").replace("{count}", String(ids.length))
+          : sCopy.movedToUngroupedToast || "Moved to Ungrouped"
+      );
+    } else {
+      pushToast(
+        ids.length > 1
+          ? (sCopy.movedManyToProjectToast || "Moved {count} sessions to {project}")
+              .replace("{count}", String(ids.length))
+              .replace("{project}", label)
+          : (sCopy.movedToProjectToast || "Moved to project: {project}").replace("{project}", label)
+      );
+    }
+  } catch (err) {
+    if (state.sessionMoveModal === modal) {
+      modal.moving = false;
+      render();
+    }
+    pushToast(`${sCopy.moveProjectFailed || "Failed to move project"}: ${err?.message || String(err)}`, true);
+  }
+}
+
+async function confirmDeleteSessions() {
+  const modal = state.sessionDeleteModal;
+  if (!modal || modal.deleting) return;
+  const ids = Array.isArray(modal.ids) ? [...modal.ids] : [];
+  if (ids.length === 0) return;
+  modal.deleting = true;
+  render();
+
+  const sCopy = UI_COPY.session || {};
+  try {
+    const body = ids.length === 1 ? { id: ids[0] } : { ids };
+    const res = await apiFetch("/api/ui/sessions/delete", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw new Error(res.data?.error || sCopy.deleteFailed || "Delete failed");
+    }
+    for (const id of ids) {
+      removeSessionLocally(id);
+    }
+    if (ids.length > 1) {
+      state.selectedBatchIds.clear();
+      state.lastBatchAnchorId = "";
+      state.batchMode = false;
+    }
+    state.sessionDeleteModal = null;
+    render();
+    void refreshSessionsSlice({ background: true });
+    pushToast(
+      ids.length > 1
+        ? (sCopy.deletedManyToast || "Deleted {count} sessions").replace("{count}", String(ids.length))
+        : sCopy.deletedToast || "Session deleted"
+    );
+  } catch (err) {
+    if (state.sessionDeleteModal === modal) {
+      modal.deleting = false;
+      render();
+    }
+    pushToast(`${sCopy.deleteFailed || "Delete failed"}: ${err?.message || String(err)}`, true);
   }
 }
 

@@ -23,6 +23,7 @@ import { getEnginePermissionSpec, isAcpPolicyMode } from "../../agents/permissio
 import { resolveSessionControlCapabilities } from "../../agents/session-control.js";
 import { isPlaceholderModelName } from "../copy.js";
 import { isPidAlive, killProcessTree } from "../../agents/process-utils.js";
+import { normalizeCanonicalKey } from "../../agents/project-grouping.js";
 import { normalizeProjectPathKey } from "../../agents/projects.js";
 import { createQuotaService } from "../engine-quota.js";
 import { annotateSessionsWithProjects, hydrateDshEntryIfNeeded, paginateSessionsIndex } from "../session-index.js";
@@ -112,6 +113,9 @@ export function createSessionController({
   // Map<sessionId, { pinnedAt: number, scope: "global" | "project" }>
   const pinnedSessions = new Map();
   const archivedSessions = new Map();
+  const deletedSessions = new Map();
+  // Map<sessionId, { projectKey: string, projectPath: string, projectName: string, ungrouped: boolean, updatedAt: number }>
+  const projectOverrides = new Map();
   // Map<engine, string> persisted permission mode overrides selected by the user
   const enginePermissionModes = new Map();
   // Map<canonicalSessionKey, { model: string, effort: string, permissionMode: string, updatedAt: number }>
@@ -166,6 +170,32 @@ export function createSessionController({
             if (k && ts > 0) archivedSessions.set(k, ts);
           }
         }
+        if (parsed.deleted && typeof parsed.deleted === "object") {
+          for (const [k, v] of Object.entries(parsed.deleted)) {
+            const ts = Number(v) || 0;
+            if (k && ts > 0) deletedSessions.set(k, ts);
+          }
+        }
+        if (parsed.projectOverrides && typeof parsed.projectOverrides === "object") {
+          for (const [k, v] of Object.entries(parsed.projectOverrides)) {
+            if (!k || !v || typeof v !== "object") continue;
+            const ungrouped = Boolean(v.ungrouped || (!v.projectKey && !v.projectPath));
+            const rawPath = ungrouped ? "" : String(v.projectPath || "").trim();
+            const rawKey = ungrouped
+              ? ""
+              : normalizeCanonicalKey(rawPath || v.projectKey || "") || String(v.projectKey || "").trim();
+            const rawName = ungrouped
+              ? ""
+              : String(v.projectName || (rawPath ? path.basename(rawPath) : "") || "").trim();
+            projectOverrides.set(k, {
+              projectKey: rawKey,
+              projectPath: rawPath,
+              projectName: rawName,
+              ungrouped,
+              updatedAt: Number(v.updatedAt) || Date.now(),
+            });
+          }
+        }
         if (typeof parsed.runningSendMode === "string" && parsed.runningSendMode.trim()) {
           runningSendModePref = normalizeRunningSendMode(parsed.runningSendMode);
           if (config?.state) config.state.runningSendMode = runningSendModePref;
@@ -207,6 +237,61 @@ export function createSessionController({
     }
   }
 
+  if (uiDb) {
+    try {
+      if (typeof uiDb.getDeletedSessions === "function") {
+        for (const row of uiDb.getDeletedSessions()) {
+          if (row?.id && row.deletedAt > 0 && !deletedSessions.has(row.id)) {
+            deletedSessions.set(row.id, row.deletedAt);
+          }
+        }
+      }
+      if (typeof uiDb.getSessionProjectOverrides === "function") {
+        for (const row of uiDb.getSessionProjectOverrides()) {
+          if (!row?.id || deletedSessions.has(row.id) || projectOverrides.has(row.id)) continue;
+          const ungrouped = Boolean(row.ungrouped || (!row.projectKey && !row.projectPath));
+          const rawPath = ungrouped ? "" : String(row.projectPath || "").trim();
+          const rawKey = ungrouped
+            ? ""
+            : normalizeCanonicalKey(rawPath || row.projectKey || "") || String(row.projectKey || "").trim();
+          const rawName = ungrouped
+            ? ""
+            : String(row.projectName || (rawPath ? path.basename(rawPath) : "") || "").trim();
+          projectOverrides.set(row.id, {
+            projectKey: rawKey,
+            projectPath: rawPath,
+            projectName: rawName,
+            ungrouped,
+            updatedAt: Number(row.updatedAt) || Date.now(),
+          });
+        }
+      }
+      if (deletedSessions.size > 0) {
+        uiDb.deleteSessions?.(Array.from(deletedSessions.keys()));
+        if (typeof uiDb.markSessionDeleted === "function") {
+          for (const [sid, ts] of deletedSessions.entries()) {
+            uiDb.markSessionDeleted(sid, ts);
+          }
+        }
+      }
+      if (projectOverrides.size > 0 && typeof uiDb.setSessionProject === "function") {
+        for (const [sid, ov] of projectOverrides.entries()) {
+          if (deletedSessions.has(sid)) continue;
+          uiDb.setSessionProjectOverride?.(sid, ov);
+          uiDb.setSessionProject(sid, {
+            projectKey: ov.ungrouped ? "" : ov.projectKey,
+            projectPath: ov.ungrouped ? "" : ov.projectPath,
+            projectName: ov.ungrouped ? "" : ov.projectName,
+            worktreeName: "",
+            isWorktree: false,
+          });
+        }
+      }
+    } catch {
+      // non-fatal startup reconciliation
+    }
+  }
+
   function persistCustomTitles() {
     if (!customTitlesPath) return;
     try {
@@ -233,6 +318,8 @@ export function createSessionController({
         pinned: pinnedTimestamps,
         pinnedScopes: pinnedScopesObj,
         archived: Object.fromEntries(archivedSessions.entries()),
+        deleted: Object.fromEntries(deletedSessions.entries()),
+        projectOverrides: Object.fromEntries(projectOverrides.entries()),
         runningSendMode: runningSendModePref,
         agentIdleStopMinutes: agentIdleStopMinutesPref,
         botMemoryEnabled: botMemoryEnabledPref,
@@ -326,7 +413,8 @@ export function createSessionController({
     const pinnedAt = pinnedEntry?.pinnedAt || 0;
     const pinScope = pinnedAt > 0 ? (pinnedEntry.scope === "project" ? "project" : "global") : "";
     const archivedAt = archivedSessions.get(session.id) || 0;
-    if (!custom && !pinnedAt && !archivedAt) return session;
+    const projectOverride = projectOverrides.get(session.id) || null;
+    if (!custom && !pinnedAt && !archivedAt && !projectOverride) return session;
     const next = { ...session };
     if (custom) {
       next.originalTitle = session.originalTitle || session.title || "";
@@ -342,7 +430,214 @@ export function createSessionController({
       next.archived = true;
       next.archivedAt = archivedAt;
     }
+    if (projectOverride) {
+      next.projectKey = projectOverride.ungrouped ? "" : projectOverride.projectKey;
+      next.projectPath = projectOverride.ungrouped ? "" : projectOverride.projectPath;
+      next.projectName = projectOverride.ungrouped ? "" : projectOverride.projectName;
+      next.hasProjectOverride = true;
+      delete next.isWorktree;
+      delete next.worktreeName;
+    }
     return next;
+  }
+
+  function moveSessionToProject(
+    id,
+    { projectPath = "", projectKey = "", projectName = "", ungrouped = false, reset = false } = {}
+  ) {
+    const cleanId = String(id || "").trim();
+    if (!cleanId) throw new Error("Missing session id");
+    if (deletedSessions.has(cleanId)) throw new Error("Session has been deleted");
+
+    const snap = snapshotStore.getSnapshot();
+    const existing = snap.byKey.get(cleanId) || uiDb?.getSession(cleanId) || null;
+    const projectsRaw = snapshotStore.getCachedProjects(snap.sortedList || []);
+
+    let finalMeta = {
+      projectKey: "",
+      projectPath: "",
+      projectName: "",
+      worktreeName: "",
+      isWorktree: false,
+      hasProjectOverride: false,
+    };
+
+    if (reset) {
+      projectOverrides.delete(cleanId);
+      uiDb?.deleteSessionProjectOverride?.(cleanId);
+      if (existing) {
+        const [natural] = annotateSessionsWithProjects([existing], projectsRaw, { projectOverrides: null });
+        if (natural) {
+          finalMeta = {
+            projectKey: String(natural.projectKey || ""),
+            projectPath: String(natural.projectPath || ""),
+            projectName: String(natural.projectName || ""),
+            worktreeName: String(natural.worktreeName || ""),
+            isWorktree: Boolean(natural.isWorktree),
+            hasProjectOverride: false,
+          };
+        }
+      }
+    } else {
+      const cleanPath = String(projectPath || "").trim();
+      const cleanKey = String(projectKey || "").trim();
+      const cleanName = String(projectName || "").trim();
+      const wantsUngrouped =
+        Boolean(ungrouped) ||
+        cleanPath === "__ungrouped__" ||
+        cleanKey === "__ungrouped__" ||
+        (!cleanPath && !cleanKey);
+
+      if (wantsUngrouped) {
+        const ov = {
+          projectKey: "",
+          projectPath: "",
+          projectName: "",
+          ungrouped: true,
+          updatedAt: Date.now(),
+        };
+        projectOverrides.set(cleanId, ov);
+        uiDb?.setSessionProjectOverride?.(cleanId, ov);
+        finalMeta = {
+          projectKey: "",
+          projectPath: "",
+          projectName: "",
+          worktreeName: "",
+          isWorktree: false,
+          hasProjectOverride: true,
+        };
+      } else {
+        const probeKey = normalizeCanonicalKey(cleanPath || cleanKey) || cleanKey;
+        const matched =
+          projectsRaw.find((p) => p?.path && normalizeCanonicalKey(p.path) === probeKey) ||
+          projectsRaw.find((p) => p?.name && cleanName && p.name.toLowerCase() === cleanName.toLowerCase()) ||
+          null;
+        const resolvedPath = String(cleanPath || matched?.path || "").trim();
+        const resolvedKey = normalizeCanonicalKey(resolvedPath || cleanKey) || probeKey;
+        const resolvedName = String(
+          cleanName || matched?.name || (resolvedPath ? path.basename(resolvedPath) : "") || resolvedKey
+        ).trim();
+        if (!resolvedKey) throw new Error("Missing target project");
+        const ov = {
+          projectKey: resolvedKey,
+          projectPath: resolvedPath,
+          projectName: resolvedName,
+          ungrouped: false,
+          updatedAt: Date.now(),
+        };
+        projectOverrides.set(cleanId, ov);
+        uiDb?.setSessionProjectOverride?.(cleanId, ov);
+        finalMeta = {
+          projectKey: resolvedKey,
+          projectPath: resolvedPath,
+          projectName: resolvedName,
+          worktreeName: "",
+          isWorktree: false,
+          hasProjectOverride: true,
+        };
+      }
+    }
+
+    const existingPin = pinnedSessions.get(cleanId) || null;
+    if (!finalMeta.projectKey && existingPin?.scope === "project") {
+      pinnedSessions.set(cleanId, { pinnedAt: existingPin.pinnedAt, scope: "global" });
+    }
+
+    persistSessionPrefs();
+    uiDb?.setSessionProject?.(cleanId, {
+      projectKey: finalMeta.projectKey,
+      projectPath: finalMeta.projectPath,
+      projectName: finalMeta.projectName,
+      worktreeName: finalMeta.worktreeName,
+      isWorktree: finalMeta.isWorktree,
+    });
+    snapshotStore.updateSessionProjectInCache?.(cleanId, finalMeta);
+
+    const savedPin = pinnedSessions.get(cleanId) || null;
+    const payload = {
+      ok: true,
+      id: cleanId,
+      projectKey: finalMeta.projectKey,
+      projectPath: finalMeta.projectPath,
+      projectName: finalMeta.projectName,
+      hasProjectOverride: finalMeta.hasProjectOverride,
+      pinned: Boolean(savedPin),
+      pinScope: savedPin ? (savedPin.scope === "project" ? "project" : "global") : "",
+    };
+    events.emit("change", { kind: "session-moved", ...payload });
+    return payload;
+  }
+
+  function moveSessionsToProject(ids, opts = {}) {
+    const cleanIds = Array.from(new Set((Array.isArray(ids) ? ids : [ids]).map((x) => String(x || "").trim()).filter(Boolean)));
+    if (cleanIds.length === 0) throw new Error("Missing session id");
+    const results = [];
+    for (const id of cleanIds) {
+      results.push(moveSessionToProject(id, opts));
+    }
+    return {
+      ok: true,
+      count: results.length,
+      results,
+      ...(results.length === 1 ? results[0] : {}),
+    };
+  }
+
+  async function deleteSession(id) {
+    const cleanId = String(id || "").trim();
+    if (!cleanId) throw new Error("Missing session id");
+
+    const snap = snapshotStore.getCachedSnapshot?.() || null;
+    const existing = snap?.byKey?.get?.(cleanId) || uiDb?.getSession(cleanId) || null;
+    if (existing && (existing.status === "running" || existing.status === "waiting") && existing.canStop) {
+      try {
+        await stopSession(cleanId);
+      } catch {
+        // best-effort stop before deleting from LocalMCP
+      }
+    }
+
+    const deletedAt = Date.now();
+    deletedSessions.set(cleanId, deletedAt);
+    pinnedSessions.delete(cleanId);
+    archivedSessions.delete(cleanId);
+    projectOverrides.delete(cleanId);
+    followUpQueues.delete(cleanId);
+    let titlesChanged = false;
+    if (customTitles.has(cleanId)) {
+      customTitles.delete(cleanId);
+      titlesChanged = true;
+    }
+    if (titlesChanged) persistCustomTitles();
+    persistSessionPrefs();
+
+    uiDb?.markSessionDeleted?.(cleanId, deletedAt);
+    uiDb?.deleteSessions?.([cleanId]);
+    snapshotStore.removeSessionsFromCache?.([cleanId]);
+
+    events.emit("change", { kind: "session-deleted", id: cleanId, deletedAt });
+    return {
+      ok: true,
+      id: cleanId,
+      deleted: true,
+      deletedAt,
+    };
+  }
+
+  async function deleteSessions(ids) {
+    const cleanIds = Array.from(new Set((Array.isArray(ids) ? ids : [ids]).map((x) => String(x || "").trim()).filter(Boolean)));
+    if (cleanIds.length === 0) throw new Error("Missing session id");
+    const results = [];
+    for (const id of cleanIds) {
+      results.push(await deleteSession(id));
+    }
+    return {
+      ok: true,
+      count: results.length,
+      ids: cleanIds,
+      results,
+      ...(results.length === 1 ? results[0] : {}),
+    };
   }
 
   function renameSession(id, rawTitle) {
@@ -1320,6 +1615,8 @@ export function createSessionController({
     events,
     scheduleTaskInspectReconcile,
     applyLiveStatusOverlay: applyLiveStatusesToMap,
+    isSessionDeleted: (id) => deletedSessions.has(id),
+    getProjectOverrides: () => projectOverrides,
     isClosed: () => closed,
   });
 
@@ -1332,6 +1629,7 @@ export function createSessionController({
     discoveredCollabHints,
     snapshotStore,
     scheduleTaskInspectReconcile,
+    getProjectOverrides: () => projectOverrides,
     events,
   });
 
@@ -1442,6 +1740,8 @@ export function createSessionController({
             recentDays,
             ungroupedLimit,
             pinnedSessions: activePinnedMap,
+            projectOverrides: projectOverrides.size > 0 ? projectOverrides : null,
+            deletedSessions: deletedSessions.size > 0 ? deletedSessions : null,
           })
         : paginateSessionsIndex(visibleIndex, projectsRaw, {
             engineFilter,
@@ -1458,6 +1758,8 @@ export function createSessionController({
             recentDays,
             ungroupedLimit,
             pinnedSessions: activePinnedMap,
+            projectOverrides: projectOverrides.size > 0 ? projectOverrides : null,
+            deletedSessions: deletedSessions.size > 0 ? deletedSessions : null,
           });
     let paged = runPagedQuery();
 
@@ -1555,7 +1857,7 @@ export function createSessionController({
 
   function resolveSessionTarget(id) {
     let cleanId = normalizeSessionLookupId(id);
-    if (!cleanId) return { session: null, engines: [] };
+    if (!cleanId || deletedSessions.has(cleanId)) return { session: null, engines: [] };
     const snap = snapshotStore.getSnapshot();
     let session = snap.byKey.get(cleanId) || uiDb?.getSession(cleanId) || null;
     if (!session) {
@@ -3426,8 +3728,12 @@ export function createSessionController({
   }
 
   function loadMergedSessionDetail(id, opts = {}) {
+    const cleanId = normalizeSessionLookupId(id);
     const snap = snapshotStore.getSnapshot();
     const engines = formatEngineViews(snap.probes);
+    if (!cleanId || deletedSessions.has(cleanId)) {
+      return { unchanged: false, session: null, engines };
+    }
     if (opts.rawSegment || !sessionChains) {
       return loadSingleSessionDetailWithOverlay(id, snap, engines, opts);
     }
@@ -3977,6 +4283,10 @@ export function createSessionController({
     renameSession,
     setSessionPinned,
     setSessionArchived,
+    moveSessionToProject,
+    moveSessionsToProject,
+    deleteSession,
+    deleteSessions,
     removeQueuedItem,
     clearQueue,
     reportVerifiedTaskResult,

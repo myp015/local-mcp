@@ -2,6 +2,12 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+function formatBotPrompt(context, content) {
+  if (!context) return content;
+  if (/^\s*\[Bot Auto Start\]/i.test(content)) return `${context}\n\n${content}`;
+  return `${context}\n\n[Owner Message]\n${content}`;
+}
 import { createBotMemoryDistiller } from "./distill.js";
 import { mapBotRuntimeToAvatarState, validateAvatarUpload } from "./avatar.js";
 import { BOT_TEMPLATE_CATEGORIES, listBotTemplates } from "./templates.js";
@@ -800,7 +806,7 @@ export function createBotsHttpHandler({ getStore, getOwnerId, getExternalBotAdap
           }
           let result;
           try {
-            result = await sessionCtl.createNewSession({ engine, model: bot.defaultModel || "", effort: bot.defaultEffort || "", mode, cwd: effectiveCwd, prompt: context ? `${context}\n\n${content}` : content, newSession: true, botContext });
+            result = await sessionCtl.createNewSession({ engine, model: bot.defaultModel || "", effort: bot.defaultEffort || "", mode, cwd: effectiveCwd, prompt: formatBotPrompt(context, content), newSession: true, botContext });
           } catch {
             sendJson(res, 202, { ok: false, deliveryId: body.deliveryId, status: "uncertain", error: "Session creation could not be confirmed; do not retry with a new id." });
             return true;
@@ -882,7 +888,7 @@ export function createBotsHttpHandler({ getStore, getOwnerId, getExternalBotAdap
           }
           let result;
           try {
-            result = await sessionCtl.sendToSession({ id: sessionKey, prompt: context ? `${context}\n\n${content}` : content, model: String(bot.defaultModel || ""), effort: String(bot.defaultEffort || ""), mode, rawSegment: true, noQueueFallback: true, clientMsgId: body.deliveryId, botContext });
+            result = await sessionCtl.sendToSession({ id: sessionKey, prompt: formatBotPrompt(context, content), model: String(bot.defaultModel || ""), effort: String(bot.defaultEffort || ""), mode, rawSegment: true, noQueueFallback: true, clientMsgId: body.deliveryId, botContext });
           } catch {
             sendJson(res, 202, { ok: false, deliveryId: body.deliveryId, status: "uncertain", error: "Delivery could not be confirmed; do not resend with a new id." });
             return true;
@@ -956,7 +962,7 @@ export function createBotsHttpHandler({ getStore, getOwnerId, getExternalBotAdap
           }
           let result;
           try {
-            result = await sessionCtl.handoffSession({ fromSessionId: `${runtime.engine}:${runtime.sessionId}`, targetEngine, targetModel, targetEffort, mode, prompt: context ? `${context}\n\n${content}` : content, botContext });
+            result = await sessionCtl.handoffSession({ fromSessionId: `${runtime.engine}:${runtime.sessionId}`, targetEngine, targetModel, targetEffort, mode, prompt: formatBotPrompt(context, content), botContext });
           } catch {
             sendJson(res, 202, { ok: false, deliveryId: body.deliveryId, status: "uncertain", error: "Handoff could not be confirmed; do not retry with a new id." });
             return true;

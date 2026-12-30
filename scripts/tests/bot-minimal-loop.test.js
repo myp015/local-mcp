@@ -265,6 +265,7 @@ test("minimal bot UI, engine config copy, top pinning, agent bot_create/dispatch
   assert.equal(await page.locator("#bot-effort").inputValue(), "high");
 
   const createdPromise = page.waitForResponse((r) => r.url().endsWith("/api/ui/bots") && r.request().method() === "POST");
+  const autoSessionReq = page.waitForResponse((r) => /\/api\/ui\/bots\/[^/]+\/session$/.test(r.url()) && r.request().method() === "POST");
   await page.locator('#bot-editor-form button[type="submit"]').click();
   const createdRes = await createdPromise;
   assert.equal(createdRes.status(), 201);
@@ -273,9 +274,22 @@ test("minimal bot UI, engine config copy, top pinning, agent bot_create/dispatch
   assert.equal(manualBot.defaultModel, "gpt-5.4");
   assert.equal(manualBot.defaultEffort, "high");
 
-  await page.locator("#bot-editor-form").waitFor({ state: "detached" });
-  await page.locator('#bot-manager-modal [data-action="close-modals"]').first().click();
+  // Creating a bot jumps straight into chat and proactively starts the first conversation
   await page.locator("#bot-manager-modal").waitFor({ state: "detached" });
+  const autoSessionRes = await autoSessionReq;
+  assert.equal(autoSessionRes.status(), 200);
+  const autoSentBody = autoSessionRes.request().postDataJSON();
+  assert.match(String(autoSentBody?.content || ""), /^\[Bot Auto Start\]/);
+  await page.locator("#composer-input").waitFor({ timeout: 5000 });
+  await page.locator("#timeline-region").getByText(/BotAck\(/).waitFor({ timeout: 8000 });
+  const kickoffTimelineText = await page.locator("#timeline-region").innerText();
+  assert.equal(/\[Bot\s+(?:CONTEXT|SOUL|MEMORY|AGENTS|First Run|Memory Topics|Auto Start)\]|\[Auto First Greeting\]/i.test(kickoffTimelineText), false);
+  const kickoffHeaderText = await page.locator(".detail-title").first().innerText();
+  assert.equal(/\[Bot\s+(?:CONTEXT|SOUL|MEMORY|AGENTS|First Run|Memory Topics|Auto Start)\]/i.test(kickoffHeaderText), false);
+
+  // Switch back to Contacts to verify Bot is #1 and profile card works
+  await page.locator('[data-action="back-list"]').first().evaluate((b) => b.click()).catch(() => {});
+  await page.locator('[data-action="mobile-switch-tab"][data-mobile-tab="contacts"]').first().evaluate((b) => b.click());
 
   // Verify Bot is #1 in Contacts and clicking avatar, name, or row selects it and shows profile card
   const evidenceDir = process.env.LMCP_EVIDENCE_DIR || "";
@@ -303,59 +317,6 @@ test("minimal bot UI, engine config copy, top pinning, agent bot_create/dispatch
   assert.equal(await page.locator("#bot-manager-modal").count(), 0);
   assert.equal(await page.locator("#bot-chat-form").count(), 0);
   await page.waitForFunction(() => document.activeElement?.id === "composer-input", { timeout: 5000 });
-  const firstRunChips = await page.locator('[data-bot-first-run="1"] [data-action="bot-first-run-suggest"]').evaluateAll((els) =>
-    els.map((el) => ({ text: (el.textContent || "").trim(), prompt: String(el.dataset.prompt || "") }))
-  );
-  assert.equal(firstRunChips.length, 2);
-  assert.equal(firstRunChips[0].text, "总结近期变更");
-  assert.equal(firstRunChips[1].text, "排查风险与失败测试");
-  for (const chip of firstRunChips) {
-    assert.doesNotMatch(chip.text, /Summarize recent changes|Check risky areas/i);
-    assert.doesNotMatch(chip.prompt, /Summarize recent changes|Check failing tests/i);
-  }
-  await page.locator('[data-bot-first-run="1"] [data-action="bot-first-run-suggest"]').first().click();
-  assert.equal(await page.locator("#composer-input").inputValue(), firstRunChips[0].prompt);
-  assert.equal(await page.locator('#composer-form button[type="submit"]').isDisabled(), false);
-  // Regression: on narrow mobile viewports (375x812), long localized chip labels must stay inside both button and card borders
-  await page.setViewportSize({ width: 375, height: 812 });
-  await page.locator('[data-bot-first-run="1"] [data-action="bot-first-run-suggest"]').first().evaluate((el) => {
-    el.textContent = "按「文档保鲜检查」试跑一次";
-  });
-  const overflowCheck = await page.locator('[data-bot-first-run="1"]').evaluate((card) => {
-    const cardRect = card.getBoundingClientRect();
-    const buttons = [...card.querySelectorAll('[data-action="bot-first-run-suggest"]')];
-    return {
-      cardRight: cardRect.right,
-      cardLeft: cardRect.left,
-      cardOverflow: card.scrollWidth > card.clientWidth + 1,
-      buttons: buttons.map((btn) => {
-        const r = btn.getBoundingClientRect();
-        const range = document.createRange();
-        range.selectNodeContents(btn);
-        const textRect = range.getBoundingClientRect();
-        return {
-          text: btn.textContent,
-          scrollOverflow: btn.scrollWidth > btn.clientWidth + 1,
-          outsideCard: r.left < cardRect.left - 1 || r.right > cardRect.right + 1,
-          textOutsideBtn: textRect.left < r.left - 1 || textRect.right > r.right + 1,
-        };
-      }),
-    };
-  });
-  assert.equal(overflowCheck.cardOverflow, false, `first-run card overflowed: ${JSON.stringify(overflowCheck)}`);
-  for (const b of overflowCheck.buttons) {
-    assert.equal(b.scrollOverflow, false, `chip scroll overflow: ${JSON.stringify(b)}`);
-    assert.equal(b.outsideCard, false, `chip outside card: ${JSON.stringify(b)}`);
-    assert.equal(b.textOutsideBtn, false, `chip text outside button: ${JSON.stringify(b)}`);
-  }
-  await page.setViewportSize({ width: 1280, height: 800 });
-  if (evidenceDir) await page.screenshot({ path: path.join(evidenceDir, "02-direct-bot-chat-focused.png") });
-
-  // Send a message right in the main chat pane and verify reply lands in #timeline-region
-  await page.locator("#composer-input").fill("Run manual task");
-  const sessionReq = page.waitForResponse((r) => r.url().endsWith(`/api/ui/bots/${manualBot.botId}/session`) && r.request().method() === "POST");
-  await page.locator('#composer-form button[type="submit"]').click();
-  await sessionReq;
   await page.locator("#timeline-region").getByText(/BotAck\(/).waitFor({ timeout: 8000 });
   if (evidenceDir) await page.screenshot({ path: path.join(evidenceDir, "03-bot-chat-reply.png") });
 

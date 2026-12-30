@@ -6327,6 +6327,45 @@ export function createUiRouter({
       return true;
     }
 
+    if (req.method === "POST" && pathname === "/api/ui/sessions/move-project") {
+      try {
+        const body = await readJsonBody(req);
+        const ids = Array.isArray(body.ids) && body.ids.length > 0 ? body.ids : [String(body.id || "")];
+        const moveOpts = {
+          projectPath: body.projectPath ?? body.project_path ?? "",
+          projectKey: body.projectKey ?? body.project_key ?? "",
+          projectName: body.projectName ?? body.project_name ?? "",
+          ungrouped: Boolean(body.ungrouped),
+          reset: Boolean(body.reset),
+        };
+        const result =
+          Array.isArray(body.ids) && body.ids.length > 0
+            ? sessionCtl.moveSessionsToProject(ids, moveOpts)
+            : sessionCtl.moveSessionToProject(String(body.id || ""), moveOpts);
+        await audit.record({ tool: "ui_session_move_project", count: ids.length, ok: true, authKind: "ui-session" });
+        sendJson(res, 200, result, SECURITY_HEADERS);
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err.message || "移动项目失败" }, SECURITY_HEADERS);
+      }
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/ui/sessions/delete") {
+      try {
+        const body = await readJsonBody(req);
+        const ids = Array.isArray(body.ids) && body.ids.length > 0 ? body.ids : [String(body.id || "")];
+        const result =
+          Array.isArray(body.ids) && body.ids.length > 0
+            ? await sessionCtl.deleteSessions(ids)
+            : await sessionCtl.deleteSession(String(body.id || ""));
+        await audit.record({ tool: "ui_session_delete", count: ids.length, ok: true, authKind: "ui-session" });
+        sendJson(res, 200, result, SECURITY_HEADERS);
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err.message || "删除会话失败" }, SECURITY_HEADERS);
+      }
+      return true;
+    }
+
     if (req.method === "GET" && pathname === "/api/ui/shares") {
       const filterSessionId = String(url.searchParams.get("sessionId") || "").trim();
       const privacyBlocked = (await getBotStore()).hasPendingMemoryPrivacy();

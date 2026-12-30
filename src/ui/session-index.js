@@ -564,8 +564,22 @@ export function hydrateDshEntryIfNeeded(entry) {
   return entry;
 }
 
+function lookupProjectOverride(projectOverrides, id) {
+  if (!projectOverrides || !id) return null;
+  if (projectOverrides instanceof Map) return projectOverrides.get(id) || null;
+  if (typeof projectOverrides === "object") return projectOverrides[id] || null;
+  return null;
+}
+
+function isDeletedSessionId(deletedSessions, id) {
+  if (!deletedSessions || !id) return false;
+  if (deletedSessions instanceof Set || deletedSessions instanceof Map) return deletedSessions.has(id);
+  if (typeof deletedSessions === "object") return Boolean(deletedSessions[id]);
+  return false;
+}
+
 // 3. Project annotation + windowed / project-partitioned paginator
-export function annotateSessionsWithProjects(sessions, projects = []) {
+export function annotateSessionsWithProjects(sessions, projects = [], { projectOverrides = null } = {}) {
   const byKey = new Map();
   for (const p of Array.isArray(projects) ? projects : []) {
     if (!p?.path) continue;
@@ -575,6 +589,37 @@ export function annotateSessionsWithProjects(sessions, projects = []) {
 
   const localMemo = new Map();
   return (Array.isArray(sessions) ? sessions : []).map((s) => {
+    const override = lookupProjectOverride(projectOverrides, s?.id);
+    if (override) {
+      if (override.ungrouped || (!override.projectKey && !override.projectPath)) {
+        const next = {
+          ...s,
+          projectKey: "",
+          projectPath: "",
+          projectName: "",
+          hasProjectOverride: true,
+        };
+        delete next.isWorktree;
+        delete next.worktreeName;
+        return next;
+      }
+      const resolvedKey =
+        normalizeCanonicalKey(override.projectPath || override.projectKey) || String(override.projectKey || "").trim();
+      const pInfo = resolvedKey ? byKey.get(resolvedKey) : null;
+      const resolvedPath = String(override.projectPath || pInfo?.path || "").trim();
+      const resolvedName =
+        String(override.projectName || pInfo?.name || (resolvedPath ? path.basename(resolvedPath) : "") || "").trim();
+      const next = {
+        ...s,
+        projectKey: resolvedKey,
+        projectPath: resolvedPath,
+        ...(resolvedName ? { projectName: resolvedName } : { projectName: "" }),
+        hasProjectOverride: true,
+      };
+      delete next.isWorktree;
+      delete next.worktreeName;
+      return next;
+    }
     const rawCwd = String(s.cwd || "");
     let meta = localMemo.get(rawCwd);
     if (!meta) {
@@ -643,9 +688,14 @@ export function paginateSessionsIndex(
     ungroupedLimit = 20,
     nowMs = Date.now(),
     pinnedSessions = null,
+    projectOverrides = null,
+    deletedSessions = null,
   } = {}
 ) {
-  const annotated = annotateSessionsWithProjects(allSessions, projects);
+  const liveSessions = deletedSessions
+    ? (Array.isArray(allSessions) ? allSessions : []).filter((s) => !isDeletedSessionId(deletedSessions, s?.id))
+    : allSessions;
+  const annotated = annotateSessionsWithProjects(liveSessions, projects, { projectOverrides });
   const projByKey = new Map();
   for (const p of Array.isArray(projects) ? projects : []) {
     if (!p?.path) continue;

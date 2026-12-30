@@ -152,6 +152,12 @@ test("contact invite preview and confirmation fit seven viewports", { timeout: 1
           chatRuntime = { engine: "codex", sessionId: "session-1" };
           return route.fulfill({ json: { ok: true, status: "running", runtime: chatRuntime } });
         }
+        if (/^\/api\/ui\/bots\/[^/]+\/session$/.test(pathname) && request.method() === "POST") {
+          return route.fulfill({ json: { ok: true, status: "running", runtime: { engine: "codex", sessionId: "auto-session-1" } } });
+        }
+        if (/^\/api\/ui\/bots\/[^/]+$/.test(pathname) && request.method() === "GET" && botBody && pathname === `/api/ui/bots/${botBody.botId}`) {
+          return route.fulfill({ json: { ok: true, bot: botBody, runtime: { engine: "codex", sessionId: "auto-session-1" } } });
+        }
         if (pathname === "/api/ui/bots/saved-bot/messages" && request.method() === "POST") {
           chatFollowup = request.postDataJSON();
           if (chatUncertain) return route.abort("connectionreset");
@@ -370,12 +376,16 @@ test("contact invite preview and confirmation fit seven viewports", { timeout: 1
       const memorySaved = page.waitForResponse((response) => response.url().endsWith("/documents") && response.request().method() === "PUT" && response.request().postDataJSON()?.name === "MEMORY.md");
       await botForm.locator('button[type="submit"]').click();
       await memorySaved;
+      await page.locator("#bot-manager-modal").waitFor({ state: "detached" });
       assert.equal(botBody.defaultEngine, "codex");
       assert.equal(botBody.defaultModel, "model-a");
       assert.equal(botBody.defaultEffort, "high");
       assert.equal(botBody.permissions.engineModes.codex, "on-request");
       assert.deepEqual(botDocuments, [{ name: "SOUL.md", content: "Helpful assistant" }, { name: "MEMORY.md", content: "Remember this" }]);
       uncertainCreate = true;
+      await page.locator('[data-action="back-list"]').first().evaluate((b) => b.click()).catch(() => {});
+      await page.locator('[data-action="mobile-switch-tab"][data-mobile-tab="contacts"]').first().evaluate((b) => b.click());
+      await page.locator('[data-action="open-bot-manager"]').first().click();
       await page.locator('#bot-manager-modal [data-action="create-bot"]').click();
       const retryForm = page.locator("#bot-editor-form");
       await retryForm.locator("#bot-name").fill("Retry safely");

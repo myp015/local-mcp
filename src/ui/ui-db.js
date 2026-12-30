@@ -369,6 +369,20 @@ export function openUiDb(dbPath) {
       time_ms INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (session_id, seq)
     ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS session_deleted (
+      id TEXT PRIMARY KEY,
+      deleted_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS session_project_overrides (
+      id TEXT PRIMARY KEY,
+      project_key TEXT NOT NULL DEFAULT '',
+      project_path TEXT NOT NULL DEFAULT '',
+      project_name TEXT NOT NULL DEFAULT '',
+      ungrouped INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
   `);
 
   initGroupMeshTables(db);
@@ -794,6 +808,33 @@ export function openUiDb(dbPath) {
       meta_json = excluded.meta_json,
       indexed_at = excluded.indexed_at
   `);
+  const stmtSetSessionProject = db.prepare(`
+    UPDATE sessions
+    SET project_key = @project_key,
+        project_path = @project_path,
+        project_name = @project_name,
+        worktree_name = @worktree_name,
+        is_worktree = @is_worktree
+    WHERE id = @id
+  `);
+  const stmtUpsertDeleted = db.prepare(`
+    INSERT INTO session_deleted (id, deleted_at)
+    VALUES (?, ?)
+    ON CONFLICT(id) DO UPDATE SET deleted_at = excluded.deleted_at
+  `);
+  const stmtAllDeleted = db.prepare("SELECT id, deleted_at FROM session_deleted");
+  const stmtUpsertProjectOverride = db.prepare(`
+    INSERT INTO session_project_overrides (id, project_key, project_path, project_name, ungrouped, updated_at)
+    VALUES (@id, @project_key, @project_path, @project_name, @ungrouped, @updated_at)
+    ON CONFLICT(id) DO UPDATE SET
+      project_key = excluded.project_key,
+      project_path = excluded.project_path,
+      project_name = excluded.project_name,
+      ungrouped = excluded.ungrouped,
+      updated_at = excluded.updated_at
+  `);
+  const stmtDeleteProjectOverride = db.prepare("DELETE FROM session_project_overrides WHERE id = ?");
+  const stmtAllProjectOverrides = db.prepare("SELECT * FROM session_project_overrides");
 
   const stmtDeleteFtsById = ftsMode !== "none" ? db.prepare("DELETE FROM sessions_fts WHERE id = ?") : null;
   const stmtDeleteFtsByRowid = ftsMode !== "none" ? db.prepare("DELETE FROM sessions_fts WHERE rowid = ?") : null;
@@ -1037,11 +1078,32 @@ export function openUiDb(dbPath) {
     const preview = String(s.preview || "") || String(prevRow?.preview || "");
     const rawCwd = String(s.cwd || "");
     const cwd = rawCwd || String(prevRow?.cwd || "");
-    const projectKey = rawCwd ? String(s.projectKey || "") : String(s.projectKey || prevRow?.project_key || "");
-    const projectPath = rawCwd ? String(s.projectPath || "") : String(s.projectPath || prevRow?.project_path || "");
-    const projectName = rawCwd ? String(s.projectName || "") : String(s.projectName || prevRow?.project_name || "");
-    const worktreeName = rawCwd ? String(s.worktreeName || "") : String(s.worktreeName || prevRow?.worktree_name || "");
-    const isWorktree = rawCwd ? (s.isWorktree ? 1 : 0) : (s.isWorktree || prevRow?.is_worktree ? 1 : 0);
+    const hasProjectOverride = Boolean(s.hasProjectOverride);
+    const projectKey = hasProjectOverride
+      ? String(s.projectKey || "")
+      : rawCwd
+      ? String(s.projectKey || "")
+      : String(s.projectKey || prevRow?.project_key || "");
+    const projectPath = hasProjectOverride
+      ? String(s.projectPath || "")
+      : rawCwd
+      ? String(s.projectPath || "")
+      : String(s.projectPath || prevRow?.project_path || "");
+    const projectName = hasProjectOverride
+      ? String(s.projectName || "")
+      : rawCwd
+      ? String(s.projectName || "")
+      : String(s.projectName || prevRow?.project_name || "");
+    const worktreeName = hasProjectOverride
+      ? ""
+      : rawCwd
+      ? String(s.worktreeName || "")
+      : String(s.worktreeName || prevRow?.worktree_name || "");
+    const isWorktree = hasProjectOverride
+      ? 0
+      : rawCwd
+      ? (s.isWorktree ? 1 : 0)
+      : (s.isWorktree || prevRow?.is_worktree ? 1 : 0);
     const branch = String(s.gitBranch || s.branch || "") || String(prevRow?.branch || "");
     const sameSourceAsPrev =
       Boolean(prevRow) &&
@@ -1161,7 +1223,7 @@ export function openUiDb(dbPath) {
       meta_json: metaJson,
     };
     const sigs = buildRowFingerprintFromDbRow(params);
-    return { params, ...sigs };
+    return { params, ...sigs, hasProjectOverride };
   }
 
   function updateCachedFingerprintEntry(params) {
@@ -1236,11 +1298,21 @@ export function openUiDb(dbPath) {
     db.exec("BEGIN IMMEDIATE");
     try {
       for (const item of pendingWrites) {
-        const { params, rowSig, ftsSig } = item;
+        const { params, rowSig, ftsSig, hasProjectOverride } = item;
         stmtUpsertSession.run({
           ...params,
           indexed_at: now,
         });
+        if (hasProjectOverride && !params.project_key) {
+          stmtSetSessionProject.run({
+            id: params.id,
+            project_key: "",
+            project_path: "",
+            project_name: "",
+            worktree_name: "",
+            is_worktree: 0,
+          });
+        }
         setBoundedMap(rowWriteFpCache, params.id, rowSig, MAX_FP_CACHE);
         updateCachedFingerprintEntry(params);
 
@@ -1313,6 +1385,123 @@ export function openUiDb(dbPath) {
       throw err;
     }
     return deleted;
+  }
+
+  function setSessionProject(
+    id,
+    { projectKey = "", projectPath = "", projectName = "", worktreeName = "", isWorktree = false } = {}
+  ) {
+    if (closed) return false;
+    const cleanId = String(id || "").trim();
+    if (!cleanId) return false;
+    const prevRow = stmtGetRow.get(cleanId);
+    if (!prevRow) return false;
+    const nextKey = String(projectKey || "").trim();
+    const nextPath = String(projectPath || "").trim();
+    const nextName = String(projectName || "").trim();
+    const nextWorktree = String(worktreeName || "").trim();
+    const nextIsWorktree = isWorktree ? 1 : 0;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      stmtSetSessionProject.run({
+        id: cleanId,
+        project_key: nextKey,
+        project_path: nextPath,
+        project_name: nextName,
+        worktree_name: nextWorktree,
+        is_worktree: nextIsWorktree,
+      });
+      const updatedRow = {
+        ...prevRow,
+        project_key: nextKey,
+        project_path: nextPath,
+        project_name: nextName,
+        worktree_name: nextWorktree,
+        is_worktree: nextIsWorktree,
+      };
+      const sigs = buildRowFingerprintFromDbRow(updatedRow);
+      setBoundedMap(rowWriteFpCache, cleanId, sigs.rowSig, MAX_FP_CACHE);
+      updateCachedFingerprintEntry(updatedRow);
+      if (stmtInsertFts) {
+        upsertSessionFtsFast(
+          cleanId,
+          updatedRow.title || "",
+          updatedRow.preview || "",
+          updatedRow.cwd || "",
+          updatedRow.project_name || "",
+          updatedRow.worktree_name || "",
+          updatedRow.engine || ""
+        );
+        setBoundedMap(rowFtsFpCache, cleanId, sigs.ftsSig, MAX_FP_CACHE);
+      }
+      db.exec("COMMIT");
+      dirtySinceCheckpoint = true;
+      upsertTransactions += 1;
+      upsertRows += 1;
+      return true;
+    } catch (err) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw err;
+    }
+  }
+
+  function markSessionDeleted(id, deletedAt = Date.now()) {
+    if (closed) return false;
+    const cleanId = String(id || "").trim();
+    if (!cleanId) return false;
+    const ts = Number(deletedAt) || Date.now();
+    stmtUpsertDeleted.run(cleanId, ts);
+    stmtDeleteProjectOverride.run(cleanId);
+    dirtySinceCheckpoint = true;
+    return true;
+  }
+
+  function getDeletedSessions() {
+    if (closed) return [];
+    return stmtAllDeleted.all().map((row) => ({
+      id: String(row.id || ""),
+      deletedAt: Number(row.deleted_at) || 0,
+    })).filter((r) => r.id && r.deletedAt > 0);
+  }
+
+  function setSessionProjectOverride(
+    id,
+    { projectKey = "", projectPath = "", projectName = "", ungrouped = false, updatedAt = Date.now() } = {}
+  ) {
+    if (closed) return false;
+    const cleanId = String(id || "").trim();
+    if (!cleanId) return false;
+    stmtUpsertProjectOverride.run({
+      id: cleanId,
+      project_key: ungrouped ? "" : String(projectKey || "").trim(),
+      project_path: ungrouped ? "" : String(projectPath || "").trim(),
+      project_name: ungrouped ? "" : String(projectName || "").trim(),
+      ungrouped: ungrouped ? 1 : 0,
+      updated_at: Number(updatedAt) || Date.now(),
+    });
+    dirtySinceCheckpoint = true;
+    return true;
+  }
+
+  function deleteSessionProjectOverride(id) {
+    if (closed) return false;
+    const cleanId = String(id || "").trim();
+    if (!cleanId) return false;
+    stmtDeleteProjectOverride.run(cleanId);
+    dirtySinceCheckpoint = true;
+    return true;
+  }
+
+  function getSessionProjectOverrides() {
+    if (closed) return [];
+    return stmtAllProjectOverrides.all().map((row) => ({
+      id: String(row.id || ""),
+      projectKey: String(row.project_key || ""),
+      projectPath: String(row.project_path || ""),
+      projectName: String(row.project_name || ""),
+      ungrouped: Boolean(row.ungrouped),
+      updatedAt: Number(row.updated_at) || 0,
+    })).filter((r) => r.id);
   }
 
   function countSessions() {
@@ -2763,6 +2952,12 @@ export function openUiDb(dbPath) {
     countSessions,
     upsertSessions,
     deleteSessions,
+    setSessionProject,
+    markSessionDeleted,
+    getDeletedSessions,
+    setSessionProjectOverride,
+    deleteSessionProjectOverride,
+    getSessionProjectOverrides,
     getAllSessions,
     getSession,
     getSourceFingerprints,

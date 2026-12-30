@@ -70,6 +70,7 @@ export function createDetailLoader({
   discoveredCollabHints,
   snapshotStore,
   scheduleTaskInspectReconcile,
+  getProjectOverrides = null,
   events = null,
   now = () => Date.now(),
 }) {
@@ -170,7 +171,9 @@ export function createDetailLoader({
         stepDetailStore?.saveSessionSteps?.(cleanId, exportVer, detailsByStepId, { coalesceMs: 0 });
         if (uiDb) {
           const projectsRaw = snapshotStore?.getCachedProjects?.(snap?.sortedList || []) || [];
-          const [annotated] = annotateSessionsWithProjects([updatedSession], projectsRaw);
+          const [annotated] = annotateSessionsWithProjects([updatedSession], projectsRaw, {
+            projectOverrides: typeof getProjectOverrides === "function" ? getProjectOverrides() : null,
+          });
           uiDb.saveSessionTurns(cleanId, {
             sessionObj: annotated || updatedSession,
             turns: slimTimeline,
@@ -866,7 +869,9 @@ export function createDetailLoader({
       let wroteToDb = false;
       if (!shouldSkipStreamingWrite) {
         const projectsRaw = snapshotStore.getCachedProjects(snap.sortedList);
-        const [annotated] = annotateSessionsWithProjects([merged], projectsRaw);
+        const [annotated] = annotateSessionsWithProjects([merged], projectsRaw, {
+          projectOverrides: typeof getProjectOverrides === "function" ? getProjectOverrides() : null,
+        });
         uiDb.saveSessionTurns(cleanId, {
           sessionObj: annotated || merged,
           turns: slimTimeline,
