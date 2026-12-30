@@ -215,8 +215,16 @@ with sync_playwright() as p:
 
     # 2. Web Desktop (1440x900) cockpit switches (right pane opens on blank launcher by default)
     page.evaluate("() => { localStorage.setItem('lmcp_ui_lang', 'zh'); localStorage.removeItem('lmcp_ui_right_tab'); localStorage.removeItem('lmcp_ui_right_w'); localStorage.setItem('lmcp_ui_right_open', '1'); }")
+    launcher_cards = '#wb-launcher-list .wb-launcher-row.is-panel-card'
+    base_panels = ["files", "shell", "diff", "subagents"]
+    page.goto(origin + "/remote/chat", wait_until="networkidle")
+    page.wait_for_selector(launcher_cards, timeout=10000)
+    assert page.locator(launcher_cards).count() == 4, "Expected 4 launcher panel cards without a session"
+    assert page.locator(launcher_cards).evaluate_all("cards => cards.map(c => c.dataset.tab)") == base_panels
+
     page.goto(session_url, wait_until="networkidle")
     page.wait_for_selector('#wb-launcher-list [data-action="set-right-tab"][data-tab="files"]', timeout=10000)
+    page.wait_for_selector('#wb-launcher-list [data-action="set-right-tab"][data-tab="sidechat"]', timeout=10000)
 
     # 2.-1 Restrained 2-line left sidebar session rows must stay compact (<= 68px tall) with title & time aligned on row 1
     sidebar_row_geo = page.evaluate("""() => {
@@ -250,7 +258,9 @@ with sync_playwright() as p:
             secondCardTop: cards[1] ? Math.round(cards[1].top) : 0,
         };
     }""")
-    assert launcher_idle_geo["cardCount"] == 4, f"Expected 4 launcher panel cards: {launcher_idle_geo}"
+    expected_panels = base_panels + ["sidechat"]
+    assert launcher_idle_geo["cardCount"] == len(expected_panels), f"Unexpected session launcher cards: {launcher_idle_geo}"
+    assert page.locator(launcher_cards).evaluate_all("cards => cards.map(c => c.dataset.tab)") == expected_panels
     assert 0 <= launcher_idle_geo["search"]["top"] - launcher_idle_geo["headBottom"] <= 36, f"Blank launcher must anchor near top of right pane (not sunk to bottom): {launcher_idle_geo}"
     assert launcher_idle_geo["secondCardTop"] > launcher_idle_geo["firstCardTop"] + 20, f"Default narrow right pane (<520px) should stack cards in 1 column: {launcher_idle_geo}"
 
@@ -283,10 +293,12 @@ with sync_playwright() as p:
     assert launcher_esc_geo["val"] == "" and launcher_esc_geo["isBlank"] and not launcher_esc_geo["isSearching"], f"Escape must clear query and restore is-blank-stage: {launcher_esc_geo}"
     assert_box_same(launcher_idle_geo["search"], launcher_esc_geo["search"], "launcher-search-box-after-escape", ("top", "left", "width"), tol=2.0)
 
-    # Verify wide right pane (>=520px) keeps top alignment and lays out 4 panel cards in a 2x2 grid
+    # The active session adds Side Chat in the third row of the wide launcher.
     page.evaluate("() => { localStorage.setItem('lmcp_ui_right_w', '680'); }")
     page.reload(wait_until="networkidle")
     page.wait_for_selector('#wb-launcher-list .wb-launcher-row.is-panel-card', timeout=10000)
+    page.wait_for_selector('#wb-launcher-list [data-tab="sidechat"]', timeout=10000)
+    assert page.locator(launcher_cards).evaluate_all("cards => cards.map(c => c.dataset.tab)") == expected_panels
     launcher_wide_geo = page.evaluate("""() => {
         const head = document.querySelector('#right-pane-region .right-pane-head').getBoundingClientRect();
         const search = document.querySelector('#right-pane-region .wb-launcher-search-wrap').getBoundingClientRect();
@@ -302,6 +314,8 @@ with sync_playwright() as p:
     assert 0 <= launcher_wide_geo["searchTop"] - launcher_wide_geo["headBottom"] <= 36, f"Wide right pane launcher must stay top-anchored: {launcher_wide_geo}"
     assert abs(launcher_wide_geo["cards"][0]["top"] - launcher_wide_geo["cards"][1]["top"]) <= 2 and launcher_wide_geo["cards"][1]["left"] > launcher_wide_geo["cards"][0]["left"] + 120, f"Wide right pane (>=520px) should render 2-column card grid: {launcher_wide_geo}"
     assert launcher_wide_geo["cards"][2]["top"] > launcher_wide_geo["cards"][0]["top"] + 20, f"Expected 2nd row for cards 3-4: {launcher_wide_geo}"
+    assert launcher_wide_geo["cards"][4]["top"] > launcher_wide_geo["cards"][2]["top"] + 20, f"Missing Side Chat row: {launcher_wide_geo}"
+    assert abs(launcher_wide_geo["cards"][4]["left"] - launcher_wide_geo["cards"][0]["left"]) <= 2, f"Misaligned Side Chat: {launcher_wide_geo}"
     page.evaluate("() => { localStorage.removeItem('lmcp_ui_right_w'); }")
     page.reload(wait_until="networkidle")
     page.wait_for_selector('#wb-launcher-list [data-action="set-right-tab"][data-tab="files"]', timeout=10000)
