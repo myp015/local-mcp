@@ -1829,11 +1829,14 @@ export function createFileTransferStore({
   }
 
   function bindUiDb(nextDb) {
-    if (!nextDb || typeof nextDb.getDb !== "function") return;
+    if (!nextDb || nextDb === dbHandle || typeof nextDb.getDb !== "function") return;
     dbHandle = nextDb;
     try {
+      const pendingPersonal = roomsMem.get(PERSONAL_TRANSFER_ROOM_ID);
       initDbSchema();
-      ensurePersonalRoom();
+      // A store supplied by the host may already have created an in-memory QR.
+      // Never overwrite the saved room when reopening an existing database.
+      if (ensurePersonalRoom() === pendingPersonal) persistRoom(pendingPersonal);
       void cleanupOrphanStagingParts();
     } catch {}
   }

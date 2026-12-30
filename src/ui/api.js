@@ -934,7 +934,8 @@ export function createUiRouter({
     providedFileTransferStore ||
     createFileTransferStore({
       config,
-      uiDb: null,
+      // Load persisted rooms before the store creates its first personal QR.
+      uiDb: sessionCtl.uiDb?.transfers,
       now,
       onEvent: (ev) => {
         broadcastLiveEvent(ev);
@@ -2523,8 +2524,8 @@ export function createUiRouter({
   if (ROOMS_FEATURE_ENABLED && agentHub && typeof agentHub.setRoomService === "function" && !agentHub.roomService) {
     agentHub.setRoomService(roomService);
   }
-  if (fileTransferStore && roomService?.uiDb && typeof fileTransferStore.bindUiDb === "function") {
-    fileTransferStore.bindUiDb(roomService.uiDb);
+  if (providedFileTransferStore && roomService?.uiDb) {
+    providedFileTransferStore.bindUiDb?.(roomService.uiDb.transfers || roomService.uiDb);
   }
   fileTransferCoordinator = createFileTransferCoordinator({
     config,

@@ -18,6 +18,10 @@ import { createScopedDropP2pHandler } from "../../src/core/file-transfer-p2p.js"
 import { createFileTransferCoordinator } from "../../src/core/file-transfer-peer.js";
 import { decodeFileChunkFrame, encodeFileChunkFrame } from "../../src/core/file-share-p2p.js";
 import { createFileTransferRoutes } from "../../src/ui/file-transfer-routes.js";
+import { createRuntimeConfig } from "../../src/core/config.js";
+import { createAuthService } from "../../src/core/auth.js";
+import { createAuditLogger } from "../../src/core/audit.js";
+import { createUiRouter } from "../../src/ui/api.js";
 import { probeDropLanBase, uploadDropFile } from "../../src/ui/public/file-drop-transport.js";
 
 function sha256(buf) {
@@ -27,6 +31,49 @@ function sha256(buf) {
 function makeTempDir(prefix = "lmcp-ft-drop-") {
   return mkdtempSync(path.join(os.tmpdir(), prefix));
 }
+
+test("workbench reopens transfers, pauses unfinished jobs and preserves revocation across restarts", async () => {
+  const root = makeTempDir();
+  const config = createRuntimeConfig({ cwd: root, env: { LOCAL_CONTROL_ROOTS: root, SECRET_KEY: "test-transfer-restart" } });
+  const open = (fileTransferStore) => createUiRouter({
+    config,
+    fileTransferStore,
+    auth: createAuthService({ config }),
+    audit: createAuditLogger({ auditDir: path.join(root, "audit") }),
+    homeDir: root,
+    dbPath: path.join(root, "ui-cache.sqlite"),
+  });
+  let router;
+  try {
+    router = open();
+    const first = router.fileTransferStore;
+    const personal = first.ensurePersonalRoom();
+    const receiveDir = await first.setReceiveDir(path.join(root, "received"));
+    const room = first.createDropRoom({ ttlKey: "1h", title: "Restart" });
+    const item = first.addTextItem(room.roomId, "Before restart");
+    const job = first.createJob({ roomId: room.roomId, itemId: item.itemId, status: "running", totalBytes: 64, transferredBytes: 32 });
+    router.close();
+    router = open();
+    const second = router.fileTransferStore;
+    assert.equal(second.resolveRoomByToken(room.token)?.roomId, room.roomId);
+    assert.equal(second.resolveRoomByToken(personal.token)?.roomId, "personal");
+    assert.equal(second.getItem(item.itemId)?.textContent, "Before restart");
+    assert.equal(second.getReceiveDir(), receiveDir);
+    assert.equal(second.getJob(job.jobId)?.status, "paused");
+    assert.equal(second.getJob(job.jobId)?.transferredBytes, 32);
+    assert.equal(second.revokeDropRoom(room.roomId), true);
+    router.close();
+    router = open(createFileTransferStore({ config, receiveDir }));
+    const third = router.fileTransferStore;
+    assert.equal(third.resolveRoomByToken(room.token), null);
+    assert.equal(third.getRoom(room.roomId), null);
+    assert.equal(third.getItem(item.itemId), null);
+    assert.equal(third.resolveRoomByToken(personal.token)?.roomId, "personal");
+  } finally {
+    router?.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
 
 test("sanitizeDropFilename and resolveUniqueTargetPath prevent traversal and collisions", async () => {
   const dir = makeTempDir();

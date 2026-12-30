@@ -2949,6 +2949,7 @@ export function openUiDb(dbPath) {
     cjk2Enabled,
     rooms: groupMeshRepo,
     chains: sessionChainsRepo,
+    transfers: { getDb: () => db },
     countSessions,
     upsertSessions,
     deleteSessions,
